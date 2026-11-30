@@ -1801,13 +1801,33 @@ impl TaskbarWidget {
         copy
     }
 
+    /// Whether every indicator reads the same provider, so the widget can
+    /// combine that provider's accounts.
+    pub fn single_provider(&self) -> bool {
+        let mut kinds = self
+            .indicators
+            .iter()
+            .filter_map(TrayIndicator::provider)
+            .map(ProviderId::kind);
+        kinds
+            .next()
+            .is_some_and(|first| kinds.all(|kind| kind == first))
+    }
+
+    /// Whether the widget combines every account of its provider. A widget
+    /// that mixes providers reads each indicator's own instance even with
+    /// `all_accounts` on, so no row reads another provider's accounts.
+    pub fn combines_accounts(&self) -> bool {
+        self.all_accounts && self.single_provider()
+    }
+
     /// The instance a click opens: the first indicator's.
     pub fn provider(&self) -> Option<ProviderId> {
         self.indicators.iter().find_map(TrayIndicator::provider)
     }
 
     pub fn is_visible_for(&self, instances: &[ProviderInstance]) -> bool {
-        if self.all_accounts {
+        if self.combines_accounts() {
             let kind = self.provider().map(ProviderId::kind);
             return instances
                 .iter()

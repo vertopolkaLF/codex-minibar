@@ -75,9 +75,9 @@ enum WidgetOption {
 fn widget_options(widget: &TaskbarWidget, accounts: usize) -> Vec<WidgetOption> {
     let style = widget.style;
     let mut options = Vec::new();
-    // Offered once the provider has several accounts, and kept while on so
-    // it can be turned off again.
-    if accounts > 1 || widget.all_accounts {
+    // Offered once the provider has several accounts and every indicator
+    // reads that provider, and kept while on so it can be turned off again.
+    if (accounts > 1 && widget.single_provider()) || widget.all_accounts {
         options.push(WidgetOption::Toggle(WidgetToggle {
             id: "all-accounts",
             title: "taskbar-all-accounts",
@@ -143,7 +143,7 @@ fn widget_title(index: usize) -> String {
 
 fn widget_summary(widget: &TaskbarWidget) -> String {
     let style = style_label(widget.style);
-    if widget.all_accounts
+    if widget.combines_accounts()
         && let Some(provider) = widget.provider()
     {
         let title = crate::surfaces::taskbar::model::combined_title(provider.kind());

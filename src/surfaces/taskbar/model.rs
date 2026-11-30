@@ -476,7 +476,7 @@ pub(crate) fn resolve(
     limits: &ProviderLimits,
     appearance: Appearance,
 ) -> WidgetView {
-    let accounts = widget.all_accounts.then(|| {
+    let accounts = widget.combines_accounts().then(|| {
         accounts_of(
             widget,
             &crate::providers::instances::published_enabled_providers(),
@@ -815,7 +815,7 @@ fn today_usage(provider: ProviderId, usage: &crate::usage::UsageStatistics) -> O
 /// Whether a widget shows: while any instance it reads is enabled, or for a
 /// combined widget, any account of its provider.
 pub(crate) fn is_visible(widget: &TaskbarWidget, enabled: &[ProviderId]) -> bool {
-    if widget.all_accounts {
+    if widget.combines_accounts() {
         return widget.provider().is_some_and(|first| {
             enabled
                 .iter()
@@ -840,7 +840,9 @@ pub(crate) fn resolve_visible(
         .iter()
         .filter(|widget| is_visible(widget, enabled))
         .map(|widget| {
-            let accounts = widget.all_accounts.then(|| accounts_of(widget, enabled));
+            let accounts = widget
+                .combines_accounts()
+                .then(|| accounts_of(widget, enabled));
             resolve_for(widget, accounts.as_deref(), limits, appearance)
         })
         .filter(|view| !view.rows.is_empty())
@@ -1466,5 +1468,33 @@ mod tests {
             !is_visible(&single, &[other]),
             "a plain widget reads one account"
         );
+    }
+
+    #[test]
+    fn a_widget_mixing_providers_never_combines_accounts() {
+        let [first, other, ..] = antigravity_accounts();
+        let codex = ProviderId::primary(ProviderKind::Codex);
+        let widget = TaskbarWidget {
+            all_accounts: true,
+            indicators: vec![
+                TrayIndicator::new(first, "antigravity.gemini"),
+                TrayIndicator::new(codex, "codex.session"),
+            ],
+            ..TaskbarWidget::for_provider(first)
+        };
+        assert!(!widget.single_provider());
+        assert!(!widget.combines_accounts());
+        // Each indicator reads its own instance again, so the Codex row
+        // keeps the Codex quota instead of looking for it in Antigravity.
+        assert!(is_visible(&widget, &[codex]));
+        assert!(!is_visible(&widget, &[other]));
+        let view = resolve_visible(
+            std::slice::from_ref(&widget),
+            &[first, codex],
+            &limits(30, 10),
+            appearance(false),
+        );
+        assert!(view[0].rows.iter().all(|row| row.accounts.is_none()));
+        assert!(view[0].rows.iter().any(|row| row.value == "70%"));
     }
 }
