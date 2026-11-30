@@ -73,6 +73,8 @@ impl AcpCredential {
         Ok(AntigravitySession {
             access_token: grant.access_token,
             expires_at,
+            // The older ACP sign-in file does not name its account.
+            email: None,
         })
     }
 }
