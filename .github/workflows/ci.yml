@@ -131,3 +131,4 @@ jobs:
           name: linux-packages
           path: dist/*/*
           if-no-files-found: error
+          retention-days: 1
