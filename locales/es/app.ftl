@@ -1308,6 +1308,7 @@ antigravity-app = Aplicación Antigravity
 antigravity-profile-folder = Carpeta del perfil de Antigravity
 antigravity-default-profile = Déjalo vacío para usar el inicio de sesión predeterminado de agy, o selecciona el GEMINI_HOME de un perfil con sesión iniciada.
 antigravity-isolated-profile = Selecciona un perfil de T3 Code con sesión iniciada, o define GEMINI_HOME con esta carpeta y ejecuta agy acp --login en modo SSH.
+antigravity-renewal-failed = La sesión de este perfil de Antigravity caducó y agy no pudo renovarla; abre esta cuenta en T3 Code o ejecuta agy acp con este perfil
 
 grok-cli = Grok CLI
 

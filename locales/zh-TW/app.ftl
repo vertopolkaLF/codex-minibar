@@ -1305,6 +1305,7 @@ antigravity-app = Antigravity 應用程式
 antigravity-profile-folder = Antigravity 設定檔資料夾
 antigravity-default-profile = 留空以使用 agy 的預設登入，或選擇已登入設定檔的 GEMINI_HOME。
 antigravity-isolated-profile = 選擇已登入的 T3 Code 設定檔，或將 GEMINI_HOME 設為此資料夾並在 SSH 模式下執行 agy acp --login。
+antigravity-renewal-failed = Antigravity 設定檔工作階段已過期，agy 無法續期；請在 T3 Code 中開啟此帳戶，或使用此設定檔執行 agy acp
 
 grok-cli = Grok CLI
 

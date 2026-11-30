@@ -43,13 +43,26 @@ sign-in and rewrites the token file, which Minibar then reads. No session
 starts, so nothing is unpacked or recorded and no quota is used; it takes about
 two seconds.
 
-agy is the configured or installed CLI, or else the newest copy T3 Code keeps
-in `<T3CODE_HOME>/tools/antigravity-acp/<platform>/versions/`. Renewal never
-signs in interactively: agy gets Minibar itself as its `BROWSER`, started with
-`--antigravity-discard-url`, which exits at once. Renewals run one at a time,
-and a profile agy could not renew (for example a signed-out account) waits ten
-minutes before the next attempt. Signing in again from T3 Code is picked up on
-the next refresh.
+Minibar tries the configured or installed CLI first, then the copies T3 Code
+keeps in `<T3CODE_HOME>/tools/antigravity-acp/<platform>/versions/`, newest
+first. It moves on to the next agy when one does not start, does not speak the
+protocol, exits, or does not answer in time. Only agy declining the account
+itself ends the renewal. Renewal never signs in interactively: agy gets Minibar
+itself as its `BROWSER`, started with `--antigravity-discard-url`, which exits
+at once.
+
+Each agy gets at most two minutes from start to exit, and a renewal at most
+three minutes across all of them. A watchdog thread enforces the deadline by
+ending agy together with everything it started: a kill-on-close job object on
+Windows (agy starts suspended until it is in the job), a process group
+elsewhere. That also frees any read or write still blocked on agy's pipes.
+Lines from agy over 1 MiB end the attempt. Failures are logged in Minibar's
+own words, with the request and agy's numeric error code but never agy's
+message text, which can carry sign-in links.
+
+Renewals run one at a time, and a profile agy could not renew (for example a
+signed-out account) waits ten minutes before the next attempt. Signing in again
+from T3 Code is picked up on the next refresh.
 
 [T3 Code's Antigravity profile isolation](https://github.com/pingdotgg/t3code/blob/main/docs/internals/providers.md)
 

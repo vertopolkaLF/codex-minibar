@@ -1928,6 +1928,7 @@ antigravity-app = Antigravity uygulaması
 antigravity-profile-folder = Antigravity profil klasörü
 antigravity-default-profile = Varsayılan agy oturumunu kullanmak için boş bırakın veya oturum açılmış bir profilin GEMINI_HOME klasörünü seçin.
 antigravity-isolated-profile = Oturum açılmış bir T3 Code profili seçin veya GEMINI_HOME'u bu klasöre ayarlayıp SSH modunda agy acp --login çalıştırın.
+antigravity-renewal-failed = Antigravity profil oturumunun süresi doldu ve agy oturumu yenileyemedi; bu hesabı T3 Code'da açın veya bu profille agy acp çalıştırın
 
 # src/ui/settings_window/providers.rs
 grok-cli = Grok CLI

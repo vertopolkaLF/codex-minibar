@@ -17,6 +17,9 @@ use super::{AntigravitySession, parse_credential_blob, renew, session_is_stale};
 /// next attempt, so a signed-out account does not start agy on every poll.
 const RENEW_RETRY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+/// Shown while a profile's sign-in is expired and agy could not renew it.
+const RENEWAL_FAILED: &str = "antigravity-renewal-failed";
+
 pub(super) struct Profile {
     home: PathBuf,
     cached: Option<(AcpCredential, AntigravitySession)>,
@@ -179,12 +182,11 @@ impl Profile {
     /// agy renews the access token from the refresh token it keeps in the
     /// profile; the renewed file is read back like any other sign-in.
     fn renew_cli_session(&mut self, cli_folder: Option<&Path>) -> Result<AntigravitySession> {
-        const EXPIRED: &str = "Antigravity profile session expired and agy could not renew it; open this account in T3 Code or run agy acp with this profile";
         if self
             .renew_failed_at
             .is_some_and(|failed| failed.elapsed() < RENEW_RETRY)
         {
-            bail!(EXPIRED);
+            bail!(crate::i18n::english(RENEWAL_FAILED));
         }
         let renewed =
             (self.renew)(&self.home, cli_folder).and_then(|()| match self.credential()? {
@@ -202,7 +204,7 @@ impl Profile {
                 crate::platform::logger::info(format!(
                     "Antigravity profile sign-in renewal failed: {error:#}"
                 ));
-                bail!(EXPIRED)
+                bail!(crate::i18n::english(RENEWAL_FAILED))
             }
         }
     }
