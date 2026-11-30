@@ -154,22 +154,28 @@ pub(crate) fn new_accounts(
         .collect()
 }
 
+/// Separators and case are folded on Windows only: elsewhere `\` is a file
+/// name character and names are case-sensitive.
 fn same_folder(left: &Path, right: &Path) -> bool {
     let normalize = |path: &Path| {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let text = path.to_string_lossy().replace('\\', "/");
-        let text = text.trim_end_matches('/').to_owned();
+        let text = path.to_string_lossy();
         if cfg!(windows) {
-            text.to_lowercase()
+            text.replace('\\', "/").trim_end_matches('/').to_lowercase()
         } else {
-            text
+            text.trim_end_matches('/').to_owned()
         }
     };
     normalize(left) == normalize(right)
 }
 
-/// The enabled Antigravity accounts T3 Code lists in `userdata`, in its
+/// The Antigravity accounts T3 Code lists in `userdata` and runs, in its
 /// order, that have a sign-in in their profile.
+///
+/// An instance T3 Code does not list is off there: it runs unlisted default
+/// instances only for Codex and Claude (`isUnconfiguredDefaultInstanceEnabled`).
+/// So the default `antigravity` profile counts only once it is listed and
+/// enabled; a sign-in left in its folder alone is not an account in use.
 pub(crate) fn signed_in_accounts(userdata: &Path) -> Result<Vec<T3Account>> {
     let settings = match fs::read(userdata.join("settings.json")) {
         Ok(contents) => {
@@ -178,43 +184,37 @@ pub(crate) fn signed_in_accounts(userdata: &Path) -> Result<Vec<T3Account>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
         Err(error) => return Err(error).context("read T3 Code settings.json"),
     };
-    let listed = settings
+    let profiles = userdata.join("providers").join("antigravity");
+    Ok(settings
         .get("providerInstances")
         .and_then(Value::as_object)
-        .map(|instances| {
-            instances
-                .iter()
-                .filter(|(_, entry)| {
-                    entry.get("driver").and_then(Value::as_str) == Some("antigravity")
-                })
-                .map(|(id, entry)| {
-                    (
-                        id.clone(),
-                        entry.get("displayName").and_then(Value::as_str),
-                        entry.get("enabled").and_then(Value::as_bool) != Some(false),
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let mut ids = listed
-        .iter()
-        .filter(|(_, _, enabled)| *enabled)
-        .map(|(id, name, _)| (id.clone(), *name))
-        .collect::<Vec<_>>();
-    // T3 Code's first account needs no entry until it is renamed.
-    if !listed.iter().any(|(id, _, _)| id == T3_DEFAULT_ID) {
-        ids.insert(0, (T3_DEFAULT_ID.to_owned(), None));
-    }
-    let profiles = userdata.join("providers").join("antigravity");
-    Ok(ids
         .into_iter()
-        .map(|(id, name)| T3Account {
-            name: account_name(name, &id),
-            folder: profiles.join(profile_key(&id)),
+        .flatten()
+        .filter(|(_, entry)| {
+            entry.get("driver").and_then(Value::as_str) == Some("antigravity")
+                && runs_in_t3_code(entry)
+        })
+        .map(|(id, entry)| T3Account {
+            name: account_name(entry.get("displayName").and_then(Value::as_str), id),
+            folder: profiles.join(profile_key(id)),
         })
         .filter(|account| signed_in(&account.folder))
         .collect())
+}
+
+/// T3 Code's `resolveProviderInstanceEnabled`: an explicit `false` in
+/// `enabled` or `config.enabled` wins, then either flag, and otherwise the
+/// driver's default, which for Antigravity is off.
+fn runs_in_t3_code(entry: &Value) -> bool {
+    let enabled = entry.get("enabled").and_then(Value::as_bool);
+    let config_enabled = entry
+        .get("config")
+        .and_then(|config| config.get("enabled"))
+        .and_then(Value::as_bool);
+    if enabled == Some(false) || config_enabled == Some(false) {
+        return false;
+    }
+    enabled.or(config_enabled).unwrap_or(false)
 }
 
 /// T3 Code names each profile folder by the SHA-256 of the instance id, so
@@ -298,8 +298,8 @@ mod tests {
                 "opencode":{"driver":"opencode","enabled":true},
                 "antigravity_personal":{"driver":"antigravity","displayName":"Antigravity personal","enabled":true},
                 "antigravity_off":{"driver":"antigravity","displayName":"Off","enabled":false},
-                "antigravity_signed_out":{"driver":"antigravity","displayName":"Signed out"},
-                "antigravity_work":{"driver":"antigravity","displayName":"Work account"}
+                "antigravity_signed_out":{"driver":"antigravity","displayName":"Signed out","enabled":true},
+                "antigravity_work":{"driver":"antigravity","displayName":"Work account","config":{"enabled":true}}
             }}"#,
         )
         .unwrap();
@@ -329,12 +329,31 @@ mod tests {
     }
 
     #[test]
-    fn the_default_account_counts_before_t3_code_lists_it() {
+    fn accounts_follow_t3_codes_enabled_rules() {
+        let runs = |entry: &str| runs_in_t3_code(&serde_json::from_str(entry).unwrap());
+        assert!(runs(r#"{"enabled":true}"#));
+        assert!(runs(r#"{"config":{"enabled":true}}"#));
+        // Antigravity is off unless something turns it on.
+        assert!(!runs(r#"{}"#));
+        assert!(!runs(r#"{"config":{}}"#));
+        // An explicit false in either place wins.
+        assert!(!runs(r#"{"enabled":false,"config":{"enabled":true}}"#));
+        assert!(!runs(r#"{"enabled":true,"config":{"enabled":false}}"#));
+        assert!(!runs(r#"{"enabled":"yes","config":["enabled"]}"#));
+    }
+
+    #[test]
+    fn the_default_profile_counts_only_once_t3_code_lists_it() {
         let temp = tempfile::tempdir().unwrap();
         let folder = profile(temp.path(), "antigravity", true);
-        let accounts = signed_in_accounts(temp.path()).unwrap();
+        assert!(signed_in_accounts(temp.path()).unwrap().is_empty());
+        fs::write(
+            temp.path().join("settings.json"),
+            r#"{"providerInstances":{"antigravity":{"driver":"antigravity","enabled":true}}}"#,
+        )
+        .unwrap();
         assert_eq!(
-            accounts,
+            signed_in_accounts(temp.path()).unwrap(),
             vec![T3Account {
                 name: "Antigravity".into(),
                 folder
@@ -345,6 +364,25 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn folders_fold_separators_and_case_only_on_windows() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("Profile");
+        fs::create_dir_all(&folder).unwrap();
+        let text = folder.to_string_lossy().into_owned();
+        assert!(same_folder(&folder, Path::new(&format!("{text}/"))));
+        if cfg!(windows) {
+            assert!(same_folder(&folder, Path::new(&text.replace('\\', "/"))));
+            assert!(same_folder(&folder, Path::new(&text.to_uppercase())));
+        } else {
+            assert!(!same_folder(Path::new("/t3/a\\b"), Path::new("/t3/a/b")));
+            assert!(!same_folder(
+                Path::new("/t3/Profile"),
+                Path::new("/t3/profile")
+            ));
+        }
     }
 
     #[test]
