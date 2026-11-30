@@ -87,6 +87,10 @@ pub fn apply(settings: &Settings) {
     crate::ui::theme::apply_appearance(settings.accent_color);
     // Names and badges are read by every surface; publish them first.
     crate::providers::instances::publish(&settings.instances);
+    // The sandbox must not adopt the real T3 Code accounts.
+    crate::providers::antigravity::t3_sync::apply(
+        settings.follow_t3_code_accounts && !crate::platform::paths::fake_sandbox(),
+    );
     #[cfg(windows)]
     gpui::set_software_rendering(settings.software_rendering);
     crate::surfaces::notifications::set_sound_enabled(settings.notifications.sound);

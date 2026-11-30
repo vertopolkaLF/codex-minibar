@@ -888,6 +888,8 @@ use-two-columns = Utiliser deux colonnes
 
 # src/ui/settings_window/customize.rs
 several-accounts-of-one-provider = Plusieurs comptes d'un même fournisseur
+follow-t3-code-accounts = Ajouter automatiquement les comptes T3 Code
+follow-t3-code-accounts-description = Chaque compte Antigravity connecté dans T3 Code obtient ici sa propre instance, avec son nom dans T3 Code.
 
 # src/ui/settings_window/customize.rs
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = Des onglets séparés donnent à chaque instance son propre onglet. Groupé affiche un onglet par fournisseur, avec un sélecteur de compte ou chaque compte empilé.

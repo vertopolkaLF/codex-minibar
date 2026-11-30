@@ -610,6 +610,8 @@ start-editing = 开始编辑
 use-two-columns = 使用双列
 
 several-accounts-of-one-provider = 同一提供商的多个账户
+follow-t3-code-accounts = 自动添加 T3 Code 账户
+follow-t3-code-accounts-description = 你在 T3 Code 中登录的每个 Antigravity 账户都会在这里获得一个与 T3 Code 中同名的实例。
 
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = 独立标签页为每个实例提供一个标签页。分组模式为每个提供商显示一个标签页，可切换账户或堆叠显示所有账户。
 

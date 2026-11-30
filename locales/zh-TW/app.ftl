@@ -610,6 +610,8 @@ start-editing = 開始編輯
 use-two-columns = 使用雙欄
 
 several-accounts-of-one-provider = 同一服務供應商的多個帳號
+follow-t3-code-accounts = 自動新增 T3 Code 帳戶
+follow-t3-code-accounts-description = 你在 T3 Code 中登入的每個 Antigravity 帳戶都會在這裡取得一個與 T3 Code 中同名的執行個體。
 
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = 獨立分頁為每個執行個體提供一個分頁。分組模式為每個服務供應商顯示一個分頁，可切換帳號或堆疊顯示所有帳號。
 

@@ -887,6 +887,8 @@ use-two-columns = Verwenden Sie zwei Spalten
 
 # src/ui/settings_window/customize.rs
 several-accounts-of-one-provider = Mehrere Konten eines Anbieters
+follow-t3-code-accounts = T3-Code-Konten automatisch hinzufügen
+follow-t3-code-accounts-description = Jedes Antigravity-Konto, mit dem Sie sich in T3 Code anmelden, erhält hier eine eigene Instanz mit seinem Namen aus T3 Code.
 
 # src/ui/settings_window/customize.rs
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = Separate Registerkarten geben jeder Instanz eine eigene Registerkarte. „Gruppiert“ zeigt eine Registerkarte pro Anbieter, mit einem Kontowechsler oder jedem gestapelten Konto.

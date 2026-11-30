@@ -884,6 +884,8 @@ use-two-columns = 2 つの列を使用する
 
 # src/ui/settings_window/customize.rs
 several-accounts-of-one-provider = 1 つのプロバイダーの複数のアカウント
+follow-t3-code-accounts = T3 Code のアカウントを自動で追加
+follow-t3-code-accounts-description = T3 Code でサインインした Antigravity アカウントごとに、T3 Code と同じ名前のインスタンスがここに追加されます。
 
 # src/ui/settings_window/customize.rs
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = 個別のタブにより、すべてのインスタンスに独自のタブが与えられます。グループ化すると、プロバイダーごとに 1 つのタブが表示され、アカウント スイッチャーまたはすべてのアカウントがスタックされます。

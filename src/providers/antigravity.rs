@@ -3,6 +3,8 @@
 mod profile;
 mod usage;
 
+pub mod t3_sync;
+
 use std::{
     env,
     path::{Path, PathBuf},
@@ -278,6 +280,14 @@ fn cli_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
             user_bins: false,
         },
     )
+}
+
+/// `T3CODE_HOME`, or `~/.t3`.
+fn t3_code_home() -> Option<PathBuf> {
+    env::var_os("T3CODE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".t3")))
 }
 
 fn is_desktop_app_name(path: &Path) -> bool {

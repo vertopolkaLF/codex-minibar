@@ -2148,6 +2148,9 @@ pub struct Settings {
     /// Provider instances in the user's order for the Settings sidebar and
     /// popup tabs. Each one is an independent provider.
     pub instances: Vec<ProviderInstance>,
+    /// Adds an Antigravity instance for each account signed in to T3 Code
+    /// that no instance reads yet.
+    pub follow_t3_code_accounts: bool,
     /// Separate tabs per instance, or one tab per driver.
     pub popup_tab_mode: PopupTabMode,
     /// Driver id -> instance id selected in a grouped tab's switcher.
@@ -2268,6 +2271,7 @@ impl Default for Settings {
                 .into_iter()
                 .map(ProviderInstance::primary)
                 .collect(),
+            follow_t3_code_accounts: false,
             popup_tab_mode: PopupTabMode::default(),
             grouped_tab_selection: BTreeMap::new(),
             popup_two_columns: false,
