@@ -1305,6 +1305,9 @@ claude-code-cli = Claude Code CLI
 cursor-app = Aplicación Cursor
 
 antigravity-app = Aplicación Antigravity
+antigravity-profile-folder = Carpeta del perfil de Antigravity
+antigravity-default-profile = Déjalo vacío para usar el inicio de sesión predeterminado de agy, o selecciona el GEMINI_HOME de un perfil con sesión iniciada.
+antigravity-isolated-profile = Selecciona un perfil de T3 Code con sesión iniciada, o define GEMINI_HOME con esta carpeta y ejecuta agy acp --login en modo SSH.
 
 grok-cli = Grok CLI
 

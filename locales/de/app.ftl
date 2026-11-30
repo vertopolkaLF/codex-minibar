@@ -1911,6 +1911,9 @@ cursor-app = Cursor-App
 
 # src/ui/settings_window/providers.rs
 antigravity-app = Antigravity-App
+antigravity-profile-folder = Antigravity-Profilordner
+antigravity-default-profile = Leer lassen, um die Standardanmeldung von agy zu verwenden, oder das GEMINI_HOME eines angemeldeten Profils auswählen.
+antigravity-isolated-profile = Ein angemeldetes T3-Code-Profil auswählen oder GEMINI_HOME auf diesen Ordner setzen und agy acp --login im SSH-Modus ausführen.
 
 # src/ui/settings_window/providers.rs
 grok-cli = Grok CLI
