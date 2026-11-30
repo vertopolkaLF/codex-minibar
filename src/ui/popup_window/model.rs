@@ -248,6 +248,23 @@ impl Card<'_> {
     }
 }
 
+/// The heading's account text: the instance's own name and the account the
+/// provider reports (an email or organization), both when they differ, so
+/// several accounts named by the user still show which login each one is.
+pub(crate) fn account_heading(
+    instance_name: Option<String>,
+    reported: Option<&str>,
+) -> Option<String> {
+    let reported = reported.map(str::trim).filter(|name| !name.is_empty());
+    match (instance_name, reported) {
+        (Some(name), Some(account)) if !name.eq_ignore_ascii_case(account) => {
+            Some(format!("{name} \u{00b7} {account}"))
+        }
+        (Some(name), _) => Some(name),
+        (None, account) => account.map(str::to_owned),
+    }
+}
+
 /// Titles of the monthly, 5-hour and secondary quota windows of a driver.
 pub(crate) fn limit_labels(kind: ProviderKind) -> (&'static str, &'static str, &'static str) {
     let titles = crate::providers::registry::descriptor(kind).limit_titles;
@@ -288,9 +305,10 @@ pub(crate) fn provider_cards<'a>(
             .flatten(),
         account_name: (options.show_account_name && !single_openrouter_account)
             .then(|| {
-                Some(provider.display_name())
-                    .filter(|name| name != kind.display_name())
-                    .or_else(|| limits.account_name.clone())
+                account_heading(
+                    Some(provider.display_name()).filter(|name| name != kind.display_name()),
+                    limits.account_name.as_deref(),
+                )
             })
             .flatten(),
         balance_microusd: single_openrouter_account

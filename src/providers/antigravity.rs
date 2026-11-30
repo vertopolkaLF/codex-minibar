@@ -90,7 +90,8 @@ impl LimitProvider for AntigravityClient {
                 QUOTA_API_BASE,
                 &session.access_token,
                 project,
-            );
+            )
+            .map(|limits| signed_in_as(limits, session.email));
         }
         let session = self.fresh_session()?;
         read_remote_limits_for_project(
@@ -100,7 +101,15 @@ impl LimitProvider for AntigravityClient {
             &session.access_token,
             None,
         )
+        .map(|limits| signed_in_as(limits, session.email))
     }
+}
+
+/// Names the signed-in account, which tells accounts apart in the popup when
+/// "Show account name" is on.
+fn signed_in_as(mut limits: RateLimits, email: Option<String>) -> RateLimits {
+    limits.account_name = email;
+    limits
 }
 
 pub(crate) static DRIVER: Driver = Driver {
@@ -222,6 +231,8 @@ pub fn desktop_app(explicit: Option<&Path>) -> Option<PathBuf> {
 struct AntigravitySession {
     access_token: String,
     expires_at: Option<DateTime<Utc>>,
+    /// The Google account agy signed in with, when its token file names it.
+    email: Option<String>,
 }
 
 fn recover_stale_session(
@@ -335,9 +346,16 @@ fn parse_credential_blob(blob: &[u8]) -> Result<AntigravitySession> {
         .get("expiry")
         .or_else(|| token.get("expiry_date"))
         .and_then(parse_expiry);
+    let email = root
+        .get("id_token_email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+        .map(str::to_owned);
     Ok(AntigravitySession {
         access_token,
         expires_at,
+        email,
     })
 }
 
@@ -772,6 +790,23 @@ mod tests {
     type RecordedRequests = Vec<(String, Value)>;
 
     #[test]
+    fn reads_the_signed_in_email_beside_the_token() {
+        let raw = r#"{"token":{"access_token":"secret","expiry":"2099-01-01T00:00:00Z"},"id_token_email":" someone@example.com "}"#;
+        assert_eq!(
+            parse_credential_blob(raw.as_bytes())
+                .unwrap()
+                .email
+                .as_deref(),
+            Some("someone@example.com")
+        );
+        let unnamed = r#"{"token":{"access_token":"secret"},"id_token_email":""}"#;
+        assert_eq!(
+            parse_credential_blob(unnamed.as_bytes()).unwrap().email,
+            None
+        );
+    }
+
+    #[test]
     fn parses_go_keyring_credential_wrapper() {
         let raw = r#"{"token":{"access_token":"secret","expiry":"2099-01-01T00:00:00Z"}}"#;
         let wrapped = format!("go-keyring-base64:{}", STANDARD.encode(raw));
@@ -816,6 +851,7 @@ mod tests {
         AntigravitySession {
             access_token: "secret".into(),
             expires_at: parse_timestamp(expiry),
+            email: None,
         }
     }
 
