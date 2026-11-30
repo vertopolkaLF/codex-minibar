@@ -109,6 +109,9 @@ See spending per key and manage OpenRouter API keys from the popup's OpenRouter 
   a weather-button glance, progress rings, nested rings, dials, bars or level
   meters, with a pace mark on the graphics. Hover one for a flyout with every quota and its reset
   time; click it to open the popup on Home or that provider's tab, at that end of the taskbar.
+  With several accounts of one provider, **Combine all accounts** turns a widget into their
+  total: each quota shows the average left and how many accounts still have some, and the
+  flyout says when the next spent account comes back.
 - Ongoing Codex, Claude and Cursor incidents from their public status pages, with an optional
   notification when a new incident starts. Only components that affect each provider's coding
   tools count.

@@ -697,10 +697,21 @@ impl SettingsWindow {
             .on_click(close.clone());
         // The body scrolls once it outgrows the window; without this the
         // flex column squeezes its sections (cards, the picker) to nothing
-        // instead.
+        // instead. Each wrapper is a full-width flex column so its section
+        // stretches across the dialog: a content-sized wrapper left card
+        // rows only as wide as their text, so their trailing controls
+        // stopped short of the right edge.
         let body = body
             .into_iter()
-            .map(|section| div().flex_none().child(section).into_any_element())
+            .map(|section| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w_full()
+                    .child(section)
+                    .into_any_element()
+            })
             .collect();
         kit::dialog(
             k,

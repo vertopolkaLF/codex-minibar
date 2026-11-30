@@ -1766,6 +1766,10 @@ pub struct TaskbarWidget {
     /// Marks where an even burn would be on rings, bars and meters.
     #[serde(default = "default_true")]
     pub show_pace: bool,
+    /// Combines every enabled account of the first indicator's provider:
+    /// each quota shows the average left and how many accounts have some.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_accounts: bool,
 }
 
 impl TaskbarWidget {
@@ -1787,6 +1791,7 @@ impl TaskbarWidget {
             show_values: true,
             reset: TaskbarResetDisplay::Countdown,
             show_pace: true,
+            all_accounts: false,
         }
     }
 
@@ -1796,12 +1801,38 @@ impl TaskbarWidget {
         copy
     }
 
+    /// Whether every indicator reads the same provider, so the widget can
+    /// combine that provider's accounts.
+    pub fn single_provider(&self) -> bool {
+        let mut kinds = self
+            .indicators
+            .iter()
+            .filter_map(TrayIndicator::provider)
+            .map(ProviderId::kind);
+        kinds
+            .next()
+            .is_some_and(|first| kinds.all(|kind| kind == first))
+    }
+
+    /// Whether the widget combines every account of its provider. A widget
+    /// that mixes providers reads each indicator's own instance even with
+    /// `all_accounts` on, so no row reads another provider's accounts.
+    pub fn combines_accounts(&self) -> bool {
+        self.all_accounts && self.single_provider()
+    }
+
     /// The instance a click opens: the first indicator's.
     pub fn provider(&self) -> Option<ProviderId> {
         self.indicators.iter().find_map(TrayIndicator::provider)
     }
 
     pub fn is_visible_for(&self, instances: &[ProviderInstance]) -> bool {
+        if self.combines_accounts() {
+            let kind = self.provider().map(ProviderId::kind);
+            return instances
+                .iter()
+                .any(|instance| instance.enabled && Some(instance.driver) == kind);
+        }
         self.indicators.iter().any(|indicator| {
             instances
                 .iter()

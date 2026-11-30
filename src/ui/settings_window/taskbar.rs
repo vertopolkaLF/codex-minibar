@@ -70,16 +70,29 @@ enum WidgetOption {
     Reset(TaskbarResetDisplay),
 }
 
-/// What this style can show, in the order the card lists it.
-fn widget_options(widget: &TaskbarWidget) -> Vec<WidgetOption> {
+/// What this style can show, in the order the card lists it. `accounts`
+/// counts the enabled accounts of the widget's provider.
+fn widget_options(widget: &TaskbarWidget, accounts: usize) -> Vec<WidgetOption> {
     let style = widget.style;
-    let mut options = vec![WidgetOption::Toggle(WidgetToggle {
+    let mut options = Vec::new();
+    // Offered once the provider has several accounts and every indicator
+    // reads that provider, and kept while on so it can be turned off again.
+    if (accounts > 1 && widget.single_provider()) || widget.all_accounts {
+        options.push(WidgetOption::Toggle(WidgetToggle {
+            id: "all-accounts",
+            title: "taskbar-all-accounts",
+            description: "taskbar-all-accounts-description",
+            value: widget.all_accounts,
+            set: |widget, value| widget.all_accounts = value,
+        }));
+    }
+    options.push(WidgetOption::Toggle(WidgetToggle {
         id: "icon",
         title: "taskbar-show-provider-icon",
         description: "taskbar-show-provider-icon-description",
         value: widget.show_icon,
         set: |widget, value| widget.show_icon = value,
-    })];
+    }));
     options.push(WidgetOption::Toggle(WidgetToggle {
         id: "values",
         title: "taskbar-show-values",
@@ -130,6 +143,12 @@ fn widget_title(index: usize) -> String {
 
 fn widget_summary(widget: &TaskbarWidget) -> String {
     let style = style_label(widget.style);
+    if widget.combines_accounts()
+        && let Some(provider) = widget.provider()
+    {
+        let title = crate::surfaces::taskbar::model::combined_title(provider.kind());
+        return format!("{style} · {title}");
+    }
     let mut providers: Vec<String> = Vec::new();
     for provider in widget.indicators.iter().filter_map(TrayIndicator::provider) {
         let name = provider.qualified_name();
@@ -474,7 +493,16 @@ impl SettingsWindow {
             crate::i18n::tr("taskbar-content"),
             crate::i18n::tr("taskbar-content-hint"),
         ));
-        let options = widget_options(&widget);
+        let kind = widget
+            .provider()
+            .map(crate::providers::instances::ProviderId::kind);
+        let accounts = self
+            .settings
+            .instances
+            .iter()
+            .filter(|instance| instance.enabled && Some(instance.driver) == kind)
+            .count();
+        let options = widget_options(&widget, accounts);
         let widget_id = widget.id.clone();
         body.push(kit::card_of(k, |k| {
             options
