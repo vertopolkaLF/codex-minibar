@@ -1302,6 +1302,9 @@ claude-code-cli = Claude Code CLI
 cursor-app = Cursor 应用
 
 antigravity-app = Antigravity 应用
+antigravity-profile-folder = Antigravity 配置文件夹
+antigravity-default-profile = 留空以使用 agy 的默认登录，或选择已登录配置文件的 GEMINI_HOME。
+antigravity-isolated-profile = 选择已登录的 T3 Code 配置文件，或将 GEMINI_HOME 设为此文件夹并在 SSH 模式下运行 agy acp --login。
 
 grok-cli = Grok CLI
 
