@@ -44,15 +44,26 @@ starts, so nothing is unpacked or recorded and no quota is used; it takes about
 two seconds.
 
 Minibar tries the configured or installed CLI first, then the copies T3 Code
-keeps in `<T3CODE_HOME>/tools/antigravity-acp/<platform>/versions/`, newest
-first. It moves on to the next agy when one does not start, does not speak the
-protocol, exits, or does not answer in time. Only agy declining the account
-itself ends the renewal. Renewal never signs in interactively: agy gets Minibar
-itself as its `BROWSER`, started with `--antigravity-discard-url`, which exits
-at once.
+keeps in `<T3CODE_HOME>/tools/<platform>-<arch>/versions/` for this
+architecture, newest first, then those for other architectures of the same
+platform. One binary reached through two paths is tried once. T3 Code's copies
+are found only when `T3CODE_HOME` is unset, blank or absolute: T3 Code resolves
+a relative one against its own working folder, so Minibar skips them rather
+than guess, and does not fall back to `~/.t3`.
+
+After each agy, the profile's token file decides: a current token ends the
+renewal, even if agy reported an error, and an expired one moves on to the next
+agy, even if agy answered. Only agy declining the account itself ends the
+renewal early: `authenticate` failing with -32603 (what agy 1.5 answers for a
+profile it cannot sign in with) or ACP's `auth_required` (-32000). A reply must
+be a JSON-RPC 2.0 response with exactly one of `result` and `error`. Renewal
+never signs in interactively: agy gets Minibar itself as its `BROWSER`, started
+with `--antigravity-discard-url`, which exits at once.
 
 Each agy gets at most two minutes from start to exit, and a renewal at most
-three minutes across all of them. A watchdog thread enforces the deadline by
+three minutes across all of them, not counting the wait for its turn behind
+other profiles. A profile whose token turned current during that wait starts
+no agy. A watchdog thread enforces the deadline by
 ending agy together with everything it started: a kill-on-close job object on
 Windows (agy starts suspended until it is in the job), a process group
 elsewhere. That also frees any read or write still blocked on agy's pipes.

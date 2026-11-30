@@ -54,9 +54,11 @@ const MAX_LINE: usize = 1 << 20;
 /// Lines read ahead of the exchange; agy waits when they are not taken.
 const READ_AHEAD: usize = 64;
 
-/// JSON-RPC codes for a request agy could not take at all: its build does
-/// not speak this protocol, rather than declining the account.
-const PROTOCOL_ERRORS: [i64; 4] = [-32700, -32600, -32601, -32602];
+/// `authenticate` error codes that mean the account itself was declined.
+/// agy 1.5 (the build T3 Code ships) answers -32603 for a profile it cannot
+/// sign in with, such as a signed-out one; -32000 is ACP's `auth_required`.
+/// Any other failure may belong to one agy build, so the next one is tried.
+const DECLINED: [i64; 2] = [-32603, -32000];
 
 /// Inherited variables that would point agy at another account, project or
 /// browser. T3 Code clears the same list before it starts agy.
@@ -116,15 +118,21 @@ pub(super) enum Failure {
     Unwritable {
         method: &'static str,
     },
+    /// The reply carried the request's id but was not a JSON-RPC 2.0
+    /// response with exactly one of `result` and `error`.
+    Malformed {
+        method: &'static str,
+    },
+    /// agy finished the exchange but the profile's token is still expired.
+    LeftExpired,
 }
 
 impl Failure {
-    /// agy declining the account itself ends a renewal. Every other failure
-    /// may belong to that agy build, so the next one is tried.
+    /// agy declining the account itself ends a renewal; see [`DECLINED`].
     fn is_sign_in_refusal(self) -> bool {
         matches!(
             self,
-            Self::Refused { method: "authenticate", code } if !PROTOCOL_ERRORS.contains(&code)
+            Self::Refused { method: "authenticate", code } if DECLINED.contains(&code)
         )
     }
 }
@@ -142,6 +150,8 @@ impl fmt::Display for Failure {
                 write!(f, "agy sent an oversized message during {method}")
             }
             Self::Unwritable { method } => write!(f, "agy stopped reading during {method}"),
+            Self::Malformed { method } => write!(f, "agy sent a malformed reply to {method}"),
+            Self::LeftExpired => write!(f, "agy left the sign-in expired"),
         }
     }
 }
@@ -150,22 +160,37 @@ impl std::error::Error for Failure {}
 
 /// Lets agy renew the sign-in stored in the profile at `home`: the
 /// configured or installed CLI first, then the copies T3 Code keeps for its
-/// own profiles.
-pub(super) fn renew(home: &Path, cli_folder: Option<&Path>) -> anyhow::Result<()> {
+/// own profiles. `current` reads whether the profile's token is current now;
+/// it decides success, whatever agy answered.
+pub(super) fn renew(
+    home: &Path,
+    cli_folder: Option<&Path>,
+    current: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
     let _turn = RENEWING.lock().unwrap_or_else(PoisonError::into_inner);
+    // T3 Code may have renewed it while this profile waited for its turn.
+    if current() {
+        return Ok(());
+    }
     let budget = Instant::now() + RENEWAL_BUDGET;
-    try_each(candidates(cli_folder), budget, |program, deadline| {
-        attempt(program, home, deadline)
-    })
+    try_each(
+        candidates(cli_folder),
+        budget,
+        |program, deadline| attempt(program, home, deadline),
+        current,
+    )
     .map_err(anyhow::Error::new)
 }
 
-/// Tries each agy until one renews the sign-in or declines the account,
-/// while `budget` lasts. The last failure explains a renewal nobody made.
+/// Tries each agy until the profile's token is current or the account is
+/// declined, while `budget` lasts. The token is checked after every attempt:
+/// agy can rewrite it and still fail the exchange, or finish the exchange
+/// and leave it expired. The last failure explains a renewal nobody made.
 fn try_each(
     candidates: impl IntoIterator<Item = PathBuf>,
     budget: Instant,
     mut attempt: impl FnMut(&Path, Duration) -> Result<(), Failure>,
+    current: impl Fn() -> bool,
 ) -> Result<(), Failure> {
     let mut last = Failure::NotInstalled;
     for program in candidates {
@@ -173,8 +198,12 @@ fn try_each(
         if left.is_zero() {
             break;
         }
-        match attempt(&program, left.min(ATTEMPT_DEADLINE)) {
-            Ok(()) => return Ok(()),
+        let outcome = attempt(&program, left.min(ATTEMPT_DEADLINE));
+        if current() {
+            return Ok(());
+        }
+        match outcome {
+            Ok(()) => last = Failure::LeftExpired,
             Err(failure) if failure.is_sign_in_refusal() => return Err(failure),
             Err(failure) => last = failure,
         }
@@ -182,49 +211,71 @@ fn try_each(
     Err(last)
 }
 
+/// The configured or installed CLI first, then T3 Code's copies; one
+/// binary reached by two paths (a symlink into T3 Code's tools) is tried
+/// once, at its first place.
 fn candidates(cli_folder: Option<&Path>) -> Vec<PathBuf> {
-    let mut candidates = super::cli_candidates(cli_folder);
     let tools = super::t3_code_home().map(|home| home.join("tools").join("antigravity-acp"));
-    for program in tools.as_deref().map(t3_code_copies).unwrap_or_default() {
-        if !candidates.contains(&program) {
-            candidates.push(program);
-        }
-    }
-    candidates
+    let copies = tools.as_deref().map(t3_code_copies).unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    super::cli_candidates(cli_folder)
+        .into_iter()
+        .chain(copies)
+        .filter(|program| seen.insert(support::path_identity(program)))
+        .collect()
 }
 
-/// The agy builds T3 Code downloaded for this platform, newest first:
-/// `<tools>/<platform>-<arch>/versions/<build>/agy[.exe]`.
-fn t3_code_copies(tools: &Path) -> Vec<PathBuf> {
-    let (platform, name) = if cfg!(windows) {
-        ("win32", "agy.exe")
+/// T3 Code's folder for this platform and architecture, such as `win32-x64`.
+fn native_tools_folder() -> String {
+    let platform = if cfg!(windows) {
+        "win32"
     } else if cfg!(target_os = "macos") {
-        ("darwin", "agy")
+        "darwin"
     } else {
-        ("linux", "agy")
+        "linux"
     };
+    let arch = match env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    format!("{platform}-{arch}")
+}
+
+/// The agy builds T3 Code downloaded for this platform:
+/// `<tools>/<platform>-<arch>/versions/<build>/agy[.exe]`. Builds for this
+/// architecture come first, newest first; other architectures of the same
+/// platform (which may run emulated) follow.
+fn t3_code_copies(tools: &Path) -> Vec<PathBuf> {
+    let native = native_tools_folder();
+    let platform = native.split('-').next().unwrap_or_default().to_owned() + "-";
+    let name = if cfg!(windows) { "agy.exe" } else { "agy" };
     let mut copies = fs::read_dir(tools)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(platform))
-        .flat_map(|entry| {
-            fs::read_dir(entry.path().join("versions"))
+        .filter_map(|entry| {
+            let folder = entry.file_name().to_string_lossy().into_owned();
+            folder
+                .starts_with(&platform)
+                .then(|| (folder == native, entry.path()))
+        })
+        .flat_map(|(is_native, folder)| {
+            fs::read_dir(folder.join("versions"))
                 .into_iter()
                 .flatten()
                 .flatten()
+                .map(move |build| (is_native, build))
         })
-        .filter_map(|build| {
+        .filter_map(|(is_native, build)| {
             let program = build.path().join(name);
             let metadata = fs::metadata(&program).ok().filter(fs::Metadata::is_file)?;
-            Some((
-                metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                program,
-            ))
+            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((!is_native, std::cmp::Reverse(modified), program))
         })
         .collect::<Vec<_>>();
-    copies.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    copies.into_iter().map(|(_, program)| program).collect()
+    copies.sort();
+    copies.into_iter().map(|(_, _, program)| program).collect()
 }
 
 fn acp_command(program: &Path, home: &Path) -> Command {
@@ -267,7 +318,12 @@ fn discard_browser_command() -> Option<String> {
 }
 
 fn browser_command_for(exe: &str) -> Option<String> {
-    let exe = exe.replace('\\', "/");
+    // `\` separates folders only on Windows; elsewhere it is a name character.
+    let exe = if cfg!(windows) {
+        exe.replace('\\', "/")
+    } else {
+        exe.to_owned()
+    };
     let list_separator = if cfg!(windows) { ';' } else { ':' };
     if exe.contains(['\'', '%', list_separator]) {
         return None;
@@ -370,13 +426,15 @@ fn read_lines(output: impl Read + Send + 'static) -> Receiver<Line> {
         loop {
             line.clear();
             match (&mut reader)
-                .take(MAX_LINE as u64)
+                .take(MAX_LINE as u64 + 1)
                 .read_until(b'\n', &mut line)
             {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            if line.len() == MAX_LINE && !line.ends_with(b"\n") {
+            // One byte past the limit tells a longer line from one that
+            // ends at the limit with the output.
+            if line.len() > MAX_LINE && !line.ends_with(b"\n") {
                 let _ = sender.send(Line::Oversized);
                 break;
             }
@@ -456,11 +514,15 @@ fn request(
         let asks = message.get("method").is_some();
         match message.get("id") {
             Some(answer) if !asks && answer.as_u64() == Some(id) => {
-                if let Some(error) = message.get("error") {
-                    let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
-                    return Err(Failure::Refused { method, code });
-                }
-                return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+                let version = message.get("jsonrpc").and_then(Value::as_str);
+                return match (version, message.get("result"), message.get("error")) {
+                    (Some("2.0"), Some(result), None) => Ok(result.clone()),
+                    (Some("2.0"), None, Some(error)) => Err(Failure::Refused {
+                        method,
+                        code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
+                    }),
+                    _ => Err(Failure::Malformed { method }),
+                };
             }
             Some(asked) if asks => send(
                 writer,
@@ -657,16 +719,48 @@ mod tests {
     }
 
     #[test]
-    fn protocol_errors_are_not_sign_in_refusals() {
+    fn only_a_declined_account_is_a_sign_in_refusal() {
         let (initialize, _) = exchange(&[
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"unsupported"}}"#,
         ]);
         assert!(!initialize.unwrap_err().is_sign_in_refusal());
-        let (unknown_method, _) = exchange(&[
-            r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
-            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}"#,
+        for (code, declined) in [
+            (-32603, true),
+            (-32000, true),
+            (-32601, false),
+            (-32001, false),
+        ] {
+            let failure = Failure::Refused {
+                method: "authenticate",
+                code,
+            };
+            assert_eq!(failure.is_sign_in_refusal(), declined, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_reply_must_be_a_json_rpc_response() {
+        for reply in [
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32603}}"#,
+            r#"{"jsonrpc":"1.0","id":1,"result":{}}"#,
+            r#"{"id":1,"result":{}}"#,
+        ] {
+            let (result, sent) = exchange(&[reply]);
+            assert_eq!(
+                result,
+                Err(Failure::Malformed {
+                    method: "initialize"
+                }),
+                "{reply}"
+            );
+            assert_eq!(sent.len(), 1, "authenticate follows only a real reply");
+        }
+        let (result, _) = exchange(&[
+            r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":null}"#,
         ]);
-        assert!(!unknown_method.unwrap_err().is_sign_in_refusal());
+        assert_eq!(result, Ok(()));
     }
 
     #[test]
@@ -734,41 +828,102 @@ mod tests {
     }
 
     #[test]
+    fn a_last_line_at_the_limit_is_whole() {
+        let at_limit = read_lines(io::Cursor::new(vec![b'x'; MAX_LINE]));
+        assert!(matches!(at_limit.recv(), Ok(Line::Text(text)) if text.len() == MAX_LINE));
+        let over = read_lines(io::Cursor::new(vec![b'x'; MAX_LINE + 1]));
+        assert!(matches!(over.recv(), Ok(Line::Oversized)));
+    }
+
+    #[test]
     fn the_next_agy_is_tried_unless_the_account_is_declined() {
         let budget = Instant::now() + Duration::from_secs(60);
         let programs = || ["installed", "t3-new", "t3-old"].map(PathBuf::from);
+        let renewed = std::cell::Cell::new(false);
         let mut tried = Vec::new();
-        let result = try_each(programs(), budget, |program, _| {
-            tried.push(program.to_path_buf());
-            match program.to_str() {
-                Some("installed") => Err(Failure::Stopped {
-                    method: "initialize",
-                }),
-                _ => Ok(()),
-            }
-        });
+        let result = try_each(
+            programs(),
+            budget,
+            |program, _| {
+                tried.push(program.to_path_buf());
+                if program == Path::new("installed") {
+                    return Err(Failure::Stopped {
+                        method: "initialize",
+                    });
+                }
+                renewed.set(true);
+                Ok(())
+            },
+            || renewed.get(),
+        );
         assert_eq!(result, Ok(()));
         assert_eq!(tried, ["installed", "t3-new"].map(PathBuf::from));
 
         let mut tried = 0;
         let declined = Failure::Refused {
             method: "authenticate",
-            code: -32000,
+            code: -32603,
         };
-        let result = try_each(programs(), budget, |_, _| {
-            tried += 1;
-            Err(declined)
-        });
+        let result = try_each(
+            programs(),
+            budget,
+            |_, _| {
+                tried += 1;
+                Err(declined)
+            },
+            || false,
+        );
         assert_eq!((result, tried), (Err(declined), 1));
 
-        let result = try_each(programs(), budget, |_, _| {
-            Err(Failure::NotStarted(io::ErrorKind::NotFound))
-        });
+        let result = try_each(
+            programs(),
+            budget,
+            |_, _| Err(Failure::NotStarted(io::ErrorKind::NotFound)),
+            || false,
+        );
         assert_eq!(result, Err(Failure::NotStarted(io::ErrorKind::NotFound)));
         assert_eq!(
-            try_each(Vec::new(), budget, |_, _| Ok(())),
+            try_each(Vec::new(), budget, |_, _| Ok(()), || false),
             Err(Failure::NotInstalled)
         );
+    }
+
+    #[test]
+    fn the_token_on_disk_decides_whatever_agy_answered() {
+        let budget = Instant::now() + Duration::from_secs(60);
+        let programs = || ["first", "second"].map(PathBuf::from);
+        // agy rewrote the token, then failed before answering.
+        let mut tried = 0;
+        let result = try_each(
+            programs(),
+            budget,
+            |_, _| {
+                tried += 1;
+                Err(Failure::Stopped {
+                    method: "authenticate",
+                })
+            },
+            || true,
+        );
+        assert_eq!((result, tried), (Ok(()), 1));
+        // agy answered but left the token expired: the next one is tried.
+        let mut tried = 0;
+        let result = try_each(
+            programs(),
+            budget,
+            |_, _| {
+                tried += 1;
+                Ok(())
+            },
+            || false,
+        );
+        assert_eq!((result, tried), (Err(Failure::LeftExpired), 2));
+    }
+
+    #[test]
+    fn a_token_renewed_while_waiting_starts_no_agy() {
+        let missing = Path::new("no-such-profile");
+        assert!(renew(missing, Some(missing), &|| true).is_ok());
     }
 
     #[test]
@@ -784,13 +939,19 @@ mod tests {
                     method: "initialize",
                 })
             },
+            || false,
         );
         assert!(
             deadlines
                 .iter()
                 .all(|deadline| *deadline <= Duration::from_secs(30))
         );
-        let spent = try_each(["a"].map(PathBuf::from), Instant::now(), |_, _| Ok(()));
+        let spent = try_each(
+            ["a"].map(PathBuf::from),
+            Instant::now(),
+            |_, _| Ok(()),
+            || false,
+        );
         assert_eq!(spent, Err(Failure::NotInstalled));
     }
 
@@ -819,14 +980,14 @@ mod tests {
         let mut output = agy.child.stdout.take().unwrap();
         let (sender, closed) = mpsc::channel();
         thread::spawn(move || {
-            let _ = io::copy(&mut output, &mut io::sink());
-            let _ = sender.send(());
+            let _ = sender.send(io::copy(&mut output, &mut io::sink()).is_ok());
         });
         // Long enough for the wrapper to start its child.
         thread::sleep(Duration::from_millis(500));
         agy.stop();
-        assert!(
-            closed.recv_timeout(Duration::from_secs(10)).is_ok(),
+        assert_eq!(
+            closed.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
             "a process agy started kept running"
         );
     }
@@ -834,13 +995,24 @@ mod tests {
     #[test]
     fn an_agy_that_never_answers_is_ended_at_the_deadline() {
         let folder = tempfile::tempdir().unwrap();
+        let beat = folder.path().join("beat.txt");
+        // A wrapper that never answers, with a descendant that writes a
+        // heartbeat until it is ended.
         let program = if cfg!(windows) {
             let program = folder.path().join("agy.cmd");
-            fs::write(&program, "@ping -n 60 127.0.0.1\r\n").unwrap();
+            fs::write(
+                &program,
+                "@start \"\" /b cmd /d /c \"for /l %%i in (1,1,120) do @(echo x>>\"%~dp0beat.txt\"& ping -n 2 127.0.0.1 >nul)\"\r\n@ping -n 60 127.0.0.1 >nul\r\n",
+            )
+            .unwrap();
             program
         } else {
             let program = folder.path().join("agy");
-            fs::write(&program, "#!/bin/sh\nsleep 60\ntrue\n").unwrap();
+            fs::write(
+                &program,
+                "#!/bin/sh\n(while :; do echo x >> \"$(dirname \"$0\")/beat.txt\"; sleep 0.5; done) &\nsleep 60\n",
+            )
+            .unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -849,7 +1021,7 @@ mod tests {
             program
         };
         let started = Instant::now();
-        let result = attempt(&program, folder.path(), Duration::from_secs(2));
+        let result = attempt(&program, folder.path(), Duration::from_secs(3));
         // The watchdog may end agy just before the wait for its answer does.
         assert!(
             matches!(
@@ -863,6 +1035,11 @@ mod tests {
             "{result:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(15));
+        let size = || fs::metadata(&beat).map(|file| file.len()).unwrap_or(0);
+        assert!(size() > 0, "the descendant never started");
+        let ended = size();
+        thread::sleep(Duration::from_millis(2500));
+        assert_eq!(size(), ended, "a descendant outlived the deadline");
     }
 
     #[test]
@@ -876,6 +1053,12 @@ mod tests {
                 )
             );
         }
+        if !cfg!(windows) {
+            assert_eq!(
+                browser_command_for(r"/opt/tools\local/minibar").as_deref(),
+                Some(r"'/opt/tools\local/minibar' '--antigravity-discard-url' '%s'")
+            );
+        }
         assert_eq!(browser_command_for("/opt/it's/minibar"), None);
         assert_eq!(browser_command_for("/opt/100%/minibar"), None);
     }
@@ -883,28 +1066,36 @@ mod tests {
     #[test]
     fn t3_code_copies_are_found_newest_first_for_this_platform() {
         let tools = tempfile::tempdir().unwrap();
-        let (platform, other, name) = if cfg!(windows) {
-            ("win32-x64", "linux-x64", "agy.exe")
-        } else if cfg!(target_os = "macos") {
-            ("darwin-arm64", "win32-x64", "agy")
+        let native = native_tools_folder();
+        let platform = native.split('-').next().unwrap();
+        let emulated = if native.ends_with("-x64") {
+            format!("{platform}-arm64")
         } else {
-            ("linux-x64", "win32-x64", "agy")
+            format!("{platform}-x64")
         };
-        let build = |platform: &str, build: &str| {
-            let folder = tools.path().join(platform).join("versions").join(build);
+        let other_platform = if platform == "win32" {
+            "linux-x64"
+        } else {
+            "win32-x64"
+        };
+        let name = if cfg!(windows) { "agy.exe" } else { "agy" };
+        let build = |folder: &str, build: &str| {
+            let folder = tools.path().join(folder).join("versions").join(build);
             fs::create_dir_all(&folder).unwrap();
             let program = folder.join(name);
             fs::write(&program, b"").unwrap();
             program
         };
-        let old = build(platform, "old");
-        let new = build(platform, "new");
-        build(other, "foreign");
-        fs::create_dir_all(tools.path().join(platform).join("versions").join("empty")).unwrap();
+        let old = build(&native, "old");
+        let new = build(&native, "new");
+        // Newest of all, but for another architecture: after native builds.
+        let other_arch = build(&emulated, "newest");
+        build(other_platform, "foreign");
+        fs::create_dir_all(tools.path().join(&native).join("versions").join("empty")).unwrap();
         let file = fs::File::options().write(true).open(&old).unwrap();
         file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
             .unwrap();
-        assert_eq!(t3_code_copies(tools.path()), vec![new, old]);
+        assert_eq!(t3_code_copies(tools.path()), vec![new, old, other_arch]);
         assert!(t3_code_copies(&tools.path().join("missing")).is_empty());
     }
 }

@@ -29,7 +29,9 @@ pub(super) struct Profile {
     renew: Renew,
 }
 
-type Renew = fn(&Path, Option<&Path>) -> Result<()>;
+/// Renews the sign-in at a profile with the CLI in a folder, given a check of
+/// whether its token is current.
+type Renew = fn(&Path, Option<&Path>, &dyn Fn() -> bool) -> Result<()>;
 
 #[derive(Deserialize, PartialEq, Eq)]
 struct AcpCredential {
@@ -179,6 +181,14 @@ impl Profile {
         }
     }
 
+    /// The profile's CLI sign-in, if its token is current.
+    fn current_cli_session(&self) -> Option<AntigravitySession> {
+        match self.credential() {
+            Ok(Credential::Cli(session)) if !session_is_stale(session.expires_at) => Some(session),
+            _ => None,
+        }
+    }
+
     /// agy renews the access token from the refresh token it keeps in the
     /// profile; the renewed file is read back like any other sign-in.
     fn renew_cli_session(&mut self, cli_folder: Option<&Path>) -> Result<AntigravitySession> {
@@ -188,11 +198,17 @@ impl Profile {
         {
             bail!(crate::i18n::english(RENEWAL_FAILED));
         }
-        let renewed =
-            (self.renew)(&self.home, cli_folder).and_then(|()| match self.credential()? {
-                Credential::Cli(session) if !session_is_stale(session.expires_at) => Ok(session),
-                _ => bail!("agy left the profile without a current sign-in"),
-            });
+        let outcome = (self.renew)(&self.home, cli_folder, &|| {
+            self.current_cli_session().is_some()
+        });
+        // The token file decides: agy can renew it and still report an error.
+        let renewed = match (self.current_cli_session(), outcome) {
+            (Some(session), _) => Ok(session),
+            (None, Ok(())) => Err(anyhow::anyhow!(
+                "agy left the profile without a current sign-in"
+            )),
+            (None, Err(error)) => Err(error),
+        };
         match renewed {
             Ok(session) => {
                 self.renew_failed_at = None;
@@ -227,13 +243,13 @@ mod tests {
         .unwrap();
     }
 
-    fn refused(_: &Path, _: Option<&Path>) -> Result<()> {
+    fn refused(_: &Path, _: Option<&Path>, _: &dyn Fn() -> bool) -> Result<()> {
         bail!("agy refused authenticate: No browser is available here")
     }
 
     #[test]
     fn an_expired_cli_sign_in_is_renewed_by_agy() {
-        fn renewed(profile: &Path, cli_folder: Option<&Path>) -> Result<()> {
+        fn renewed(profile: &Path, cli_folder: Option<&Path>, _: &dyn Fn() -> bool) -> Result<()> {
             assert_eq!(cli_folder, Some(Path::new("agy-folder")));
             write_token(
                 profile,
@@ -254,8 +270,49 @@ mod tests {
     }
 
     #[test]
+    fn a_renewed_token_counts_even_when_agy_reports_an_error() {
+        fn renewed_then_failed(
+            profile: &Path,
+            _: Option<&Path>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<()> {
+            write_token(
+                profile,
+                "renewed-token",
+                (Utc::now() + Duration::hours(1)).timestamp(),
+            );
+            bail!("agy stopped before answering authenticate")
+        }
+        let temp = tempfile::tempdir().unwrap();
+        write_token(temp.path(), "expired-token", 1);
+        let mut profile = Profile::new(temp.path().to_path_buf());
+        profile.renew = renewed_then_failed;
+        let (session, _) = profile.session(&ureq::Agent::new(), None).unwrap();
+        assert_eq!(session.access_token, "renewed-token");
+    }
+
+    #[test]
+    fn the_renewer_is_told_whether_the_token_is_current() {
+        fn checks(profile: &Path, _: Option<&Path>, current: &dyn Fn() -> bool) -> Result<()> {
+            assert!(!current());
+            write_token(
+                profile,
+                "renewed-token",
+                (Utc::now() + Duration::hours(1)).timestamp(),
+            );
+            assert!(current());
+            Ok(())
+        }
+        let temp = tempfile::tempdir().unwrap();
+        write_token(temp.path(), "expired-token", 1);
+        let mut profile = Profile::new(temp.path().to_path_buf());
+        profile.renew = checks;
+        assert!(profile.session(&ureq::Agent::new(), None).is_ok());
+    }
+
+    #[test]
     fn a_renewal_that_leaves_the_token_expired_fails() {
-        fn did_nothing(_: &Path, _: Option<&Path>) -> Result<()> {
+        fn did_nothing(_: &Path, _: Option<&Path>, _: &dyn Fn() -> bool) -> Result<()> {
             Ok(())
         }
         let temp = tempfile::tempdir().unwrap();
@@ -272,7 +329,7 @@ mod tests {
     #[test]
     fn a_failed_renewal_is_not_retried_on_every_poll() {
         static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
-        fn counted(_: &Path, _: Option<&Path>) -> Result<()> {
+        fn counted(_: &Path, _: Option<&Path>, _: &dyn Fn() -> bool) -> Result<()> {
             ATTEMPTS.fetch_add(1, Ordering::SeqCst);
             bail!("signed out")
         }
