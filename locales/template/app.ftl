@@ -4028,6 +4028,11 @@ taskbar-show-pace = { "" }
 # English source:
 # taskbar-show-pace-description = A mark where usage would be right now at an even burn.
 taskbar-show-pace-description = { "" }
+taskbar-all-accounts = { "" }
+taskbar-all-accounts-description = { "" }
+taskbar-all-accounts-title = { "" }
+taskbar-accounts-free = { "" }
+taskbar-accounts-next = { "" }
 
 # English source:
 # taskbar-menu-edit = Edit this widget

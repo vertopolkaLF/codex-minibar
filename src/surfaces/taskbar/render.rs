@@ -1947,21 +1947,32 @@ impl Renderer {
                 });
                 bar += 1;
                 y += BAR_THICKNESS + 6.0;
-                let detail = match row.resets_at.filter(|reset| *reset > now) {
-                    Some(reset) if row.progress.is_some() => crate::i18n::format(
-                        "taskbar-card-resets",
-                        &[
-                            ("time", crate::format::countdown(reset, now)),
-                            ("clock", crate::format::reset_clock(reset)),
-                        ],
-                    ),
-                    _ if row.progress.is_none() => {
-                        crate::i18n::tr("taskbar-card-no-data").to_owned()
-                    }
-                    _ => String::new(),
+                // A combined quota explains itself (accounts with quota, the
+                // next one back) where others write their reset time.
+                let details = if row.notes.is_empty() {
+                    let detail = match row.resets_at.filter(|reset| *reset > now) {
+                        Some(reset) if row.progress.is_some() => crate::i18n::format(
+                            "taskbar-card-resets",
+                            &[
+                                ("time", crate::format::countdown(reset, now)),
+                                ("clock", crate::format::reset_clock(reset)),
+                            ],
+                        ),
+                        _ if row.progress.is_none() => {
+                            crate::i18n::tr("taskbar-card-no-data").to_owned()
+                        }
+                        _ => String::new(),
+                    };
+                    vec![detail]
+                } else {
+                    row.notes.clone()
                 };
-                if !detail.is_empty() {
-                    let detail = self.line(&detail, 12.0, Weight::Regular)?;
+                for detail in details.iter().filter(|detail| !detail.is_empty()) {
+                    let detail = if row.notes.is_empty() {
+                        self.line(detail, 12.0, Weight::Regular)?
+                    } else {
+                        self.wrapped(detail, 12.0, Weight::Regular, inner)?
+                    };
                     let height = detail.height;
                     prims.push(Prim::Text {
                         layout: detail.layout,

@@ -638,6 +638,8 @@ mod tests {
             },
             limit_value: LimitValue::Remaining,
             reset: reset.map(str::to_owned),
+            accounts: None,
+            notes: Vec::new(),
         }
     }
 

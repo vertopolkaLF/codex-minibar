@@ -1766,6 +1766,10 @@ pub struct TaskbarWidget {
     /// Marks where an even burn would be on rings, bars and meters.
     #[serde(default = "default_true")]
     pub show_pace: bool,
+    /// Combines every enabled account of the first indicator's provider:
+    /// each quota shows the average left and how many accounts have some.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_accounts: bool,
 }
 
 impl TaskbarWidget {
@@ -1787,6 +1791,7 @@ impl TaskbarWidget {
             show_values: true,
             reset: TaskbarResetDisplay::Countdown,
             show_pace: true,
+            all_accounts: false,
         }
     }
 
@@ -1802,6 +1807,12 @@ impl TaskbarWidget {
     }
 
     pub fn is_visible_for(&self, instances: &[ProviderInstance]) -> bool {
+        if self.all_accounts {
+            let kind = self.provider().map(ProviderId::kind);
+            return instances
+                .iter()
+                .any(|instance| instance.enabled && Some(instance.driver) == kind);
+        }
         self.indicators.iter().any(|indicator| {
             instances
                 .iter()
