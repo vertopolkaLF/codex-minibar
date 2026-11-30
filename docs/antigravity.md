@@ -24,12 +24,32 @@ a terminal, substituting your profile folder:
 
 Open the Google link printed by `agy`, choose the account and paste the
 authorization code back into that terminal. SSH mode makes `agy` write
-`antigravity-acp/antigravity-oauth-token` inside the profile. Run an
-Antigravity session with the same environment when that file's access token
-expires, then refresh Minibar. Profiles using the older ACP
-`antigravity-acp/acp_token.json` format refresh directly through Google OAuth.
-If both files are present, Minibar uses the CLI sign-in. Each configured
-profile supplies its own quota and local history.
+`antigravity-acp/antigravity-oauth-token` inside the profile. Profiles using
+the older ACP `antigravity-acp/acp_token.json` format refresh directly through
+Google OAuth. If both files are present, Minibar uses the CLI sign-in. Each
+configured profile supplies its own quota and local history.
+
+### Renewing profile sign-ins
+
+The CLI sign-in's access token lasts an hour. T3 Code renews it whenever it
+starts a session on the profile, so an account left idle there expires. When
+Minibar finds it expired, it renews it the way T3 Code does
+(`src/providers/antigravity/renew.rs`): it starts
+`agy acp --gemini-dir <profile> --app-data-dir antigravity-acp` with
+`GEMINI_HOME`, `SSH_CONNECTION` and `AGY_ACP_FORCE_FILE_STORAGE=1`, sends only
+the ACP `initialize` and `authenticate` (`oauth-personal`) requests, and closes
+agy's input so it exits on its own. agy exchanges the refresh token it stored at
+sign-in and rewrites the token file, which Minibar then reads. No session
+starts, so nothing is unpacked or recorded and no quota is used; it takes about
+two seconds.
+
+agy is the configured or installed CLI, or else the newest copy T3 Code keeps
+in `<T3CODE_HOME>/tools/antigravity-acp/<platform>/versions/`. Renewal never
+signs in interactively: agy gets Minibar itself as its `BROWSER`, started with
+`--antigravity-discard-url`, which exits at once. Renewals run one at a time,
+and a profile agy could not renew (for example a signed-out account) waits ten
+minutes before the next attempt. Signing in again from T3 Code is picked up on
+the next refresh.
 
 [T3 Code's Antigravity profile isolation](https://github.com/pingdotgg/t3code/blob/main/docs/internals/providers.md)
 

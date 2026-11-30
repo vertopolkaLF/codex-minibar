@@ -1,6 +1,7 @@
 //! Antigravity subscription quota using official agy and ACP sign-ins.
 
 mod profile;
+mod renew;
 mod usage;
 
 use std::{
@@ -23,6 +24,8 @@ use crate::{
     providers::worker::{LimitProvider, WorkerHandle, WorkerOptions},
     quota::limits::{AdditionalLimit, LimitWindow, RateLimits},
 };
+
+pub use renew::is_discard_url_request;
 
 /// `agy` stores its session with go-keyring under this service and user:
 /// the Windows credential target is `service:user`, and the Secret Service
@@ -83,7 +86,7 @@ impl Default for AntigravityClient {
 impl LimitProvider for AntigravityClient {
     fn read_limits(&mut self) -> Result<RateLimits> {
         if let Some(profile) = &mut self.profile {
-            let (session, project) = profile.session(&self.agent)?;
+            let (session, project) = profile.session(&self.agent, self.cli_folder.as_deref())?;
             return read_remote_limits_for_project(
                 &self.agent,
                 API_BASE,
@@ -278,6 +281,14 @@ fn cli_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
             user_bins: false,
         },
     )
+}
+
+/// `T3CODE_HOME`, or `~/.t3`.
+fn t3_code_home() -> Option<PathBuf> {
+    env::var_os("T3CODE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".t3")))
 }
 
 fn is_desktop_app_name(path: &Path) -> bool {

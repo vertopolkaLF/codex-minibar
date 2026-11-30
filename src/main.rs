@@ -195,6 +195,11 @@ fn main() {
     unsafe {
         codex_minibar::platform::linux::appimage_launch::restore_user_tmpdir();
     }
+    // agy's stand-in browser while Minibar renews an Antigravity sign-in:
+    // the page is dropped and nothing opens.
+    if codex_minibar::providers::antigravity::is_discard_url_request() {
+        return;
+    }
     if codex_minibar::surfaces::status::is_cli_request() {
         std::process::exit(codex_minibar::surfaces::status::run_cli());
     }
