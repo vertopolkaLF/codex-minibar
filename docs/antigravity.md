@@ -54,22 +54,30 @@ than guess, and does not fall back to `~/.t3`.
 After each agy, the profile's token file decides: a current token ends the
 renewal, even if agy reported an error, and an expired one moves on to the next
 agy, even if agy answered. Only agy declining the account itself ends the
-renewal early: `authenticate` failing with -32603 (what agy 1.5 answers for a
-profile it cannot sign in with) or ACP's `auth_required` (-32000). A reply must
-be a JSON-RPC 2.0 response with exactly one of `result` and `error`. Renewal
-never signs in interactively: agy gets Minibar itself as its `BROWSER`, started
-with `--antigravity-discard-url`, which exits at once.
+renewal early: `authenticate` failing with ACP's `auth_required` (-32000).
+agy 1.5 answers a profile it cannot sign in with, such as a signed-out one,
+with JSON-RPC's generic internal error (-32603), which a broken agy also
+sends, so the remaining copies are still tried then. A reply must be a
+JSON-RPC 2.0 response with exactly one of `result` and `error`, and an error
+needs an integer `code` and a `message`. Renewal never signs in
+interactively: agy gets Minibar itself as its `BROWSER`, started with
+`--antigravity-discard-url`, which exits at once.
 
-Each agy gets at most two minutes from start to exit, and a renewal at most
-three minutes across all of them, not counting the wait for its turn behind
-other profiles. A profile whose token turned current during that wait starts
-no agy. A watchdog thread enforces the deadline by
-ending agy together with everything it started: a kill-on-close job object on
-Windows (agy starts suspended until it is in the job), a process group
-elsewhere. That also frees any read or write still blocked on agy's pipes.
-Lines from agy over 1 MiB end the attempt. Failures are logged in Minibar's
-own words, with the request and agy's numeric error code but never agy's
-message text, which can carry sign-in links.
+Each agy gets at most two minutes, counted from before Minibar starts it (a
+slow start counts) to its exit, and a renewal at most three minutes across all
+of them, not counting the wait for its turn behind other profiles. A profile
+whose token turned current during that wait starts no agy, and neither does
+one whose instance was turned off or changed meanwhile; that is checked again
+before each agy. A watchdog thread enforces the deadline by ending agy together
+with everything it started: a kill-on-close job object on Windows (agy starts
+suspended until it is in the job), a process group elsewhere. Minibar writes
+to agy on a thread of its own and waits for each write only until the
+deadline, so a process that left agy's process group (`setsid`) and keeps its
+input open without reading cannot hold the renewal turn. Outside Windows that
+pipe is non-blocking, so the write itself gives up at the deadline and
+Minibar's end is closed. Lines from agy over 1 MiB end the attempt. Failures
+are logged in Minibar's own words, with the request and agy's numeric error
+code but never agy's message text, which can carry sign-in links.
 
 Renewals run one at a time, and a profile agy could not renew (for example a
 signed-out account) waits ten minutes before the next attempt. Signing in again

@@ -7,6 +7,7 @@ mod usage;
 use std::{
     env,
     path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -84,6 +85,12 @@ impl Default for AntigravityClient {
 }
 
 impl LimitProvider for AntigravityClient {
+    fn set_cancellation(&mut self, cancelled: Arc<AtomicBool>) {
+        if let Some(profile) = &mut self.profile {
+            profile.set_retired_flag(cancelled);
+        }
+    }
+
     fn read_limits(&mut self) -> Result<RateLimits> {
         if let Some(profile) = &mut self.profile {
             let (session, project) = profile.session(&self.agent, self.cli_folder.as_deref())?;

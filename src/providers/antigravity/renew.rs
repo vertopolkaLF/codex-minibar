@@ -9,10 +9,11 @@
 //! account's quota is untouched. Renewal never signs in interactively, and agy
 //! is given a browser command that opens nothing.
 //!
-//! Every attempt has a hard deadline: a watchdog thread ends agy and
-//! everything it started when it passes, which also unblocks any read or
-//! write on its pipes. Failures carry only Minibar's own description, the
-//! request and agy's numeric error code, never text from agy.
+//! Every attempt has a hard deadline, fixed before agy starts: a watchdog
+//! thread ends agy and everything it started when it passes, and no read or
+//! write on agy's pipes is waited for past it. Failures carry only
+//! Minibar's own description, the request and agy's numeric error code,
+//! never text from agy.
 
 use std::{
     env,
@@ -23,6 +24,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
@@ -53,12 +55,15 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LINE: usize = 1 << 20;
 /// Lines read ahead of the exchange; agy waits when they are not taken.
 const READ_AHEAD: usize = 64;
+/// How often a write to a full non-blocking pipe is retried.
+const WRITE_RETRY: Duration = Duration::from_millis(10);
 
-/// `authenticate` error codes that mean the account itself was declined.
-/// agy 1.5 (the build T3 Code ships) answers -32603 for a profile it cannot
-/// sign in with, such as a signed-out one; -32000 is ACP's `auth_required`.
-/// Any other failure may belong to one agy build, so the next one is tried.
-const DECLINED: [i64; 2] = [-32603, -32000];
+/// ACP's `auth_required`: the one `authenticate` error that ends a renewal
+/// early, because agy declined the account itself. agy 1.5 (the build T3
+/// Code ships) answers a signed-out profile with JSON-RPC's generic internal
+/// error (-32603), which a broken agy sends too, so that one and every other
+/// failure move on to the next agy. The token on disk decides either way.
+const AUTH_REQUIRED: i64 = -32000;
 
 /// Inherited variables that would point agy at another account, project or
 /// browser. T3 Code clears the same list before it starts agy.
@@ -119,20 +124,27 @@ pub(super) enum Failure {
         method: &'static str,
     },
     /// The reply carried the request's id but was not a JSON-RPC 2.0
-    /// response with exactly one of `result` and `error`.
+    /// response with exactly one of `result` and a well-formed `error`.
     Malformed {
         method: &'static str,
     },
     /// agy finished the exchange but the profile's token is still expired.
     LeftExpired,
+    /// The worker that asked was retired (its instance was turned off or
+    /// changed) before the renewal finished, so no further agy was started.
+    Retired,
 }
 
 impl Failure {
-    /// agy declining the account itself ends a renewal; see [`DECLINED`].
+    /// agy declining the account itself ends a renewal; see
+    /// [`AUTH_REQUIRED`].
     fn is_sign_in_refusal(self) -> bool {
         matches!(
             self,
-            Self::Refused { method: "authenticate", code } if DECLINED.contains(&code)
+            Self::Refused {
+                method: "authenticate",
+                code: AUTH_REQUIRED
+            }
         )
     }
 }
@@ -152,6 +164,7 @@ impl fmt::Display for Failure {
             Self::Unwritable { method } => write!(f, "agy stopped reading during {method}"),
             Self::Malformed { method } => write!(f, "agy sent a malformed reply to {method}"),
             Self::LeftExpired => write!(f, "agy left the sign-in expired"),
+            Self::Retired => write!(f, "the instance stopped before the renewal finished"),
         }
     }
 }
@@ -161,14 +174,21 @@ impl std::error::Error for Failure {}
 /// Lets agy renew the sign-in stored in the profile at `home`: the
 /// configured or installed CLI first, then the copies T3 Code keeps for its
 /// own profiles. `current` reads whether the profile's token is current now;
-/// it decides success, whatever agy answered.
+/// it decides success, whatever agy answered. `retired` turns true when the
+/// worker that asked is shut down; no agy starts after that.
 pub(super) fn renew(
     home: &Path,
     cli_folder: Option<&Path>,
     current: &dyn Fn() -> bool,
+    retired: &AtomicBool,
 ) -> anyhow::Result<()> {
     let _turn = RENEWING.lock().unwrap_or_else(PoisonError::into_inner);
-    // T3 Code may have renewed it while this profile waited for its turn.
+    let retired = || retired.load(Ordering::Acquire);
+    // While this profile waited for its turn, its instance may have been
+    // turned off or changed, or T3 Code may have renewed the token.
+    if retired() {
+        return Err(Failure::Retired.into());
+    }
     if current() {
         return Ok(());
     }
@@ -178,27 +198,35 @@ pub(super) fn renew(
         budget,
         |program, deadline| attempt(program, home, deadline),
         current,
+        retired,
     )
     .map_err(anyhow::Error::new)
 }
 
 /// Tries each agy until the profile's token is current or the account is
-/// declined, while `budget` lasts. The token is checked after every attempt:
-/// agy can rewrite it and still fail the exchange, or finish the exchange
-/// and leave it expired. The last failure explains a renewal nobody made.
+/// declined, while `budget` lasts and the worker is not `retired`. The
+/// token is checked after every attempt: agy can rewrite it and still fail
+/// the exchange, or finish the exchange and leave it expired. The last
+/// failure explains a renewal nobody made.
 fn try_each(
     candidates: impl IntoIterator<Item = PathBuf>,
     budget: Instant,
-    mut attempt: impl FnMut(&Path, Duration) -> Result<(), Failure>,
+    mut attempt: impl FnMut(&Path, Instant) -> Result<(), Failure>,
     current: impl Fn() -> bool,
+    retired: impl Fn() -> bool,
 ) -> Result<(), Failure> {
     let mut last = Failure::NotInstalled;
     for program in candidates {
-        let left = budget.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if retired() {
+            return Err(Failure::Retired);
+        }
+        let now = Instant::now();
+        if now >= budget {
             break;
         }
-        let outcome = attempt(&program, left.min(ATTEMPT_DEADLINE));
+        // Fixed before agy starts, so a slow start counts against it.
+        let deadline = (now + ATTEMPT_DEADLINE).min(budget);
+        let outcome = attempt(&program, deadline);
         if current() {
             return Ok(());
         }
@@ -378,37 +406,160 @@ fn lock(agy: &Mutex<Agy>) -> MutexGuard<'_, Agy> {
     agy.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Runs one agy on the profile at `home` for at most `deadline`.
-fn attempt(program: &Path, home: &Path, deadline: Duration) -> Result<(), Failure> {
+/// Runs one agy on the profile at `home` until `deadline` at the latest.
+fn attempt(program: &Path, home: &Path, deadline: Instant) -> Result<(), Failure> {
     let mut agy = Agy::spawn(acp_command(program, home))
         .map_err(|error| Failure::NotStarted(error.kind()))?;
-    let (Some(mut stdin), Some(stdout)) = (agy.child.stdin.take(), agy.child.stdout.take()) else {
+    let (Some(stdin), Some(stdout)) = (agy.child.stdin.take(), agy.child.stdout.take()) else {
         agy.stop();
         return Err(Failure::NoPipes);
     };
-    let ends_at = Instant::now() + deadline;
     let agy = Arc::new(Mutex::new(agy));
-    let (finished, watch) = mpsc::channel::<()>();
-    let watchdog = thread::spawn({
-        let agy = Arc::clone(&agy);
-        move || {
-            // Ending agy closes its pipes, which frees a blocked write too.
-            if watch.recv_timeout(deadline) == Err(RecvTimeoutError::Timeout) {
-                lock(&agy).stop();
-            }
-        }
-    });
-    let result = authenticate(&mut stdin, &read_lines(stdout), ends_at);
+    let watchdog = Watchdog::start(Arc::clone(&agy), deadline);
+    #[cfg(not(windows))]
+    set_nonblocking(&stdin);
+    let mut input = Input::new(stdin, deadline);
+    let result = authenticate(&mut input, &read_lines(stdout), deadline);
     // Closing its input lets agy shut down by itself and clean up after
     // the session; killing it leaves an empty crash report behind.
-    drop(stdin);
-    let exit_by = (Instant::now() + EXIT_TIMEOUT).min(ends_at);
+    drop(input);
+    let exit_by = (Instant::now() + EXIT_TIMEOUT).min(deadline);
     if !exited_by(&agy, exit_by) {
         lock(&agy).stop();
     }
-    drop(finished);
-    let _ = watchdog.join();
+    drop(watchdog);
     result
+}
+
+/// Ends agy, with everything it started, once `deadline` passes, unless it
+/// is dropped first. Ending agy's job or process group also closes the
+/// pipes held there.
+struct Watchdog {
+    finished: Option<mpsc::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Watchdog {
+    fn start(agy: Arc<Mutex<Agy>>, deadline: Instant) -> Self {
+        let (finished, watch) = mpsc::channel::<()>();
+        let thread = thread::spawn(move || {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if watch.recv_timeout(left) == Err(RecvTimeoutError::Timeout) {
+                lock(&agy).stop();
+            }
+        });
+        Self {
+            finished: Some(finished),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        drop(self.finished.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// agy's input, written on a thread of its own. Each write is waited for
+/// only until the attempt's deadline, so input nobody reads cannot hold the
+/// exchange, and with it the renewal turn, past it: a process that left
+/// agy's process group (`setsid`) can keep the pipe open without reading,
+/// and ending agy does not reach it.
+///
+/// Dropping this closes Minibar's end of the pipe as soon as no write is
+/// pending. A pending write gives up at the deadline on a non-blocking
+/// pipe, as agy's is outside Windows; on Windows nothing leaves agy's job,
+/// so ending agy frees it.
+struct Input {
+    messages: Option<mpsc::Sender<Vec<u8>>>,
+    written: Receiver<io::Result<()>>,
+    deadline: Instant,
+}
+
+impl Input {
+    fn new(pipe: impl Write + Send + 'static, deadline: Instant) -> Self {
+        let (messages, pending) = mpsc::channel::<Vec<u8>>();
+        let (done, written) = mpsc::channel();
+        thread::spawn(move || {
+            let mut pipe = pipe;
+            for message in pending {
+                let result = write_by(&mut pipe, &message, deadline);
+                let failed = result.is_err();
+                if done.send(result).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            messages: Some(messages),
+            written,
+            deadline,
+        }
+    }
+}
+
+impl Write for Input {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let closed = || io::Error::from(io::ErrorKind::BrokenPipe);
+        let messages = self.messages.as_ref().ok_or_else(closed)?;
+        messages.send(buf.to_vec()).map_err(|_| closed())?;
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        match self.written.recv_timeout(left) {
+            Ok(result) => result.map(|()| buf.len()),
+            Err(RecvTimeoutError::Timeout) => {
+                // A later message would only queue behind this one.
+                self.messages = None;
+                Err(io::ErrorKind::TimedOut.into())
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(closed()),
+        }
+    }
+
+    /// Every write is flushed by the time it is answered.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes and flushes all of `message`, retrying a full non-blocking pipe
+/// until `deadline`.
+fn write_by(pipe: &mut impl Write, mut message: &[u8], deadline: Instant) -> io::Result<()> {
+    while !message.is_empty() {
+        match pipe.write(message) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => message = &message[written..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                thread::sleep(WRITE_RETRY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    pipe.flush()
+}
+
+/// Lets a write to agy's input give up at the deadline instead of waiting
+/// for a reader that may never come. Minibar's end of the pipe is its own,
+/// so agy's end keeps blocking reads. If this fails, the deadline still
+/// bounds the exchange through [`Input`].
+#[cfg(not(windows))]
+fn set_nonblocking(pipe: &impl std::os::fd::AsRawFd) {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: `fd` is the open pipe end `pipe` owns; only its status flags
+    // change.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags != -1 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
 }
 
 enum Line {
@@ -491,7 +642,13 @@ fn request(
     params: Value,
     deadline: Instant,
 ) -> Result<Value, Failure> {
-    let unwritable = |_| Failure::Unwritable { method };
+    let unwritable = |error: io::Error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            Failure::TimedOut { method }
+        } else {
+            Failure::Unwritable { method }
+        }
+    };
     send(
         writer,
         &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
@@ -517,10 +674,10 @@ fn request(
                 let version = message.get("jsonrpc").and_then(Value::as_str);
                 return match (version, message.get("result"), message.get("error")) {
                     (Some("2.0"), Some(result), None) => Ok(result.clone()),
-                    (Some("2.0"), None, Some(error)) => Err(Failure::Refused {
-                        method,
-                        code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
-                    }),
+                    (Some("2.0"), None, Some(error)) => match error_code(error) {
+                        Some(code) => Err(Failure::Refused { method, code }),
+                        None => Err(Failure::Malformed { method }),
+                    },
                     _ => Err(Failure::Malformed { method }),
                 };
             }
@@ -538,9 +695,18 @@ fn request(
     }
 }
 
+/// A JSON-RPC error object's code. The object must have an integer `code`
+/// and a string `message`; only the code is kept.
+fn error_code(error: &Value) -> Option<i64> {
+    error.get("message").and_then(Value::as_str)?;
+    error.get("code").and_then(Value::as_i64)
+}
+
+/// One message per line, handed to the writer whole.
 fn send(writer: &mut impl Write, message: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *writer, message)?;
-    writer.write_all(b"\n")?;
+    let mut line = serde_json::to_vec(message)?;
+    line.push(b'\n');
+    writer.write_all(&line)?;
     writer.flush()
 }
 
@@ -713,7 +879,6 @@ mod tests {
                 code: -32603
             }
         );
-        assert!(failure.is_sign_in_refusal());
         let text = failure.to_string();
         assert_eq!(text, "agy refused authenticate (code -32603)");
     }
@@ -721,12 +886,14 @@ mod tests {
     #[test]
     fn only_a_declined_account_is_a_sign_in_refusal() {
         let (initialize, _) = exchange(&[
-            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"unsupported"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"unsupported"}}"#,
         ]);
         assert!(!initialize.unwrap_err().is_sign_in_refusal());
+        // -32603 is JSON-RPC's generic internal error, which a broken agy
+        // sends as well as a signed-out profile.
         for (code, declined) in [
-            (-32603, true),
             (-32000, true),
+            (-32603, false),
             (-32601, false),
             (-32001, false),
         ] {
@@ -742,9 +909,14 @@ mod tests {
     fn a_reply_must_be_a_json_rpc_response() {
         for reply in [
             r#"{"jsonrpc":"2.0","id":1}"#,
-            r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32603}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32603,"message":"x"}}"#,
             r#"{"jsonrpc":"1.0","id":1,"result":{}}"#,
             r#"{"id":1,"result":{}}"#,
+            // Error objects need an integer code and a message.
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"message":"x"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":"-32000","message":"x"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":null}"#,
         ] {
             let (result, sent) = exchange(&[reply]);
             assert_eq!(
@@ -855,6 +1027,7 @@ mod tests {
                 Ok(())
             },
             || renewed.get(),
+            || false,
         );
         assert_eq!(result, Ok(()));
         assert_eq!(tried, ["installed", "t3-new"].map(PathBuf::from));
@@ -862,7 +1035,7 @@ mod tests {
         let mut tried = 0;
         let declined = Failure::Refused {
             method: "authenticate",
-            code: -32603,
+            code: AUTH_REQUIRED,
         };
         let result = try_each(
             programs(),
@@ -872,6 +1045,7 @@ mod tests {
                 Err(declined)
             },
             || false,
+            || false,
         );
         assert_eq!((result, tried), (Err(declined), 1));
 
@@ -880,12 +1054,40 @@ mod tests {
             budget,
             |_, _| Err(Failure::NotStarted(io::ErrorKind::NotFound)),
             || false,
+            || false,
         );
         assert_eq!(result, Err(Failure::NotStarted(io::ErrorKind::NotFound)));
         assert_eq!(
-            try_each(Vec::new(), budget, |_, _| Ok(()), || false),
+            try_each(Vec::new(), budget, |_, _| Ok(()), || false, || false),
             Err(Failure::NotInstalled)
         );
+    }
+
+    #[test]
+    fn a_broken_agy_cannot_hide_a_working_one() {
+        let renewed = std::cell::Cell::new(false);
+        let mut tried = Vec::new();
+        let result = try_each(
+            ["broken", "working"].map(PathBuf::from),
+            Instant::now() + Duration::from_secs(60),
+            |program, _| {
+                tried.push(program.to_path_buf());
+                if program == Path::new("broken") {
+                    // A crashed agy's internal error, the same code agy 1.5
+                    // answers for a signed-out profile.
+                    return Err(Failure::Refused {
+                        method: "authenticate",
+                        code: -32603,
+                    });
+                }
+                renewed.set(true);
+                Ok(())
+            },
+            || renewed.get(),
+            || false,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(tried, ["broken", "working"].map(PathBuf::from));
     }
 
     #[test]
@@ -904,6 +1106,7 @@ mod tests {
                 })
             },
             || true,
+            || false,
         );
         assert_eq!((result, tried), (Ok(()), 1));
         // agy answered but left the token expired: the next one is tried.
@@ -916,6 +1119,7 @@ mod tests {
                 Ok(())
             },
             || false,
+            || false,
         );
         assert_eq!((result, tried), (Err(Failure::LeftExpired), 2));
     }
@@ -923,7 +1127,32 @@ mod tests {
     #[test]
     fn a_token_renewed_while_waiting_starts_no_agy() {
         let missing = Path::new("no-such-profile");
-        assert!(renew(missing, Some(missing), &|| true).is_ok());
+        assert!(renew(missing, Some(missing), &|| true, &AtomicBool::new(false)).is_ok());
+    }
+
+    #[test]
+    fn a_retired_worker_starts_no_further_agy() {
+        // Retired while it waited for its turn: nothing starts.
+        let missing = Path::new("no-such-profile");
+        let error = renew(missing, Some(missing), &|| false, &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&Failure::Retired));
+        // Retired during the renewal: the next agy does not start.
+        let retired = std::cell::Cell::new(false);
+        let mut tried = 0;
+        let result = try_each(
+            ["first", "second"].map(PathBuf::from),
+            Instant::now() + Duration::from_secs(60),
+            |_, _| {
+                tried += 1;
+                retired.set(true);
+                Err(Failure::Stopped {
+                    method: "initialize",
+                })
+            },
+            || false,
+            || retired.get(),
+        );
+        assert_eq!((result, tried), (Err(Failure::Retired), 1));
     }
 
     #[test]
@@ -933,86 +1162,181 @@ mod tests {
         let _ = try_each(
             ["a", "b"].map(PathBuf::from),
             budget,
-            |_, deadline: Duration| {
+            |_, deadline| {
                 deadlines.push(deadline);
                 Err(Failure::TimedOut {
                     method: "initialize",
                 })
             },
             || false,
+            || false,
         );
-        assert!(
-            deadlines
-                .iter()
-                .all(|deadline| *deadline <= Duration::from_secs(30))
-        );
+        assert_eq!(deadlines.len(), 2);
+        assert!(deadlines.iter().all(|deadline| *deadline <= budget));
         let spent = try_each(
             ["a"].map(PathBuf::from),
             Instant::now(),
             |_, _| Ok(()),
             || false,
+            || false,
         );
         assert_eq!(spent, Err(Failure::NotInstalled));
     }
 
-    /// A wrapper whose child keeps the output open after the wrapper dies.
-    fn wrapper_with_a_child() -> Command {
+    #[test]
+    fn input_agy_never_reads_does_not_outlast_the_deadline() {
+        /// A pipe nobody reads: a write waits until the test lets it go.
+        struct Unread(Receiver<()>);
+        impl Write for Unread {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                let _ = self.0.recv();
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (release, unread) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut input = Input::new(Unread(unread), deadline);
+        let (_output, lines) = mpsc::channel::<Line>();
+        let (sender, result) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(authenticate(&mut input, &lines, deadline));
+        });
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(30)),
+            Ok(Err(Failure::TimedOut {
+                method: "initialize"
+            }))
+        );
+        drop(release);
+    }
+
+    #[test]
+    fn a_full_pipe_is_closed_at_the_deadline() {
+        /// A non-blocking pipe that stays full. Says when it is closed.
+        struct Full(mpsc::Sender<()>);
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Full {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let (sender, closed) = mpsc::channel();
+        let mut input = Input::new(Full(sender), Instant::now() + Duration::from_millis(200));
+        assert_eq!(
+            input.write(b"{}\n").map_err(|error| error.kind()),
+            Err(io::ErrorKind::TimedOut)
+        );
+        assert_eq!(
+            closed.recv_timeout(Duration::from_secs(30)),
+            Ok(()),
+            "Minibar's end of the pipe stayed open"
+        );
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Output {
+        Ready,
+        Closed,
+    }
+
+    /// Starts, as agy, a wrapper whose child says `ready` and then keeps
+    /// agy's output open, past the wrapper's own end. Reports the child's
+    /// `ready`, then the output closing once nothing holds it.
+    fn start_wrapper(folder: &Path) -> (Agy, Receiver<Output>) {
         let mut command = if cfg!(windows) {
+            let script = folder.join("wrapper.cmd");
+            fs::write(
+                &script,
+                "@start \"\" /b cmd /d /c \"echo ready& ping -n 60 127.0.0.1 >nul\"\r\n@ping -n 60 127.0.0.1 >nul\r\n",
+            )
+            .unwrap();
             let mut command = Command::new("cmd");
-            command.args(["/d", "/c", "ping -n 60 127.0.0.1"]);
+            command.args(["/d", "/c"]).arg(script);
             command
         } else {
             let mut command = Command::new("sh");
-            command.args(["-c", "sleep 60; true"]);
+            command.args(["-c", "(echo ready; sleep 60) & sleep 60"]);
             command
         };
         command
-            .current_dir(env::temp_dir())
+            .current_dir(folder)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        command
+        let mut agy = Agy::spawn(command).unwrap();
+        let output = agy.child.stdout.take().unwrap();
+        let (sender, events) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(output);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+                if line.trim() == "ready" {
+                    let _ = sender.send(Output::Ready);
+                }
+                line.clear();
+            }
+            let _ = sender.send(Output::Closed);
+        });
+        (agy, events)
     }
 
     #[test]
     fn stopping_agy_ends_everything_it_started() {
-        let mut agy = Agy::spawn(wrapper_with_a_child()).unwrap();
-        let mut output = agy.child.stdout.take().unwrap();
-        let (sender, closed) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = sender.send(io::copy(&mut output, &mut io::sink()).is_ok());
-        });
-        // Long enough for the wrapper to start its child.
-        thread::sleep(Duration::from_millis(500));
+        let folder = tempfile::tempdir().unwrap();
+        let (mut agy, output) = start_wrapper(folder.path());
+        assert_eq!(
+            output.recv_timeout(Duration::from_secs(60)),
+            Ok(Output::Ready),
+            "the wrapper's child never started"
+        );
         agy.stop();
         assert_eq!(
-            closed.recv_timeout(Duration::from_secs(10)),
-            Ok(true),
+            output.recv_timeout(Duration::from_secs(30)),
+            Ok(Output::Closed),
             "a process agy started kept running"
+        );
+    }
+
+    #[test]
+    fn the_deadline_ends_agy_with_everything_it_started() {
+        let folder = tempfile::tempdir().unwrap();
+        let (agy, output) = start_wrapper(folder.path());
+        assert_eq!(
+            output.recv_timeout(Duration::from_secs(60)),
+            Ok(Output::Ready),
+            "the wrapper's child never started"
+        );
+        let _watchdog = Watchdog::start(
+            Arc::new(Mutex::new(agy)),
+            Instant::now() + Duration::from_millis(100),
+        );
+        assert_eq!(
+            output.recv_timeout(Duration::from_secs(30)),
+            Ok(Output::Closed),
+            "a process agy started outlived the deadline"
         );
     }
 
     #[test]
     fn an_agy_that_never_answers_is_ended_at_the_deadline() {
         let folder = tempfile::tempdir().unwrap();
-        let beat = folder.path().join("beat.txt");
-        // A wrapper that never answers, with a descendant that writes a
-        // heartbeat until it is ended.
         let program = if cfg!(windows) {
             let program = folder.path().join("agy.cmd");
-            fs::write(
-                &program,
-                "@start \"\" /b cmd /d /c \"for /l %%i in (1,1,120) do @(echo x>>\"%~dp0beat.txt\"& ping -n 2 127.0.0.1 >nul)\"\r\n@ping -n 60 127.0.0.1 >nul\r\n",
-            )
-            .unwrap();
+            fs::write(&program, "@ping -n 60 127.0.0.1 >nul\r\n").unwrap();
             program
         } else {
             let program = folder.path().join("agy");
-            fs::write(
-                &program,
-                "#!/bin/sh\n(while :; do echo x >> \"$(dirname \"$0\")/beat.txt\"; sleep 0.5; done) &\nsleep 60\n",
-            )
-            .unwrap();
+            fs::write(&program, "#!/bin/sh\nsleep 60\n").unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -1021,8 +1345,13 @@ mod tests {
             program
         };
         let started = Instant::now();
-        let result = attempt(&program, folder.path(), Duration::from_secs(3));
-        // The watchdog may end agy just before the wait for its answer does.
+        let result = attempt(
+            &program,
+            folder.path(),
+            Instant::now() + Duration::from_secs(1),
+        );
+        // Depending on when the watchdog ends agy, the request finds it
+        // gone, its input closed, or no answer by the deadline.
         assert!(
             matches!(
                 result,
@@ -1030,16 +1359,13 @@ mod tests {
                     method: "initialize"
                 } | Failure::Stopped {
                     method: "initialize"
+                } | Failure::Unwritable {
+                    method: "initialize"
                 })
             ),
             "{result:?}"
         );
-        assert!(started.elapsed() < Duration::from_secs(15));
-        let size = || fs::metadata(&beat).map(|file| file.len()).unwrap_or(0);
-        assert!(size() > 0, "the descendant never started");
-        let ended = size();
-        thread::sleep(Duration::from_millis(2500));
-        assert_eq!(size(), ended, "a descendant outlived the deadline");
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]
