@@ -1,5 +1,6 @@
 //! Antigravity subscription quota using official agy and ACP sign-ins.
 
+mod identity;
 mod profile;
 mod usage;
 
@@ -34,9 +35,6 @@ const CREDENTIAL_USER: &str = "antigravity";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const API_BASE: &str = "https://cloudcode-pa.googleapis.com";
 const QUOTA_API_BASE: &str = "https://daily-cloudcode-pa.googleapis.com";
-// The generic client identity returns model availability, including synthetic
-// full quotas. The Hub client family exposes Antigravity subscription usage.
-const USER_AGENT: &str = "antigravity/hub/2.9.1 windows/amd64";
 #[cfg(windows)]
 const CLI_NAMES: &[&str] = &["agy.exe", "agy.cmd", "agy.ps1", "agy.bat"];
 #[cfg(not(windows))]
@@ -46,6 +44,9 @@ pub struct AntigravityClient {
     agent: ureq::Agent,
     cli_folder: Option<PathBuf>,
     profile: Option<profile::Profile>,
+    /// The generic client identity returns model availability, including
+    /// synthetic full quotas; the `agy` CLI identity sees subscription usage.
+    identity: identity::ClientIdentity,
 }
 
 impl AntigravityClient {
@@ -55,6 +56,7 @@ impl AntigravityClient {
                 .timeout(REQUEST_TIMEOUT)
                 .redirects(0)
                 .build(),
+            identity: identity::ClientIdentity::new(cli_folder.clone()),
             cli_folder,
             profile: None,
         }
@@ -84,6 +86,7 @@ impl Default for AntigravityClient {
 
 impl LimitProvider for AntigravityClient {
     fn read_limits(&mut self) -> Result<RateLimits> {
+        let user_agent = self.identity.user_agent();
         if let Some(profile) = &mut self.profile {
             let (session, project) = profile.session(&self.agent)?;
             return read_remote_limits_for_project(
@@ -92,6 +95,7 @@ impl LimitProvider for AntigravityClient {
                 QUOTA_API_BASE,
                 &session.access_token,
                 project,
+                &user_agent,
             )
             .map(|limits| signed_in_as(limits, session.email));
         }
@@ -102,6 +106,7 @@ impl LimitProvider for AntigravityClient {
             QUOTA_API_BASE,
             &session.access_token,
             None,
+            &user_agent,
         )
         .map(|limits| signed_in_as(limits, session.email))
     }
@@ -532,6 +537,7 @@ fn read_remote_limits_for_project(
     quota_base: &str,
     access_token: &str,
     project: Option<&str>,
+    user_agent: &str,
 ) -> Result<RateLimits> {
     let metadata = json!({
         "metadata": {
@@ -540,7 +546,14 @@ fn read_remote_limits_for_project(
             "pluginType": "GEMINI"
         }
     });
-    let code_assist = post_json(agent, base, "loadCodeAssist", access_token, &metadata)?;
+    let code_assist = post_json(
+        agent,
+        base,
+        "loadCodeAssist",
+        access_token,
+        user_agent,
+        &metadata,
+    )?;
     let project = project.or_else(|| project_id(&code_assist));
     if project.is_none()
         && code_assist.get("currentTier").is_none_or(Value::is_null)
@@ -564,6 +577,7 @@ fn read_remote_limits_for_project(
         quota_base,
         "retrieveUserQuotaSummary",
         access_token,
+        user_agent,
         &request,
     )?;
     limits_from_summary(&summary, plan_name(&code_assist))
@@ -626,6 +640,7 @@ fn post_json(
     base: &str,
     operation: &str,
     access_token: &str,
+    user_agent: &str,
     body: &Value,
 ) -> Result<Value> {
     let url = format!("{base}/v1internal:{operation}");
@@ -634,7 +649,7 @@ fn post_json(
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("Content-Type", "application/json")
         .set("Accept", "application/json")
-        .set("User-Agent", USER_AGENT)
+        .set("User-Agent", user_agent)
         .send_string(&body.to_string())
     {
         Err(ureq::Error::Status(403, _)) => {
@@ -813,6 +828,7 @@ mod tests {
     };
 
     type RecordedRequests = Vec<(String, Value)>;
+    const TEST_AGENT: &str = "antigravity/cli/9.9.9 test/arch";
 
     #[test]
     fn reads_the_signed_in_email_beside_the_token() {
@@ -1128,12 +1144,13 @@ mod tests {
             .timeout(Duration::from_secs(5))
             .build();
         let limits =
-            read_remote_limits_for_project(&agent, &base, &base, "test-token", None).unwrap();
+            read_remote_limits_for_project(&agent, &base, &base, "test-token", None, TEST_AGENT)
+                .unwrap();
         let requests = peer.join().unwrap();
         assert_eq!(requests.len(), 2);
         for (headers, _) in &requests {
             let headers = headers.to_ascii_lowercase();
-            assert!(headers.contains("user-agent: antigravity/hub/2.9.1 windows/amd64"));
+            assert!(headers.contains("user-agent: antigravity/cli/9.9.9 test/arch"));
             assert!(headers.contains("authorization: bearer test-token"));
         }
         assert!(
@@ -1165,8 +1182,15 @@ mod tests {
             let agent = ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(5))
                 .build();
-            let error = read_remote_limits_for_project(&agent, &base, &base, "test-token", None)
-                .unwrap_err();
+            let error = read_remote_limits_for_project(
+                &agent,
+                &base,
+                &base,
+                "test-token",
+                None,
+                TEST_AGENT,
+            )
+            .unwrap_err();
             assert_eq!(
                 crate::platform::net::is_rate_limited_error(&error),
                 status == 429
@@ -1187,7 +1211,8 @@ mod tests {
             .timeout(Duration::from_secs(5))
             .build();
         let error =
-            read_remote_limits_for_project(&agent, &base, &base, "test-token", None).unwrap_err();
+            read_remote_limits_for_project(&agent, &base, &base, "test-token", None, TEST_AGENT)
+                .unwrap_err();
         assert!(error.to_string().contains("run `agy` and sign in again"));
         assert_eq!(peer.join().unwrap().len(), 1);
     }

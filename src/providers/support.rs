@@ -149,6 +149,38 @@ pub(crate) fn refresh_session(
     bail!("{provider} CLI is not installed")
 }
 
+/// Runs a CLI without a console window and returns what it printed on
+/// stdout, or `None` when it cannot start, fails, or outlasts `timeout`.
+pub(crate) fn cli_stdout(program: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::io::Read;
+
+    if !program.is_absolute() {
+        return None;
+    }
+    let mut command = cli_command(program, args);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = spawn_command(command).ok()?;
+    let Some(mut stdout) = child.stdout.take() else {
+        terminate(&mut child);
+        return None;
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // Read on another thread so a chatty CLI cannot fill the pipe and stall
+    // before it exits.
+    thread::spawn(move || {
+        let mut text = String::new();
+        let _ = sender.send(stdout.read_to_string(&mut text).map(|_| text));
+    });
+    let status = wait_with_timeout(&mut child, timeout).ok().flatten()?;
+    // A detached grandchild can keep the pipe open after the CLI exits, so
+    // the read gets a short grace period instead of blocking the caller.
+    let text = receiver.recv_timeout(Duration::from_secs(1)).ok()?.ok()?;
+    status.success().then_some(text)
+}
+
 /// Where a provider's CLI launcher can live.
 pub(crate) struct CliSearch {
     /// Launcher file names in order of preference.

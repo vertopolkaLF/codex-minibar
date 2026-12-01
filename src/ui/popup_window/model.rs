@@ -248,21 +248,19 @@ impl Card<'_> {
     }
 }
 
-/// The heading's account text: the instance's own name and the account the
-/// provider reports (an email or organization), both when they differ, so
-/// several accounts named by the user still show which login each one is.
+/// The heading's account text: a name the user gave the instance replaces
+/// the account the provider reports (an email or organization), as it does
+/// for every provider; the reported account only names unnamed instances.
 pub(crate) fn account_heading(
     instance_name: Option<String>,
     reported: Option<&str>,
 ) -> Option<String> {
-    let reported = reported.map(str::trim).filter(|name| !name.is_empty());
-    match (instance_name, reported) {
-        (Some(name), Some(account)) if !name.eq_ignore_ascii_case(account) => {
-            Some(format!("{name} \u{00b7} {account}"))
-        }
-        (Some(name), _) => Some(name),
-        (None, account) => account.map(str::to_owned),
-    }
+    instance_name.or_else(|| {
+        reported
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    })
 }
 
 /// Titles of the monthly, 5-hour and secondary quota windows of a driver.

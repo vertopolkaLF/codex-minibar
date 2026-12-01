@@ -118,14 +118,13 @@ impl PopupRoot {
         )
         .absolute()
         .inset_0();
-        // A text element is only as wide as its text, so `text_right` alone
-        // leaves it on the left; the flex container pushes it to the end.
+        // A sized slot only exists when the name does not fit, so the label
+        // starts at the left and ellipsizes its tail: "Name · acc…" keeps the
+        // instance name. Pushing it to the end would clip the name instead.
         let label = if strong {
             components::body_strong(display_name, palette.text_secondary)
         } else {
             caption(display_name, palette.text_tertiary)
-                .flex()
-                .justify_end()
         };
         let container = match width {
             AccountNameWidth::Fill => div().id(id).relative().w_full().min_w_0(),
@@ -556,7 +555,6 @@ impl PopupRoot {
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .w_full()
             .px(px(6.0))
             .pt(px(2.0))
             .child(marks)
@@ -573,11 +571,14 @@ impl PopupRoot {
                 self.render_cards_styled_with_width(cards, surface, style, inner_width, window, cx)
             }
         };
+        // No `w_full`: a percentage width resolves to the content width while
+        // the page column is still being measured, and a sized item is never
+        // stretched, so each tray took its widest card's width. Auto width
+        // stretches across the column like every other card.
         div()
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .w_full()
             .child(header)
             .children(children)
             .into_any_element()
@@ -2693,7 +2694,8 @@ fn flush_rings(out: &mut Vec<AnyElement>, rings: &mut Vec<AnyElement>, paired: b
     let per_row = if paired { 2 } else { 1 };
     let mut tiles = std::mem::take(rings).into_iter().peekable();
     while tiles.peek().is_some() {
-        let mut row = div().flex().flex_row().gap(px(6.0)).w_full();
+        // Auto width stretches across the column; see `render_limit_group`.
+        let mut row = div().flex().flex_row().gap(px(6.0));
         for tile in tiles.by_ref().take(per_row) {
             row = row.child(div().flex_1().min_w_0().flex().child(tile));
         }

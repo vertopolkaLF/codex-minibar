@@ -1221,16 +1221,11 @@ fn opencode_go_lists_every_tracked_key_on_home_and_provider_tab() {
 }
 
 #[test]
-fn account_heading_names_the_login_beside_the_instance() {
+fn account_heading_prefers_the_instance_name_over_the_login() {
     use crate::ui::popup_window::model::account_heading;
     assert_eq!(
-        account_heading(Some("work".into()), Some("work@example.com")).as_deref(),
-        Some("work \u{00b7} work@example.com")
-    );
-    assert_eq!(
-        account_heading(Some("Work".into()), Some(" work ")).as_deref(),
-        Some("Work"),
-        "the same name once"
+        account_heading(Some("Work".into()), Some("work@example.com")).as_deref(),
+        Some("Work")
     );
     assert_eq!(
         account_heading(Some("Work".into()), None).as_deref(),
