@@ -86,7 +86,7 @@ pub(crate) struct SettingsWindow {
     // Expanded cards (expanders, rules, tray widgets), by id.
     pub(super) expanded: HashSet<String>,
     // Notices, live data and modal state.
-    notice: Option<(SharedString, u64)>,
+    notice: Option<(SharedString, kit::Severity, u64)>,
     notice_task: Option<Task<()>>,
     pub(super) update_phase: UpdatePhase,
     pub(super) log: SharedString,
@@ -99,6 +99,7 @@ pub(crate) struct SettingsWindow {
     /// Whether the Command Palette extension package is registered.
     pub(super) cmdpal_installed: bool,
     pub(super) confirm_reset: bool,
+    pub(super) clearing_usage: bool,
     /// The popup shortcut button is waiting for a key combination.
     pub(super) hotkey_recording: bool,
     /// The last combination pressed while recording had no modifier.
@@ -243,6 +244,7 @@ impl SettingsWindow {
             cmdpal_phase: crate::surfaces::cmdpal::InstallPhase::Idle,
             cmdpal_installed: crate::surfaces::cmdpal::is_installed(),
             confirm_reset: false,
+            clearing_usage: false,
             hotkey_recording: false,
             hotkey_rejected: false,
             #[cfg(not(windows))]
@@ -359,11 +361,20 @@ impl SettingsWindow {
 
     /// A transient success toast at the bottom of the content plane.
     pub(super) fn show_notice(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.show_notice_with_severity(kit::Severity::Success, message, cx);
+    }
+
+    pub(super) fn show_notice_with_severity(
+        &mut self,
+        severity: kit::Severity,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
         let generation = self
             .notice
             .as_ref()
-            .map_or(0, |(_, generation)| generation + 1);
-        self.notice = Some((message.into(), generation));
+            .map_or(0, |(_, _, generation)| generation + 1);
+        self.notice = Some((message.into(), severity, generation));
         self.notice_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(3200))
@@ -372,7 +383,7 @@ impl SettingsWindow {
                 if this
                     .notice
                     .as_ref()
-                    .is_some_and(|(_, current)| *current == generation)
+                    .is_some_and(|(_, _, current)| *current == generation)
                 {
                     this.notice = None;
                     cx.notify();
@@ -1259,14 +1270,14 @@ impl SettingsWindow {
                     .pb(px(48.0))
                     .child(body),
             );
-        let notice = self.notice.as_ref().map(|(message, generation)| {
+        let notice = self.notice.as_ref().map(|(message, severity, generation)| {
             kit::appear(
                 k,
                 format!("notice-{generation}"),
                 div()
                     .shadow_lg()
                     .rounded(px(kit::CARD_RADIUS))
-                    .child(kit::info_bar(k, kit::Severity::Success, message.clone()))
+                    .child(kit::info_bar(k, *severity, message.clone()))
                     .into_any_element(),
             )
         });

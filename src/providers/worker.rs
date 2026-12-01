@@ -173,10 +173,11 @@ pub enum WorkerCommand {
 
 /// Commands originating from a settings surface and handled by the
 /// multi-provider coordinator rather than one provider worker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsageAction {
-    ClearData,
+    ClearData(UsageClearReply),
 }
+
+pub type UsageClearReply = futures::channel::oneshot::Sender<Result<(), String>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestKind {

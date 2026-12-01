@@ -11,15 +11,19 @@
 //! threads wait for it on a background executor. [`update_blocking`] waits in
 //! place, for worker threads only.
 
-use std::sync::{
-    LazyLock, Mutex, OnceLock,
-    atomic::{AtomicUsize, Ordering},
-    mpsc::{self, Receiver, Sender},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        LazyLock, Mutex, Once, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    thread::JoinHandle,
 };
 
 use anyhow::Result;
 
-use super::Settings;
+use super::{PopupVisibility, Settings};
 use crate::providers::instances::ProviderInstance;
 
 /// Runs after the writer thread finished a job and announced its commit.
@@ -34,7 +38,23 @@ static LISTENER: OnceLock<Listener> = OnceLock::new();
 /// The newest commit the listener has not seen yet.
 static UNANNOUNCED: Mutex<Option<Settings>> = Mutex::new(None);
 
-static WRITER: LazyLock<Mutex<Sender<Job>>> = LazyLock::new(|| {
+struct Writer {
+    jobs: Sender<Job>,
+    thread: JoinHandle<()>,
+}
+
+impl Writer {
+    fn finish(self) {
+        // Closing the channel lets recv drain every accepted job before it
+        // returns an error and the writer exits.
+        drop(self.jobs);
+        if self.thread.join().is_err() {
+            crate::platform::logger::info("the settings writer stopped unexpectedly");
+        }
+    }
+}
+
+static WRITER: LazyLock<Mutex<Option<Writer>>> = LazyLock::new(|| {
     let (tx, rx) = mpsc::channel::<Job>();
     let spawned = std::thread::Builder::new()
         .name("settings-writer".into())
@@ -56,11 +76,29 @@ static WRITER: LazyLock<Mutex<Sender<Job>>> = LazyLock::new(|| {
                 reply();
             }
         });
-    if let Err(error) = spawned {
-        crate::platform::logger::info(format!("could not start the settings writer: {error}"));
-    }
-    Mutex::new(tx)
+    Mutex::new(match spawned {
+        Ok(thread) => Some(Writer { jobs: tx, thread }),
+        Err(error) => {
+            crate::platform::logger::info(format!("could not start the settings writer: {error}"));
+            None
+        }
+    })
 });
+
+/// Stops accepting edits and waits for all accepted jobs. Only call when
+/// exiting. Concurrent exit paths wait for the same drain to finish.
+pub(crate) fn shutdown() {
+    static SHUTDOWN: Once = Once::new();
+    SHUTDOWN.call_once(|| {
+        let writer = WRITER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(writer) = writer {
+            writer.finish();
+        }
+    });
+}
 
 /// Installs the one listener that receives every committed snapshot.
 pub fn listen(listener: impl Fn(Settings) + Send + Sync + 'static) {
@@ -82,15 +120,15 @@ fn announce() {
 /// Runs `job` on the serial writer. If the writer is unavailable the job is
 /// dropped, which closes any reply channel it owned.
 fn submit(job: impl FnOnce() -> Reply + Send + 'static) {
-    PENDING.fetch_add(1, Ordering::SeqCst);
-    let sent = WRITER
-        .lock()
-        .map(|writer| writer.send(Box::new(job)).is_ok())
-        .unwrap_or(false);
-    if !sent {
+    let writer = WRITER.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(writer) = writer.as_ref() {
+        PENDING.fetch_add(1, Ordering::SeqCst);
+        if writer.jobs.send(Box::new(job)).is_ok() {
+            return;
+        }
         PENDING.fetch_sub(1, Ordering::SeqCst);
-        crate::platform::logger::info("failed to queue a settings change: writer unavailable");
     }
+    crate::platform::logger::info("failed to queue a settings change: writer unavailable");
 }
 
 /// Queues an edit without waiting for it.
@@ -129,40 +167,48 @@ pub fn edit_snapshot(local: &mut Settings, edit: impl FnOnce(&mut Settings)) -> 
 }
 
 /// Top-level settings an edit changed, with their new values (`None` when
-/// the value is no longer written). Instances are the exception: they apply
-/// one by one, by id, on top of the committed list, so an instance committed
-/// meanwhile from elsewhere (an account added in the background) survives an
-/// edit of another one.
+/// the value is no longer written). Provider instances and popup visibility
+/// merge by id so a background discovery survives an edit in a window with
+/// an older snapshot.
 struct Patch {
     changes: Vec<(String, Option<toml::Value>)>,
     /// The window's instances before and after the edit, if it changed them.
     instances: Option<(Vec<ProviderInstance>, Vec<ProviderInstance>)>,
+    visibility: Option<(PopupVisibility, PopupVisibility)>,
 }
-
-/// The settings key that holds [`Settings::instances`].
-const INSTANCES: &str = "instances";
 
 impl Patch {
     fn between(before: &Settings, after: &Settings) -> Result<Self> {
         let instances = (before.instances != after.instances)
             .then(|| (before.instances.clone(), after.instances.clone()));
+        let visibility = (before.popup_visibility != after.popup_visibility).then(|| {
+            (
+                before.popup_visibility.clone(),
+                after.popup_visibility.clone(),
+            )
+        });
+        let merges_by_id = |key: &str| matches!(key, "instances" | "popup_visibility");
         let (before, after) = (document(before)?, document(after)?);
         let mut changes = after
             .iter()
-            .filter(|(key, value)| *key != INSTANCES && before.get(*key) != Some(*value))
+            .filter(|(key, value)| !merges_by_id(key) && before.get(*key) != Some(*value))
             .map(|(key, value)| (key.clone(), Some(value.clone())))
             .collect::<Vec<_>>();
         changes.extend(
             before
                 .keys()
-                .filter(|key| *key != INSTANCES && !after.contains_key(*key))
+                .filter(|key| !merges_by_id(key) && !after.contains_key(*key))
                 .map(|key| (key.clone(), None)),
         );
-        Ok(Self { changes, instances })
+        Ok(Self {
+            changes,
+            instances,
+            visibility,
+        })
     }
 
     fn is_empty(&self) -> bool {
-        self.changes.is_empty() && self.instances.is_none()
+        self.changes.is_empty() && self.instances.is_none() && self.visibility.is_none()
     }
 
     fn apply(self, settings: &mut Settings) -> Result<()> {
@@ -180,7 +226,53 @@ impl Patch {
             let committed = std::mem::take(&mut settings.instances);
             settings.instances = merge_instances(&before, &after, committed);
         }
+        if let Some((before, after)) = self.visibility {
+            merge_visibility(&mut settings.popup_visibility, &before, &after);
+        }
         Ok(())
+    }
+}
+
+fn merge_visibility(
+    current: &mut PopupVisibility,
+    before: &PopupVisibility,
+    after: &PopupVisibility,
+) {
+    merge_entries(&mut current.bricks, &before.bricks, &after.bricks);
+    let empty = BTreeMap::new();
+    let ids = before.instances.keys().chain(
+        after
+            .instances
+            .keys()
+            .filter(|id| !before.instances.contains_key(*id)),
+    );
+    for id in ids {
+        let old = before.instances.get(id).unwrap_or(&empty);
+        let new = after.instances.get(id).unwrap_or(&empty);
+        if old == new {
+            continue;
+        }
+        let bricks = current.instances.entry(id.clone()).or_default();
+        merge_entries(bricks, old, new);
+        if bricks.is_empty() {
+            current.instances.remove(id);
+        }
+    }
+}
+
+fn merge_entries<T: Copy + PartialEq>(
+    current: &mut BTreeMap<String, T>,
+    before: &BTreeMap<String, T>,
+    after: &BTreeMap<String, T>,
+) {
+    for key in before.keys().filter(|key| !after.contains_key(*key)) {
+        current.remove(key);
+    }
+    for (key, value) in after
+        .iter()
+        .filter(|(key, value)| before.get(*key) != Some(*value))
+    {
+        current.insert(key.clone(), *value);
     }
 }
 
@@ -390,6 +482,39 @@ mod tests {
         assert_eq!(committed.tray_widgets, window.tray_widgets);
         assert_eq!(committed.popup_two_columns, window.popup_two_columns);
         assert_eq!(committed.show_usage_pace, !before.show_usage_pace);
+    }
+
+    #[test]
+    fn discovered_popup_cards_and_window_edits_survive_in_either_order() {
+        let before = Settings::default();
+        let mut discovered = before.clone();
+        discovered
+            .popup_visibility
+            .set_brick("codex.discovered", true, true);
+        let mut window = before.clone();
+        window
+            .popup_visibility
+            .set_instance_brick("codex", "codex.session", false, true);
+
+        for (first, second) in [(&discovered, &window), (&window, &discovered)] {
+            let mut committed = before.clone();
+            Patch::between(&before, first)
+                .unwrap()
+                .apply(&mut committed)
+                .unwrap();
+            Patch::between(&before, second)
+                .unwrap()
+                .apply(&mut committed)
+                .unwrap();
+            assert_eq!(
+                committed.popup_visibility.bricks,
+                discovered.popup_visibility.bricks
+            );
+            assert_eq!(
+                committed.popup_visibility.instances,
+                window.popup_visibility.instances
+            );
+        }
     }
 
     #[test]

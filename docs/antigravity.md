@@ -34,7 +34,9 @@ default `antigravity` profile included. T3 Code's home is `T3CODE_HOME`
 working folder, so Minibar skips the import then rather than guess.
 
 Minibar never removes or renames instances, so an account dropped from T3 Code
-keeps its instance and history until you remove it. A Settings edit applies
+keeps its instance and history until you remove it. Removing an Antigravity
+profile in Minibar excludes that folder from automatic import. You can still
+add the profile manually. A Settings edit applies
 instance changes one by one, by id, so an account added in the background is
 kept even when another instance is renamed or moved at the same moment.
 

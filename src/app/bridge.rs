@@ -23,7 +23,7 @@ use crate::{
     format::format_reset_in,
     providers::instances::{ProviderId, ProviderInstance},
     providers::registry::ProviderKind,
-    providers::worker::{UsageAction, WorkerCommand, WorkerEvent},
+    providers::worker::{UsageAction, UsageClearReply, WorkerCommand, WorkerEvent},
     quota::limits::{ProviderLimits, RateLimits},
     settings::{NotificationSettings, Settings, TimeFormat, TrayWidget},
     surfaces::notifications::{self, LimitNotificationTracker},
@@ -319,9 +319,15 @@ struct Bridge {
     forced_reset_notified_ids: HashSet<String>,
     incident_notified_ids: HashSet<String>,
     usage_clear_generation: u64,
-    pending_usage_clear: Option<(u64, Vec<ProviderId>)>,
+    pending_usage_clear: Option<PendingUsageClear>,
     /// Display currency or rates last painted; see [`crate::format::currency`].
     currency_generation: u64,
+}
+
+struct PendingUsageClear {
+    generation: u64,
+    waiting_for: Vec<ProviderId>,
+    replies: Vec<UsageClearReply>,
 }
 
 impl Bridge {
@@ -377,6 +383,7 @@ impl Bridge {
 
     fn exit(self) -> ! {
         drop(self.tray);
+        crate::settings::store::shutdown();
         AppState::flush_limits_persistence();
         self.state.shutdown_worker();
         std::process::exit(0);
@@ -618,14 +625,14 @@ impl Bridge {
     }
 
     fn drain_usage_actions(&mut self) {
-        while let Some(UsageAction::ClearData) = self
+        while let Some(UsageAction::ClearData(reply)) = self
             .usage_actions_rx
             .as_ref()
             .and_then(|actions| actions.try_recv().ok())
         {
-            // One clear operation is enough. The button remains safe to click
-            // while a previous provider barrier is draining.
-            if self.pending_usage_clear.is_some() {
+            // A Settings window opened during a clear can join the same result.
+            if let Some(pending) = &mut self.pending_usage_clear {
+                pending.replies.push(reply);
                 continue;
             }
             self.usage_clear_generation = self.usage_clear_generation.wrapping_add(1);
@@ -641,13 +648,16 @@ impl Bridge {
                         .then_some(provider)
                 })
                 .collect::<Vec<_>>();
-            self.state.clear_usage_snapshot();
             // The wipe itself runs once, off this thread, after the barrier
             // completes (immediately when nobody can ack).
             if targets.is_empty() {
                 spawn_usage_wipe(self.state.worker_events_tx.clone(), generation);
             }
-            self.pending_usage_clear = Some((generation, targets));
+            self.pending_usage_clear = Some(PendingUsageClear {
+                generation,
+                waiting_for: targets,
+                replies: vec![reply],
+            });
         }
     }
 
@@ -878,22 +888,27 @@ impl Bridge {
                 self.state.replace_provider_statuses(statuses);
             }
             AppEvent::UsageClearFinished(generation, error) => {
-                if self
+                let Some(pending) = self
                     .pending_usage_clear
-                    .as_ref()
-                    .is_some_and(|(pending, _)| *pending == generation)
-                {
-                    self.pending_usage_clear = None;
-                    if let Some(error) = error {
-                        self.ui.set_popup_error(crate::i18n::format(
-                            "could-not-clear-usage-data-error",
-                            &[("error", error)],
-                        ));
-                        self.ui_changed = true;
-                    }
-                    for (_, commands) in self.state.worker_commands() {
-                        let _ = commands.send(WorkerCommand::ResumeUsageRefresh(generation));
-                    }
+                    .take_if(|pending| pending.generation == generation)
+                else {
+                    return;
+                };
+                if let Some(error) = &error {
+                    self.ui.set_popup_error(crate::i18n::format(
+                        "could-not-clear-usage-data-error",
+                        &[("error", error.clone())],
+                    ));
+                    self.ui_changed = true;
+                } else {
+                    self.state.clear_usage_snapshot();
+                }
+                for (_, commands) in self.state.worker_commands() {
+                    let _ = commands.send(WorkerCommand::ResumeUsageRefresh(generation));
+                }
+                let result = error.map_or(Ok(()), Err);
+                for reply in pending.replies {
+                    let _ = reply.send(result.clone());
                 }
             }
             AppEvent::Provider(ProviderEvent {
@@ -965,21 +980,18 @@ impl Bridge {
                 self.ui.set_usage_error(provider, error);
             }
             WorkerEvent::UsageDataCleared(generation) => {
-                let completed = self.pending_usage_clear.as_mut().is_some_and(
-                    |(pending_generation, providers)| {
-                        if *pending_generation != generation {
-                            return false;
-                        }
-                        let before = providers.len();
-                        providers.retain(|pending_provider| *pending_provider != provider);
-                        before != providers.len() && providers.is_empty()
-                    },
-                );
+                let completed = self.pending_usage_clear.as_mut().is_some_and(|pending| {
+                    if pending.generation != generation {
+                        return false;
+                    }
+                    let waiting = &mut pending.waiting_for;
+                    let before = waiting.len();
+                    waiting.retain(|pending_provider| *pending_provider != provider);
+                    before != waiting.len() && waiting.is_empty()
+                });
                 if completed {
-                    // Every worker is idle and acknowledged, so any stale
-                    // in-flight snapshot has already been delivered. Drop it,
-                    // then wipe the store exactly once off-thread.
-                    self.state.clear_usage_snapshot();
+                    // All targeted workers have acknowledged. Wipe the store
+                    // off-thread, then clear the UI snapshot on success.
                     spawn_usage_wipe(self.state.worker_events_tx.clone(), generation);
                 }
                 return;
@@ -1097,7 +1109,9 @@ fn run_menu_command(command: MenuCommand) -> bool {
     match command {
         MenuCommand::Update => {
             // Failures are reported on the update card.
-            let _ = crate::update::apply_pending_update();
+            thread::spawn(|| {
+                let _ = crate::update::apply_pending_update();
+            });
         }
         MenuCommand::Settings => {
             show_settings_preview();

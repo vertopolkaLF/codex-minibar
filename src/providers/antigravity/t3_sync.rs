@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     providers::instances::{InstanceSource, ProviderInstance},
     providers::registry::ProviderKind,
+    settings::Settings,
 };
 
 /// How often T3 Code is checked for new accounts while following is on.
@@ -117,14 +118,15 @@ fn add_new_accounts() -> Result<()> {
         return Ok(());
     };
     let accounts = signed_in_accounts(&home.join("userdata"))?;
-    if new_accounts(&crate::settings::store::read().instances, &accounts).is_empty() {
+    let settings = crate::settings::store::read();
+    if new_accounts(&settings, &accounts).is_empty() {
         return Ok(());
     }
     crate::settings::store::queue(move |settings| {
         if !settings.follow_t3_code_accounts {
             return;
         }
-        for account in new_accounts(&settings.instances, &accounts) {
+        for account in new_accounts(settings, &accounts) {
             crate::platform::logger::info(format!(
                 "Antigravity: added the T3 Code account {}",
                 account.name
@@ -156,20 +158,38 @@ pub(crate) fn reads_t3_profile(instance: &ProviderInstance) -> bool {
             .is_some_and(|parent| same_folder(&parent, &profiles))
 }
 
-/// Accounts no Antigravity instance reads yet.
-pub(crate) fn new_accounts(
-    instances: &[ProviderInstance],
-    accounts: &[T3Account],
-) -> Vec<T3Account> {
+/// Remember an explicit deletion in the same settings transaction so
+/// discovery cannot re-add the account while that deletion is committing.
+pub(crate) fn exclude_removed_profile(settings: &mut Settings, instance: &ProviderInstance) {
+    if instance.driver == ProviderKind::Antigravity
+        && let Some(folder) = instance
+            .config_folder()
+            .filter(|folder| folder.is_absolute())
+        && !is_excluded(settings, &folder)
+    {
+        settings.excluded_t3_code_profiles.push(folder);
+    }
+}
+
+fn is_excluded(settings: &Settings, folder: &Path) -> bool {
+    settings
+        .excluded_t3_code_profiles
+        .iter()
+        .any(|excluded| same_folder(excluded, folder))
+}
+
+/// Accounts that Minibar neither reads nor has been asked to leave out.
+fn new_accounts(settings: &Settings, accounts: &[T3Account]) -> Vec<T3Account> {
     accounts
         .iter()
         .filter(|account| {
-            !instances.iter().any(|instance| {
-                instance.driver == ProviderKind::Antigravity
-                    && instance
-                        .config_folder()
-                        .is_some_and(|folder| same_folder(&folder, &account.folder))
-            })
+            !is_excluded(settings, &account.folder)
+                && !settings.instances.iter().any(|instance| {
+                    instance.driver == ProviderKind::Antigravity
+                        && instance
+                            .config_folder()
+                            .is_some_and(|folder| same_folder(&folder, &account.folder))
+                })
         })
         .cloned()
         .collect()
@@ -429,15 +449,47 @@ mod tests {
             path: Some(unread.folder.clone()),
         };
         let accounts = [read, unread.clone()];
-        assert_eq!(
-            new_accounts(&[existing, codex], &accounts),
-            vec![unread.clone()]
-        );
+        let settings = Settings {
+            instances: vec![existing, codex],
+            ..Settings::default()
+        };
+        assert_eq!(new_accounts(&settings, &accounts), vec![unread.clone()]);
         let added = unread.instance();
         assert_eq!(added.driver, ProviderKind::Antigravity);
         assert!(added.enabled);
         assert_eq!(added.name, "personal");
         assert_eq!(added.config_folder(), Some(unread.folder));
+    }
+
+    #[test]
+    fn an_explicitly_removed_profile_stays_excluded_after_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let removed = T3Account {
+            name: "removed".into(),
+            folder: profile(temp.path(), "antigravity_removed", true),
+        };
+        let other = T3Account {
+            name: "other".into(),
+            folder: profile(temp.path(), "antigravity_other", true),
+        };
+        let mut settings = Settings {
+            follow_t3_code_accounts: true,
+            ..Settings::default()
+        };
+        let instance = removed.instance();
+        let provider = instance.provider_id();
+        settings.instances.push(instance);
+        let instance = settings.remove_instance(provider).unwrap();
+        exclude_removed_profile(&mut settings, &instance);
+        let path = temp.path().join("minibar.toml");
+        settings.save(&path).unwrap();
+
+        let reloaded = Settings::read(&path).unwrap();
+        assert!(reloaded.follow_t3_code_accounts);
+        assert_eq!(
+            new_accounts(&reloaded, &[removed, other.clone()]),
+            vec![other]
+        );
     }
 
     #[test]

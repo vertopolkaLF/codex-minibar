@@ -114,23 +114,25 @@ pub fn apply_pending_update() -> Result<()> {
         Ok(runtime) => runtime,
         Err(error) => return Err(report_update_failure(error)),
     };
-    // Installs this build cannot replace itself, such as distribution
-    // packages: send the user to the release instead.
-    if let Some(update) = runtime.updates.available_update()
-        && update.asset_url.is_empty()
-    {
+    let Some(update) = runtime
+        .updates
+        .claim_update()
+        .map_err(report_update_failure)?
+    else {
+        return Ok(());
+    };
+    // Distribution packages and other unmanaged installs use the release page.
+    if update.asset_url.is_empty() {
         return crate::platform::shell::open_url(&update.html_url).map_err(report_update_failure);
     }
-    // A second click while the first one is still downloading.
-    if runtime.updates.snapshot() == UpdatePhase::Applying {
-        return Ok(());
-    }
-    if let Err(error) = runtime.updates.apply() {
+    if let Err(error) = apply_update(&update) {
+        runtime.updates.set_phase(UpdatePhase::Available(update));
         return Err(report_update_failure(error));
     }
     // Let the card show its last step before the process goes away; the
     // helper waits for this process to exit anyway.
     thread::sleep(RESTART_NOTICE);
+    crate::settings::store::shutdown();
     (runtime.before_exit)();
     release_for_update();
     std::process::exit(0);
@@ -665,16 +667,21 @@ impl UpdateController {
         }
     }
 
-    pub fn apply(&self) -> Result<()> {
-        let update = self.available_update().context("no update is available")?;
-        self.set_phase(UpdatePhase::Applying);
-        let result = apply_update(&update);
-        if result.is_err() {
-            // Restore the previous phase so the update stays retryable and the
-            // About page's check button is not blocked.
-            self.set_phase(UpdatePhase::Available(update));
+    /// Claims an install under the same lock that reads its release. While
+    /// it runs, repeated clicks do nothing and update checks stay blocked.
+    fn claim_update(&self) -> Result<Option<AvailableUpdate>> {
+        let mut state = self.lock_state();
+        match &state.phase {
+            UpdatePhase::Applying => Ok(None),
+            UpdatePhase::Available(update) => {
+                let update = update.clone();
+                if !update.asset_url.is_empty() {
+                    state.phase = UpdatePhase::Applying;
+                }
+                Ok(Some(update))
+            }
+            _ => bail!("no update is available"),
         }
-        result
     }
 }
 
@@ -1125,6 +1132,37 @@ mod tests {
         assert!(matches!(controller.snapshot(), UpdatePhase::Failed(_)));
         controller.set_phase(UpdatePhase::Checking);
         assert_eq!(controller.snapshot(), UpdatePhase::Checking);
+    }
+
+    #[test]
+    fn an_installable_update_can_only_be_claimed_once() {
+        let release = GhRelease {
+            tag_name: "v2.0.0".into(),
+            html_url: "https://example.test/release".into(),
+            assets: Vec::new(),
+        };
+        let asset = GhAsset {
+            name: "package.zip".into(),
+            browser_download_url: "https://example.test/package.zip".into(),
+            size: None,
+            digest: None,
+        };
+        let update = available_update(&release, &Version::new(2, 0, 0), Some(&asset));
+        let controller = UpdateController::new();
+        controller.set_phase(UpdatePhase::Available(update.clone()));
+        let barrier = std::sync::Barrier::new(2);
+
+        thread::scope(|scope| {
+            let claim = || {
+                barrier.wait();
+                controller.claim_update().unwrap()
+            };
+            let other = scope.spawn(claim);
+            let first = claim();
+            let second = other.join().unwrap();
+            assert_eq!(first.xor(second), Some(update));
+        });
+        assert_eq!(controller.snapshot(), UpdatePhase::Applying);
     }
 
     #[cfg(not(windows))]

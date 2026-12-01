@@ -1128,10 +1128,11 @@ impl SettingsWindow {
                     cx,
                     move || {
                         crate::settings::store::update_blocking(move |settings| {
-                            let removed = settings.remove_instance(provider);
-                            anyhow::ensure!(
-                                removed.is_some(),
-                                crate::i18n::tr("this-provider-no-longer-exists")
+                            let removed = settings.remove_instance(provider).ok_or_else(|| {
+                                anyhow::anyhow!(crate::i18n::tr("this-provider-no-longer-exists"))
+                            })?;
+                            crate::providers::antigravity::t3_sync::exclude_removed_profile(
+                                settings, &removed,
                             );
                             Ok(removed)
                         })
@@ -1144,13 +1145,8 @@ impl SettingsWindow {
                     },
                     move |this, removed, cx| {
                         // The instance is gone either way; leftover secrets are unused.
-                        if let Some(instance) = &removed {
-                            crate::providers::drivers::forget_secrets(instance);
-                        }
-                        let name = removed
-                            .as_ref()
-                            .map(ProviderInstance::display_name)
-                            .unwrap_or_default();
+                        crate::providers::drivers::forget_secrets(&removed);
+                        let name = removed.display_name();
                         this.reload_settings();
                         this.finish_dialog(
                             DialogOutcome {

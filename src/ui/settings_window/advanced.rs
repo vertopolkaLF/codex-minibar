@@ -67,22 +67,9 @@ impl SettingsWindow {
                     crate::i18n::tr(
                         "delete-the-collected-usage-history-it-is-rebuilt-from-local-provi",
                     ),
-                    Button::new("advanced-clear", crate::i18n::tr("clear")).on_click(Self::h(
-                        cx,
-                        |this, (), _, cx| {
-                            if let Err(error) =
-                                this.state.usage_actions_tx.send(UsageAction::ClearData)
-                            {
-                                eprintln!("failed to queue usage data clear: {error}");
-                                crate::surfaces::notifications::show_error(
-                                    crate::i18n::tr("usage-data-clear-failed"),
-                                    crate::i18n::tr("the-background-worker-is-unavailable"),
-                                );
-                            } else {
-                                this.show_notice(crate::i18n::tr("usage-data-cleared"), cx);
-                            }
-                        },
-                    )),
+                    Button::new("advanced-clear", crate::i18n::tr("clear"))
+                        .disabled(self.clearing_usage)
+                        .on_click(Self::h(cx, |this, (), _, cx| this.clear_usage_data(cx))),
                 ),
                 action_row(
                     k,
@@ -268,6 +255,39 @@ impl SettingsWindow {
                         settings.game_mode_games.push(path.clone());
                     }
                 })
+            });
+        })
+        .detach();
+    }
+
+    fn clear_usage_data(&mut self, cx: &mut Context<Self>) {
+        if self.clearing_usage {
+            return;
+        }
+        let (reply, outcome) = futures::channel::oneshot::channel();
+        let _ = self
+            .state
+            .usage_actions_tx
+            .send(UsageAction::ClearData(reply));
+        self.clearing_usage = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = outcome.await;
+            let _ = this.update(cx, |this, cx| {
+                this.clearing_usage = false;
+                let error = match outcome {
+                    Ok(Ok(())) => {
+                        this.show_notice(crate::i18n::tr("usage-data-cleared"), cx);
+                        return;
+                    }
+                    Ok(Err(error)) => error,
+                    Err(_) => crate::i18n::tr("the-background-worker-is-unavailable").to_owned(),
+                };
+                this.show_notice_with_severity(
+                    kit::Severity::Critical,
+                    crate::i18n::format("could-not-clear-usage-data-error", &[("error", error)]),
+                    cx,
+                );
             });
         })
         .detach();
