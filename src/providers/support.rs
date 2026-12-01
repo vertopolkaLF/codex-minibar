@@ -262,7 +262,7 @@ fn is_executable(path: &Path) -> bool {
 
 /// Deduplication key for a launcher. Unix paths are case-sensitive byte
 /// strings, so only Windows path identity folds case.
-fn path_identity(path: &Path) -> PathBuf {
+pub(crate) fn path_identity(path: &Path) -> PathBuf {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     #[cfg(windows)]
     let canonical = PathBuf::from(canonical.to_string_lossy().to_lowercase());

@@ -49,12 +49,64 @@ a terminal, substituting your profile folder:
 
 Open the Google link printed by `agy`, choose the account and paste the
 authorization code back into that terminal. SSH mode makes `agy` write
-`antigravity-acp/antigravity-oauth-token` inside the profile. Run an
-Antigravity session with the same environment when that file's access token
-expires, then refresh Minibar. Profiles using the older ACP
-`antigravity-acp/acp_token.json` format refresh directly through Google OAuth.
-If both files are present, Minibar uses the CLI sign-in. Each configured
-profile supplies its own quota and local history.
+`antigravity-acp/antigravity-oauth-token` inside the profile. Profiles using
+the older ACP `antigravity-acp/acp_token.json` format refresh directly through
+Google OAuth. If both files are present, Minibar uses the CLI sign-in. Each
+configured profile supplies its own quota and local history.
+
+### Renewing profile sign-ins
+
+The CLI sign-in's access token lasts an hour. T3 Code renews it whenever it
+starts a session on the profile, so an account left idle there expires. When
+Minibar finds it expired, it renews it the way T3 Code does
+(`src/providers/antigravity/renew.rs`): it starts
+`agy acp --gemini-dir <profile> --app-data-dir antigravity-acp` with
+`GEMINI_HOME`, `SSH_CONNECTION` and `AGY_ACP_FORCE_FILE_STORAGE=1`, sends only
+the ACP `initialize` and `authenticate` (`oauth-personal`) requests, and closes
+agy's input so it exits on its own. agy exchanges the refresh token it stored at
+sign-in and rewrites the token file, which Minibar then reads. No session
+starts, so nothing is unpacked or recorded and no quota is used; it takes about
+two seconds.
+
+Minibar tries the configured or installed CLI first, then the copies T3 Code
+keeps in `<T3CODE_HOME>/tools/<platform>-<arch>/versions/` for this
+architecture, newest first, then those for other architectures of the same
+platform. One binary reached through two paths is tried once. T3 Code's copies
+are found only when `T3CODE_HOME` is unset, blank or absolute: T3 Code resolves
+a relative one against its own working folder, so Minibar skips them rather
+than guess, and does not fall back to `~/.t3`.
+
+After each agy, the profile's token file decides: a current token ends the
+renewal, even if agy reported an error, and an expired one moves on to the next
+agy, even if agy answered. Only agy declining the account itself ends the
+renewal early: `authenticate` failing with ACP's `auth_required` (-32000).
+agy 1.5 answers a profile it cannot sign in with, such as a signed-out one,
+with JSON-RPC's generic internal error (-32603), which a broken agy also
+sends, so the remaining copies are still tried then. A reply must be a
+JSON-RPC 2.0 response with exactly one of `result` and `error`, and an error
+needs an integer `code` and a `message`. Renewal never signs in
+interactively: agy gets Minibar itself as its `BROWSER`, started with
+`--antigravity-discard-url`, which exits at once.
+
+Each agy gets at most two minutes, counted from before Minibar starts it (a
+slow start counts) to its exit, and a renewal at most three minutes across all
+of them, not counting the wait for its turn behind other profiles. A profile
+whose token turned current during that wait starts no agy, and neither does
+one whose instance was turned off or changed meanwhile; that is checked again
+before each agy. A watchdog thread enforces the deadline by ending agy together
+with everything it started: a kill-on-close job object on Windows (agy starts
+suspended until it is in the job), a process group elsewhere. Minibar writes
+to agy on a thread of its own and waits for each write only until the
+deadline, so a process that left agy's process group (`setsid`) and keeps its
+input open without reading cannot hold the renewal turn. Outside Windows that
+pipe is non-blocking, so the write itself gives up at the deadline and
+Minibar's end is closed. Lines from agy over 1 MiB end the attempt. Failures
+are logged in Minibar's own words, with the request and agy's numeric error
+code but never agy's message text, which can carry sign-in links.
+
+Renewals run one at a time, and a profile agy could not renew (for example a
+signed-out account) waits ten minutes before the next attempt. Signing in again
+from T3 Code is picked up on the next refresh.
 
 [T3 Code's Antigravity profile isolation](https://github.com/pingdotgg/t3code/blob/main/docs/internals/providers.md)
 

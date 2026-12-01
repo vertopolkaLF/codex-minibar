@@ -2,6 +2,7 @@
 
 mod identity;
 mod profile;
+mod renew;
 mod usage;
 
 pub mod t3_sync;
@@ -9,6 +10,7 @@ pub mod t3_sync;
 use std::{
     env,
     path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -26,6 +28,8 @@ use crate::{
     providers::worker::{LimitProvider, WorkerHandle, WorkerOptions},
     quota::limits::{AdditionalLimit, LimitWindow, RateLimits},
 };
+
+pub use renew::is_discard_url_request;
 
 /// `agy` stores its session with go-keyring under this service and user:
 /// the Windows credential target is `service:user`, and the Secret Service
@@ -85,10 +89,16 @@ impl Default for AntigravityClient {
 }
 
 impl LimitProvider for AntigravityClient {
+    fn set_cancellation(&mut self, cancelled: Arc<AtomicBool>) {
+        if let Some(profile) = &mut self.profile {
+            profile.set_retired_flag(cancelled);
+        }
+    }
+
     fn read_limits(&mut self) -> Result<RateLimits> {
         let user_agent = self.identity.user_agent();
         if let Some(profile) = &mut self.profile {
-            let (session, project) = profile.session(&self.agent)?;
+            let (session, project) = profile.session(&self.agent, self.cli_folder.as_deref())?;
             return read_remote_limits_for_project(
                 &self.agent,
                 API_BASE,

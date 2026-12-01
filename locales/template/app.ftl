@@ -2760,6 +2760,7 @@ antigravity-default-profile = { "" }
 
 # antigravity-isolated-profile = Select a signed-in T3 Code profile, or set GEMINI_HOME to this folder and run agy acp --login in SSH mode.
 antigravity-isolated-profile = { "" }
+antigravity-renewal-failed = { "" }
 
 # English source:
 # grok-cli = Grok CLI

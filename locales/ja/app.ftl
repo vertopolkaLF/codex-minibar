@@ -1913,6 +1913,7 @@ antigravity-app = Antigravityアプリ
 antigravity-profile-folder = Antigravity プロファイルフォルダー
 antigravity-default-profile = 空欄にすると agy の既定のサインインを使います。サインイン済みプロファイルの GEMINI_HOME を選ぶこともできます。
 antigravity-isolated-profile = サインイン済みの T3 Code プロファイルを選ぶか、GEMINI_HOME をこのフォルダーに設定して SSH モードで agy acp --login を実行してください。
+antigravity-renewal-failed = Antigravity プロファイルのセッションが期限切れで、agy は更新できませんでした。T3 Code でこのアカウントを開くか、このプロファイルで agy acp を実行してください
 
 # src/ui/settings_window/providers.rs
 grok-cli = Grok CLI

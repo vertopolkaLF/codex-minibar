@@ -102,6 +102,11 @@ fn effective_limit_poll_interval(
 }
 
 pub trait LimitProvider: Send + 'static {
+    /// Lets a read that waits on shared work (such as a sign-in renewal
+    /// queued behind other profiles) start nothing once this worker is
+    /// replaced. The flag turns true as the worker shuts down.
+    fn set_cancellation(&mut self, _cancelled: Arc<AtomicBool>) {}
+
     fn read_limits(&mut self) -> Result<RateLimits>;
     /// A failed poll can still carry per-key diagnostics worth publishing.
     /// Report its provider error after the snapshot so it stays visible.
@@ -280,6 +285,8 @@ pub fn start_worker(
     let (command_sender, command_receiver) = mpsc::channel();
     let (event_sender, event_receiver) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
+    let mut provider = provider;
+    provider.set_cancellation(Arc::clone(&cancelled));
     let mut usage_provider = usage_provider;
     usage_provider.set_cancellation(Arc::clone(&cancelled));
     let (limit_commands, limit_commands_rx) = mpsc::channel();
@@ -1206,6 +1213,54 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(retired.load(Ordering::Acquire));
         release.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn the_limit_provider_learns_when_its_worker_shuts_down() {
+        struct Watching(Arc<Mutex<Option<Arc<AtomicBool>>>>);
+        impl LimitProvider for Watching {
+            fn set_cancellation(&mut self, cancelled: Arc<AtomicBool>) {
+                *self.0.lock().unwrap() = Some(cancelled);
+            }
+            fn read_limits(&mut self) -> Result<RateLimits> {
+                Ok(limits_at(15, 0))
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let given = Arc::new(Mutex::new(None));
+        let worker = start_worker(
+            Watching(Arc::clone(&given)),
+            CountingUsageProvider {
+                refreshes: Arc::default(),
+                refresh_without_limits: false,
+            },
+            None,
+            WorkerOptions {
+                activation_path: directory.path().join("activation.toml"),
+                automatic_activation: false,
+                schedules: Vec::new(),
+                pauses: Vec::new(),
+                history_retention_days: 30,
+                usage_refresh_interval: Duration::from_secs(300),
+                usage_collection_enabled: true,
+                limit_refresh_interval: Duration::from_secs(300),
+            },
+        );
+        let cancelled = given
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the provider was given the flag");
+        assert!(!cancelled.load(Ordering::Acquire));
+        worker.shutdown();
+        let started = Instant::now();
+        while !cancelled.load(Ordering::Acquire) {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the flag did not turn on shutdown"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     impl ScriptedProvider {
