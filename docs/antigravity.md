@@ -20,6 +20,12 @@ whenever settings change, it reads the `providerInstances` in T3 Code's
 that T3 Code runs, that is signed in and that no instance reads yet, named as
 in T3 Code. The profile folder is the SHA-256 of T3 Code's instance id.
 
+Onboarding offers the same switch on its provider step when T3 Code has
+signed-in Antigravity accounts, and turns it on for the first setup.
+Dismissing onboarding turns it back off and removes the accounts it added,
+but keeps accounts imported while the window was open if following was
+already on.
+
 "Runs" follows T3 Code's own rule: an explicit `false` in `enabled` or
 `config.enabled` turns an account off, and otherwise Antigravity is off unless
 one of them is `true`. An account T3 Code does not list is off there, the

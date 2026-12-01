@@ -91,6 +91,7 @@ fn apply_onboarding_choices(
 /// and tray widgets are handled by the callers.
 fn copy_choices(from: &Settings, to: &mut Settings) {
     to.language = from.language;
+    to.follow_t3_code_accounts = from.follow_t3_code_accounts;
     to.start_at_login = from.start_at_login;
     to.usage_refresh_interval = from.usage_refresh_interval;
     to.show_used_percentage = from.show_used_percentage;
@@ -115,12 +116,22 @@ fn default_tray_widgets(settings: &Settings) -> Vec<TrayWidget> {
 
 /// Puts back what onboarding changed: its choices, the providers it added
 /// or toggled, and the tray widgets. Returns the providers it removed.
-fn restore(original: &Settings, settings: &mut Settings) -> Vec<ProviderInstance> {
+///
+/// `followed` tells T3 Code accounts apart. When following was already on,
+/// an account imported while the window was open was not added by
+/// onboarding, so it stays; when onboarding turned following on, dismissing
+/// turns it off and takes its accounts back out.
+fn restore(
+    original: &Settings,
+    settings: &mut Settings,
+    followed: impl Fn(&ProviderInstance) -> bool,
+) -> Vec<ProviderInstance> {
     copy_choices(original, settings);
     let added = settings
         .instances
         .iter()
         .filter(|instance| original.instance_by_id(&instance.id).is_none())
+        .filter(|instance| !(original.follow_t3_code_accounts && followed(instance)))
         .map(ProviderInstance::provider_id)
         .collect::<Vec<_>>();
     let removed = added
@@ -187,6 +198,8 @@ pub(crate) struct OnboardingWindow {
     inputs: Inputs<Self>,
     detected: [bool; DRIVERS],
     enabled: [bool; DRIVERS],
+    /// Antigravity accounts signed in to T3 Code when the window opened.
+    t3_accounts: usize,
     automatic: bool,
     step: Step,
     kit: Kit,
@@ -242,8 +255,15 @@ impl Focusable for OnboardingWindow {
 
 impl OnboardingWindow {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let settings = crate::settings::store::read();
+        let mut settings = crate::settings::store::read();
         let detected = detected_providers(&settings);
+        let t3_accounts = crate::providers::antigravity::t3_sync::current_accounts().len();
+        let original = settings.clone();
+        // Like detected providers, accounts found in T3 Code start followed
+        // on the first setup.
+        if t3_accounts > 0 && !settings.onboarding_completed {
+            settings.follow_t3_code_accounts = true;
+        }
         let automatic = settings
             .instances
             .iter()
@@ -263,7 +283,7 @@ impl OnboardingWindow {
         window.focus(&focus);
         let onboarding = Self {
             backdrop: super::backdrop::Backdrop::install(window),
-            original: settings.clone(),
+            original,
             settings,
             settled: false,
             finishing: false,
@@ -271,6 +291,7 @@ impl OnboardingWindow {
             inputs: Inputs::default(),
             detected,
             enabled: detected,
+            t3_accounts,
             automatic,
             step: Step::Providers,
             kit: Kit::default(),
@@ -279,7 +300,10 @@ impl OnboardingWindow {
             _subscriptions: subscriptions,
         };
         // Detected providers start on; show them in the popup right away.
-        if onboarding.enabled != enabled_providers(&onboarding.settings) {
+        if onboarding.enabled != enabled_providers(&onboarding.settings)
+            || onboarding.settings.follow_t3_code_accounts
+                != onboarding.original.follow_t3_code_accounts
+        {
             onboarding.publish();
         }
         onboarding
@@ -329,7 +353,8 @@ impl OnboardingWindow {
         }
         let original = self.original.clone();
         crate::settings::store::queue(move |settings| {
-            for instance in restore(&original, settings) {
+            let followed = crate::providers::antigravity::t3_sync::reads_t3_profile;
+            for instance in restore(&original, settings, followed) {
                 crate::providers::drivers::forget_secrets(&instance);
             }
         });
@@ -451,7 +476,22 @@ impl OnboardingWindow {
             });
             rows.push(row.trailing(switch).on_click(toggle_row).render(k));
         }
-        vec![kit::card(k, rows)]
+        let mut cards = vec![kit::card(k, rows)];
+        if self.t3_accounts > 0 {
+            cards.push(kit::card_of(k, |k| {
+                vec![kit::toggle_row(
+                    k,
+                    "onboarding-follow-t3-code",
+                    crate::i18n::tr("follow-t3-code-accounts"),
+                    Some(crate::i18n::tr("follow-t3-code-accounts-description").into()),
+                    self.settings.follow_t3_code_accounts,
+                    Self::h(cx, |this, value: bool, _, cx| {
+                        this.edit(cx, move |settings| settings.follow_t3_code_accounts = value);
+                    }),
+                )]
+            }));
+        }
+        cards
     }
 
     fn general_step(&mut self, k: &mut Kit, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -939,7 +979,7 @@ mod tests {
                 .any(|instance| instance.driver == *driver && instance.enabled)
         }));
 
-        restore(&original, &mut settings);
+        restore(&original, &mut settings, |_| false);
 
         assert_eq!(settings.theme, original.theme);
         assert_eq!(settings.show_usage_pace, original.show_usage_pace);
@@ -952,6 +992,32 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(ids(&settings), ids(&original));
+    }
+
+    #[test]
+    fn dismissing_keeps_accounts_imported_by_following_that_was_already_on() {
+        let account =
+            |name: &str| ProviderInstance::new(ProviderKind::Antigravity, name.to_owned());
+        let followed = |instance: &ProviderInstance| instance.name.starts_with("t3");
+        let mut original = Settings {
+            follow_t3_code_accounts: true,
+            ..Settings::default()
+        };
+        let mut settings = original.clone();
+        let imported = settings.add_instance(account("t3 work"));
+        let imported = settings.instance_mut(imported).unwrap().id.clone();
+        restore(&original, &mut settings, followed);
+        assert!(settings.instance_by_id(&imported).is_some());
+
+        // Following that onboarding turned on is undone with its accounts.
+        original.follow_t3_code_accounts = false;
+        let mut settings = original.clone();
+        settings.follow_t3_code_accounts = true;
+        let imported = settings.add_instance(account("t3 work"));
+        let imported = settings.instance_mut(imported).unwrap().id.clone();
+        restore(&original, &mut settings, followed);
+        assert!(!settings.follow_t3_code_accounts);
+        assert!(settings.instance_by_id(&imported).is_none());
     }
 
     #[test]

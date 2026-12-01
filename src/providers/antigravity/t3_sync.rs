@@ -135,6 +135,27 @@ fn add_new_accounts() -> Result<()> {
     Ok(())
 }
 
+/// The accounts T3 Code runs now, for onboarding to offer following them.
+/// Empty when T3 Code is not installed or cannot be read.
+pub(crate) fn current_accounts() -> Vec<T3Account> {
+    super::t3_code_home()
+        .and_then(|home| signed_in_accounts(&home.join("userdata")).ok())
+        .unwrap_or_default()
+}
+
+/// Whether `instance` reads one of T3 Code's Antigravity profiles.
+pub(crate) fn reads_t3_profile(instance: &ProviderInstance) -> bool {
+    let Some(home) = super::t3_code_home() else {
+        return false;
+    };
+    let profiles = home.join("userdata").join("providers").join("antigravity");
+    instance.driver == ProviderKind::Antigravity
+        && instance
+            .config_folder()
+            .and_then(|folder| folder.parent().map(Path::to_path_buf))
+            .is_some_and(|parent| same_folder(&parent, &profiles))
+}
+
 /// Accounts no Antigravity instance reads yet.
 pub(crate) fn new_accounts(
     instances: &[ProviderInstance],
