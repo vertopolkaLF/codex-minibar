@@ -1373,6 +1373,8 @@ use-two-columns = { "" }
 # English source:
 # several-accounts-of-one-provider = Several accounts of one provider
 several-accounts-of-one-provider = { "" }
+follow-t3-code-accounts = { "" }
+follow-t3-code-accounts-description = { "" }
 
 # English source:
 # separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = Separate tabs gives every instance its own tab. Grouped shows one tab per provider, with an account switcher or every account stacked.

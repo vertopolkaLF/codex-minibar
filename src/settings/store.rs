@@ -20,6 +20,7 @@ use std::sync::{
 use anyhow::Result;
 
 use super::Settings;
+use crate::providers::instances::ProviderInstance;
 
 /// Runs after the writer thread finished a job and announced its commit.
 type Reply = Box<dyn FnOnce() + Send>;
@@ -118,7 +119,7 @@ pub fn edit_snapshot(local: &mut Settings, edit: impl FnOnce(&mut Settings)) -> 
     edit(local);
     local.normalize_all();
     match Patch::between(&before, local) {
-        Ok(patch) if patch.0.is_empty() => {}
+        Ok(patch) if patch.is_empty() => {}
         Ok(patch) => queue_result(move |settings| patch.apply(settings)),
         Err(error) => {
             crate::platform::logger::info(format!("failed to queue a settings edit: {error:#}"))
@@ -128,29 +129,45 @@ pub fn edit_snapshot(local: &mut Settings, edit: impl FnOnce(&mut Settings)) -> 
 }
 
 /// Top-level settings an edit changed, with their new values (`None` when
-/// the value is no longer written).
-struct Patch(Vec<(String, Option<toml::Value>)>);
+/// the value is no longer written). Instances are the exception: they apply
+/// one by one, by id, on top of the committed list, so an instance committed
+/// meanwhile from elsewhere (an account added in the background) survives an
+/// edit of another one.
+struct Patch {
+    changes: Vec<(String, Option<toml::Value>)>,
+    /// The window's instances before and after the edit, if it changed them.
+    instances: Option<(Vec<ProviderInstance>, Vec<ProviderInstance>)>,
+}
+
+/// The settings key that holds [`Settings::instances`].
+const INSTANCES: &str = "instances";
 
 impl Patch {
     fn between(before: &Settings, after: &Settings) -> Result<Self> {
+        let instances = (before.instances != after.instances)
+            .then(|| (before.instances.clone(), after.instances.clone()));
         let (before, after) = (document(before)?, document(after)?);
         let mut changes = after
             .iter()
-            .filter(|(key, value)| before.get(*key) != Some(*value))
+            .filter(|(key, value)| *key != INSTANCES && before.get(*key) != Some(*value))
             .map(|(key, value)| (key.clone(), Some(value.clone())))
             .collect::<Vec<_>>();
         changes.extend(
             before
                 .keys()
-                .filter(|key| !after.contains_key(*key))
+                .filter(|key| *key != INSTANCES && !after.contains_key(*key))
                 .map(|key| (key.clone(), None)),
         );
-        Ok(Self(changes))
+        Ok(Self { changes, instances })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.changes.is_empty() && self.instances.is_none()
     }
 
     fn apply(self, settings: &mut Settings) -> Result<()> {
         let mut document = document(settings)?;
-        for (key, value) in self.0 {
+        for (key, value) in self.changes {
             match value {
                 Some(value) => document.insert(key, value),
                 None => document.remove(&key),
@@ -159,8 +176,85 @@ impl Patch {
         let unknown = std::mem::take(&mut settings.unknown_entries);
         *settings = toml::Value::Table(document).try_into()?;
         settings.unknown_entries = unknown;
+        if let Some((before, after)) = self.instances {
+            let committed = std::mem::take(&mut settings.instances);
+            settings.instances = merge_instances(&before, &after, committed);
+        }
         Ok(())
     }
+}
+
+/// The committed instances with one window's edit applied: the window's
+/// order; each instance it added; the fields it changed on top of the
+/// committed version of each instance it edited; the committed version of
+/// each one it left alone; and every instance committed elsewhere since its
+/// snapshot, after the instance it followed there. Instances the window
+/// removed stay removed, and so do instances removed elsewhere, even if the
+/// window edited them.
+fn merge_instances(
+    before: &[ProviderInstance],
+    after: &[ProviderInstance],
+    committed: Vec<ProviderInstance>,
+) -> Vec<ProviderInstance> {
+    let find = |list: &[ProviderInstance], id: &str| list.iter().position(|item| item.id == id);
+    let mut merged = after
+        .iter()
+        .filter_map(|edited| match find(before, &edited.id) {
+            None => Some(edited.clone()),
+            Some(index) => {
+                let current = &committed[find(&committed, &edited.id)?];
+                Some(if before[index] == *edited {
+                    current.clone()
+                } else {
+                    merge_instance(&before[index], edited, current)
+                })
+            }
+        })
+        .collect::<Vec<_>>();
+    for (index, instance) in committed.iter().enumerate() {
+        if find(before, &instance.id).is_some() || find(&merged, &instance.id).is_some() {
+            continue;
+        }
+        let at = committed[..index]
+            .iter()
+            .rev()
+            .find_map(|previous| find(&merged, &previous.id))
+            .map_or(0, |position| position + 1);
+        merged.insert(at, instance.clone());
+    }
+    merged
+}
+
+/// `committed` with the fields the window changed from `before` to `edited`,
+/// so a rename in a window with an older snapshot keeps a credential saved
+/// meanwhile from elsewhere.
+fn merge_instance(
+    before: &ProviderInstance,
+    edited: &ProviderInstance,
+    committed: &ProviderInstance,
+) -> ProviderInstance {
+    let table = |instance: &ProviderInstance| match toml::Value::try_from(instance) {
+        Ok(toml::Value::Table(table)) => Some(table),
+        _ => None,
+    };
+    let (Some(before), Some(edited_table), Some(mut merged)) =
+        (table(before), table(edited), table(committed))
+    else {
+        return edited.clone();
+    };
+    for (key, value) in &edited_table {
+        if before.get(key) != Some(value) {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    for key in before.keys() {
+        if !edited_table.contains_key(key) {
+            merged.remove(key);
+        }
+    }
+    toml::Value::Table(merged)
+        .try_into()
+        .unwrap_or_else(|_| edited.clone())
 }
 
 fn document(settings: &Settings) -> Result<toml::map::Map<String, toml::Value>> {
@@ -309,6 +403,122 @@ mod tests {
         let mut committed = window.clone();
         patch.apply(&mut committed).unwrap();
         assert_eq!(committed.popup_two_columns, window.popup_two_columns);
+    }
+
+    fn ids(instances: &[ProviderInstance]) -> Vec<&str> {
+        instances
+            .iter()
+            .map(|instance| instance.id.as_str())
+            .collect()
+    }
+
+    fn imported(name: &str) -> ProviderInstance {
+        ProviderInstance::new(crate::providers::registry::ProviderKind::Antigravity, name)
+    }
+
+    #[test]
+    fn an_instance_committed_meanwhile_survives_an_edit_of_another() {
+        let before = Settings::default();
+        // The window renames the first instance and moves the last one up.
+        let mut window = before.clone();
+        window.instances[0].name = "Renamed".into();
+        let last = window.instances.pop().unwrap();
+        window.instances.insert(1, last);
+        let patch = Patch::between(&before, &window).unwrap();
+        // Before the window saw it, the T3 Code importer committed an account.
+        let mut committed = before.clone();
+        let account = imported("account");
+        committed.add_instance(account.clone());
+        let predecessor = committed
+            .instances
+            .iter()
+            .position(|instance| instance.id == account.id)
+            .map(|index| committed.instances[index - 1].id.clone())
+            .unwrap();
+        patch.apply(&mut committed).unwrap();
+
+        let at = |id: &str| {
+            committed
+                .instances
+                .iter()
+                .position(|instance| instance.id == id)
+        };
+        let account_at = at(&account.id).expect("the imported account was dropped");
+        assert_eq!(at(&predecessor), Some(account_at - 1));
+        let mut others = committed.instances.clone();
+        others.remove(account_at);
+        assert_eq!(ids(&others), ids(&window.instances), "the window's order");
+        assert_eq!(committed.instances[0].name, "Renamed");
+    }
+
+    #[test]
+    fn instances_the_window_left_alone_keep_their_committed_version() {
+        let mut before = Settings::default();
+        let gone = imported("gone");
+        before.add_instance(gone.clone());
+        let mut window = before.clone();
+        window.instances.retain(|instance| instance.id != gone.id);
+        window.instances[0].name = "Renamed".into();
+        let patch = Patch::between(&before, &window).unwrap();
+        let mut committed = before.clone();
+        committed.instances[1].name = "Renamed elsewhere".into();
+        let late = imported("late");
+        committed.add_instance(late.clone());
+        patch.apply(&mut committed).unwrap();
+        assert_eq!(committed.instances[0].name, "Renamed");
+        assert_eq!(committed.instances[1].name, "Renamed elsewhere");
+        assert!(committed.instances.iter().all(|i| i.id != gone.id));
+        assert!(committed.instances.iter().any(|i| i.id == late.id));
+    }
+
+    #[test]
+    fn an_edit_keeps_fields_saved_meanwhile_on_the_same_instance() {
+        let before = Settings::default();
+        let mut window = before.clone();
+        window.instances[0].name = "Renamed".into();
+        let patch = Patch::between(&before, &window).unwrap();
+        // A credential save committed before the window saw it.
+        let mut committed = before.clone();
+        committed.instances[0].credentials_revision += 1;
+        committed.instances[0].badge = "work".into();
+        patch.apply(&mut committed).unwrap();
+        assert_eq!(committed.instances[0].name, "Renamed");
+        assert_eq!(
+            committed.instances[0].credentials_revision,
+            before.instances[0].credentials_revision + 1
+        );
+        assert_eq!(committed.instances[0].badge, "work");
+    }
+
+    #[test]
+    fn an_edit_never_brings_back_an_instance_removed_elsewhere() {
+        let mut before = Settings::default();
+        let account = imported("account");
+        before.add_instance(account.clone());
+        let mut window = before.clone();
+        let provider = window.instance_by_id(&account.id).unwrap().provider_id();
+        window.instance_mut(provider).unwrap().name = "Renamed".into();
+        let patch = Patch::between(&before, &window).unwrap();
+        let mut committed = before.clone();
+        committed
+            .instances
+            .retain(|instance| instance.id != account.id);
+        patch.apply(&mut committed).unwrap();
+        assert!(committed.instances.iter().all(|i| i.id != account.id));
+    }
+
+    #[test]
+    fn a_patch_without_instance_changes_keeps_the_committed_list() {
+        let before = Settings::default();
+        let mut window = before.clone();
+        window.popup_two_columns = !window.popup_two_columns;
+        let patch = Patch::between(&before, &window).unwrap();
+        assert!(patch.instances.is_none());
+        let mut committed = before.clone();
+        committed.add_instance(imported("account"));
+        let expected = committed.instances.clone();
+        patch.apply(&mut committed).unwrap();
+        assert_eq!(committed.instances, expected);
     }
 
     #[test]

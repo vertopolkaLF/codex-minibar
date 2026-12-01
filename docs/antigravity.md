@@ -13,6 +13,31 @@ In Settings > Providers, add an Antigravity instance for each account. Set
 `<T3CODE_HOME>/userdata/providers/antigravity/<profile>` that contains
 `antigravity-acp`.
 
+With **Settings > Customize > Add T3 Code accounts automatically** on, Minibar
+does this for you (`src/providers/antigravity/t3_sync.rs`). Once a minute, and
+whenever settings change, it reads the `providerInstances` in T3 Code's
+`userdata/settings.json` and adds an instance for each Antigravity account
+that T3 Code runs, that is signed in and that no instance reads yet, named as
+in T3 Code. The profile folder is the SHA-256 of T3 Code's instance id.
+
+Onboarding offers the same switch on its provider step when T3 Code has
+signed-in Antigravity accounts, and turns it on for the first setup.
+Dismissing onboarding turns it back off and removes the accounts it added,
+but keeps accounts imported while the window was open if following was
+already on.
+
+"Runs" follows T3 Code's own rule: an explicit `false` in `enabled` or
+`config.enabled` turns an account off, and otherwise Antigravity is off unless
+one of them is `true`. An account T3 Code does not list is off there, the
+default `antigravity` profile included. T3 Code's home is `T3CODE_HOME`
+(trimmed) or `~/.t3`. T3 Code resolves a relative `T3CODE_HOME` against its own
+working folder, so Minibar skips the import then rather than guess.
+
+Minibar never removes or renames instances, so an account dropped from T3 Code
+keeps its instance and history until you remove it. A Settings edit applies
+instance changes one by one, by id, so an account added in the background is
+kept even when another instance is renamed or moved at the same moment.
+
 You can also use the new instance's suggested folder and sign in with
 `agy` 1.5.x. Create an empty directory at that path and run the following in
 a terminal, substituting your profile folder:

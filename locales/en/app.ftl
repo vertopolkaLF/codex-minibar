@@ -904,6 +904,8 @@ use-two-columns = Use two columns
 
 # src/ui/settings_window/customize.rs
 several-accounts-of-one-provider = Several accounts of one provider
+follow-t3-code-accounts = Add T3 Code accounts automatically
+follow-t3-code-accounts-description = Each Antigravity account you sign in to in T3 Code gets its own instance here, named as in T3 Code.
 
 # src/ui/settings_window/customize.rs
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = Separate tabs gives every instance its own tab. Grouped shows one tab per provider, with an account switcher or every account stacked.

@@ -32,13 +32,16 @@ pub fn load_at_startup(path: &Path) -> Result<Settings> {
 
 /// Applies `settings` now and every later commit as it lands.
 pub fn start(settings: &Settings, bridge: Sender<Settings>) {
-    apply(settings);
+    apply_effects(settings);
     crate::settings::store::listen(move |settings| {
         apply(&settings);
         crate::ui::settings_window::sync_open_window(settings.clone());
         // A closed bridge means the app is shutting down; the file is saved.
         let _ = bridge.send(settings);
     });
+    // Jobs that commit on their own start only once the listener is in
+    // place, so their first commit reaches the workers and the popup.
+    start_background_writers(settings);
 }
 
 /// The process-wide values the windows read while painting or dismissing
@@ -83,6 +86,19 @@ fn apply_presentation(before: Option<&Settings>, settings: &Settings) {
 
 /// Everything settings drive outside the windows' own snapshots.
 pub fn apply(settings: &Settings) {
+    apply_effects(settings);
+    start_background_writers(settings);
+}
+
+/// Jobs that commit settings on their own.
+fn start_background_writers(settings: &Settings) {
+    // The sandbox must not adopt the real T3 Code accounts.
+    crate::providers::antigravity::t3_sync::apply(
+        settings.follow_t3_code_accounts && !crate::platform::paths::fake_sandbox(),
+    );
+}
+
+fn apply_effects(settings: &Settings) {
     apply_presentation(None, settings);
     crate::ui::theme::apply_appearance(settings.accent_color);
     // Names and badges are read by every surface; publish them first.

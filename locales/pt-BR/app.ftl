@@ -613,6 +613,8 @@ start-editing = Começar a editar
 use-two-columns = Usar duas colunas
 
 several-accounts-of-one-provider = Várias contas do mesmo provedor
+follow-t3-code-accounts = Adicionar contas do T3 Code automaticamente
+follow-t3-code-accounts-description = Cada conta do Antigravity que você conectar no T3 Code ganha sua própria instância aqui, com o nome usado no T3 Code.
 
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = Abas separadas dá uma aba a cada instância. Agrupado mostra uma aba por provedor, com um seletor de contas ou todas as contas empilhadas.
 

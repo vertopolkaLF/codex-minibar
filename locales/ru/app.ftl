@@ -905,6 +905,8 @@ use-two-columns = Использовать два столбца
 
 # src/ui/settings_window/customize.rs
 several-accounts-of-one-provider = Несколько аккаунтов одного провайдера
+follow-t3-code-accounts = Добавлять аккаунты T3 Code автоматически
+follow-t3-code-accounts-description = Каждый аккаунт Antigravity, в который вы вошли в T3 Code, получает здесь свой экземпляр с тем же именем, что и в T3 Code.
 
 # src/ui/settings_window/customize.rs
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = Отдельные вкладки — по вкладке на каждый экземпляр. Группы — одна вкладка на провайдера с переключателем аккаунтов или всеми аккаунтами друг под другом.

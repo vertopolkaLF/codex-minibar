@@ -3,6 +3,8 @@
 mod profile;
 mod usage;
 
+pub mod t3_sync;
+
 use std::{
     env,
     path::{Path, PathBuf},
@@ -278,6 +280,29 @@ fn cli_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
             user_bins: false,
         },
     )
+}
+
+/// T3 Code's home, resolved as T3 Code does (`DesktopStatePaths.ts`):
+/// `T3CODE_HOME` trimmed, or `~/.t3` when it is unset or blank. T3 Code
+/// resolves a relative `T3CODE_HOME` against its own working folder, which
+/// Minibar cannot know, so that gives `None` rather than another install.
+fn t3_code_home() -> Option<PathBuf> {
+    t3_code_home_from(env::var_os("T3CODE_HOME"), || {
+        directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
+    })
+}
+
+fn t3_code_home_from(
+    configured: Option<std::ffi::OsString>,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let configured = configured
+        .map(|value| value.to_string_lossy().trim().to_owned())
+        .filter(|value| !value.is_empty());
+    match configured {
+        Some(value) => Some(PathBuf::from(value)).filter(|path| path.is_absolute()),
+        None => home().map(|home| home.join(".t3")),
+    }
 }
 
 fn is_desktop_app_name(path: &Path) -> bool {
@@ -1311,5 +1336,25 @@ mod tests {
             plan_name(&json!({"currentTier": {"name": "Antigravity"}})).as_deref(),
             Some("Antigravity")
         );
+    }
+
+    #[test]
+    fn t3_code_home_is_resolved_like_t3_code_does() {
+        let user = || Some(PathBuf::from("user-home"));
+        let configured = if cfg!(windows) { r"C:\t3" } else { "/t3" };
+        assert_eq!(
+            t3_code_home_from(Some(format!("  {configured} ").into()), user),
+            Some(PathBuf::from(configured))
+        );
+        assert_eq!(
+            t3_code_home_from(None, user),
+            Some(Path::new("user-home").join(".t3"))
+        );
+        assert_eq!(
+            t3_code_home_from(Some("  ".into()), user),
+            Some(Path::new("user-home").join(".t3"))
+        );
+        // Relative to T3 Code's own working folder: unknown here.
+        assert_eq!(t3_code_home_from(Some("t3-home".into()), user), None);
     }
 }

@@ -901,6 +901,8 @@ use-two-columns = İki sütun kullan
 
 # src/ui/settings_window/customize.rs
 several-accounts-of-one-provider = Tek sağlayıcının birden fazla hesabı
+follow-t3-code-accounts = T3 Code hesaplarını otomatik ekle
+follow-t3-code-accounts-description = T3 Code'da oturum açtığınız her Antigravity hesabı burada T3 Code'daki adıyla kendi örneğini alır.
 
 # src/ui/settings_window/customize.rs
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = Ayrı sekmeler her örneğe kendi sekmesini verir. Gruplu görünüm, hesap seçicisiyle veya tüm hesaplar alt alta olacak şekilde sağlayıcı başına tek sekme gösterir.

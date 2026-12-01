@@ -901,6 +901,8 @@ use-two-columns = 두 열 사용
 
 # src/ui/settings_window/customize.rs
 several-accounts-of-one-provider = 한 공급자의 여러 계정
+follow-t3-code-accounts = T3 Code 계정 자동 추가
+follow-t3-code-accounts-description = T3 Code에서 로그인한 Antigravity 계정마다 T3 Code와 같은 이름의 인스턴스가 여기에 추가됩니다.
 
 # src/ui/settings_window/customize.rs
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = 별도의 탭은 모든 인스턴스에 자체 탭을 제공합니다. 그룹화됨에는 공급자당 하나의 탭이 표시되며 계정 전환기 또는 모든 계정이 누적됩니다.

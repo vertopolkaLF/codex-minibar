@@ -206,6 +206,16 @@ impl SettingsWindow {
                     self,
                     k,
                     cx,
+                    "customize-follow-t3-code",
+                    crate::i18n::tr("follow-t3-code-accounts"),
+                    Some(crate::i18n::tr("follow-t3-code-accounts-description")),
+                    |s| s.follow_t3_code_accounts,
+                    |s, v| s.follow_t3_code_accounts = v,
+                ),
+                bool_row(
+                    self,
+                    k,
+                    cx,
                     "customize-mono-icons",
                     crate::i18n::tr("use-monochrome-icons"),
                     Some(crate::i18n::tr(
