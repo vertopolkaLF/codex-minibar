@@ -249,7 +249,10 @@ function Ensure-MakeNsis {
         if (Test-Path -LiteralPath $zipPath) {
             Remove-Item -LiteralPath $zipPath -Force
         }
-        & curl.exe -fsSL -o $zipPath $NsisUrl
+        # GitHub's asset host can answer a stale signed redirect with 618, which
+        # curl only retries with --retry-all-errors; each retry asks github.com
+        # for a fresh redirect.
+        & curl.exe -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o $zipPath $NsisUrl
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to download NSIS from $NsisUrl (exit $LASTEXITCODE)"
         }

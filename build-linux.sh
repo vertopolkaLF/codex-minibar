@@ -204,7 +204,10 @@ appimage_runtime_sha256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873
 fetch_tool() {
     local url="$1" sha256="$2" path="$3"
     if [ ! -f "$path" ] || ! echo "$sha256  $path" | sha256sum --check --status; then
-        curl --fail --silent --show-error --location --retry 3 --output "$path" "$url"
+        # GitHub's asset host can answer a stale signed redirect with 618,
+        # which curl only retries with --retry-all-errors; each retry asks
+        # github.com for a fresh redirect.
+        curl --fail --silent --show-error --location --retry 5 --retry-all-errors             --retry-delay 5 --output "$path" "$url"
         echo "$sha256  $path" | sha256sum --check --status
     fi
 }
