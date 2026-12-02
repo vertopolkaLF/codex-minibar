@@ -1,12 +1,4 @@
 {
   "schema_version": 2,
-  "resets": [
-    {
-      "id": "forced-2026-12-02T00:00:00Z",
-      "type": "forced",
-      "source_url": "https://x.com/thsottiaux/status/2127647342405054646",
-      "label": "Global reset (~4pm PST Dec 1)",
-      "reset_at": "2026-12-02T00:00:00Z"
-    }
-  ]
+  "resets": []
 }
