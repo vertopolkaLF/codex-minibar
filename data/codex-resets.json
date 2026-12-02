@@ -1,4 +1,14 @@
 {
   "schema_version": 2,
-  "resets": []
+  "resets": [
+    {
+      "id": "forced-2026-12-04T08:00:00Z",
+      "type": "forced",
+      "timing": "before",
+      "not_before": "2026-12-03T08:00:00Z",
+      "source_url": "https://x.com/thsottiaux/status/2127987172976529572",
+      "label": "Reset by EOD Dec 3 (PT)",
+      "reset_at": "2026-12-04T08:00:00Z"
+    }
+  ]
 }
