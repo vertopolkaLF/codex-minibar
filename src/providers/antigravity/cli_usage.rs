@@ -7,11 +7,15 @@
 //! a copy of the profile's token.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -37,6 +41,12 @@ pub(super) fn read_default(program: &Path) -> Result<RateLimits> {
 /// the same token snapshot agy reads.
 pub(super) fn read_profile(program: &Path, profile: &Path) -> Result<RateLimits> {
     let home = usage_home(profile)?;
+    // A retired worker can still be reading the profile its successor reads;
+    // the token copy must stay the one this read names until agy has read it.
+    let lock = home_lock(&home);
+    let _reading = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let token = fs::read(profile.join("antigravity-acp/antigravity-oauth-token"))
         .context("read the Antigravity profile sign-in")?;
     let email = super::parse_credential_blob(&token)?.email;
@@ -57,6 +67,18 @@ pub(super) fn read_profile(program: &Path, profile: &Path) -> Result<RateLimits>
         command.env("SSL_CERT_FILE", bundle);
     }
     run(command).map(|limits| super::signed_in_as(limits, email))
+}
+
+/// One lock per usage home, so Minibar's reads of a profile take turns.
+/// T3 Code copies the same profile's token, so it cannot swap the account.
+fn home_lock(home: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(home.to_path_buf())
+        .or_default()
+        .clone()
 }
 
 /// T3 Code's usage home for the profile when it has made one, so the two
