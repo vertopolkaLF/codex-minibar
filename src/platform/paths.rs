@@ -39,6 +39,12 @@ fn data_local_dir() -> Result<PathBuf> {
     Ok(project_dirs()?.data_local_dir().to_path_buf())
 }
 
+/// Homes for `agy usage` runs against Antigravity profiles that T3 Code
+/// has no usage home in; agy keeps a little state of its own in each.
+pub fn antigravity_usage_homes() -> Result<PathBuf> {
+    Ok(data_local_dir()?.join("antigravity-usage"))
+}
+
 pub fn settings() -> Result<PathBuf> {
     Ok(config_dir()?.join("settings.toml"))
 }

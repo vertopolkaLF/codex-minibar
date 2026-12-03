@@ -152,12 +152,18 @@ pub(crate) fn refresh_session(
 /// Runs a CLI without a console window and returns what it printed on
 /// stdout, or `None` when it cannot start, fails, or outlasts `timeout`.
 pub(crate) fn cli_stdout(program: &Path, args: &[&str], timeout: Duration) -> Option<String> {
-    use std::io::Read;
-
     if !program.is_absolute() {
         return None;
     }
-    let mut command = cli_command(program, args);
+    command_stdout(cli_command(program, args), timeout)
+}
+
+/// Runs a prepared command, usually from [`cli_command`], and returns what
+/// it printed on stdout, or `None` when it cannot start, fails, or outlasts
+/// `timeout`.
+pub(crate) fn command_stdout(mut command: Command, timeout: Duration) -> Option<String> {
+    use std::io::Read;
+
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

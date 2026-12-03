@@ -67,7 +67,7 @@ const AUTH_REQUIRED: i64 = -32000;
 
 /// Inherited variables that would point agy at another account, project or
 /// browser. T3 Code clears the same list before it starts agy.
-const CLEARED_ENVIRONMENT: &[&str] = &[
+pub(super) const CLEARED_ENVIRONMENT: &[&str] = &[
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
@@ -242,7 +242,7 @@ fn try_each(
 /// The configured or installed CLI first, then T3 Code's copies; one
 /// binary reached by two paths (a symlink into T3 Code's tools) is tried
 /// once, at its first place.
-fn candidates(cli_folder: Option<&Path>) -> Vec<PathBuf> {
+pub(super) fn candidates(cli_folder: Option<&Path>) -> Vec<PathBuf> {
     let tools = super::t3_code_home().map(|home| home.join("tools").join("antigravity-acp"));
     let copies = tools.as_deref().map(t3_code_copies).unwrap_or_default();
     let mut seen = std::collections::HashSet::new();

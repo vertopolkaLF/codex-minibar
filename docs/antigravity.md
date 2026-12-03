@@ -114,7 +114,35 @@ from T3 Code is picked up on the next refresh.
 
 ## Quota requests
 
-Quota requests use the Hub compatibility User-Agent
+Minibar asks agy itself: `agy usage --json` (agy 1.5.22 and later,
+`src/providers/antigravity/cli_usage.rs`). agy renews its own sign-in and
+prints the subscription summary under `command.data.groups`, with snake_case
+fields (`id`, `window`, `remaining_fraction`, `reset_time`). An unused 5h
+bucket reports `1970-01-01T00:00:00Z`, which Minibar reads as no reset time.
+agy does not report the plan, so the popup shows none then. The account name
+still comes from the stored sign-in.
+
+The default instance runs the configured or installed agy as is. agy reads
+only the sign-in under its home folder and ignores `GEMINI_HOME`, so a
+profile is read the way T3 Code reads it. Minibar picks a usage home for the
+profile: T3 Code's `<profile>/usage-home` when it exists, so both apps share
+one copy of agy's state, and otherwise
+`<local app data>/antigravity-usage/<hash of the profile path>`. Before each
+read it copies `antigravity-acp/antigravity-oauth-token` to
+`<usage home>/.gemini/antigravity-cli/antigravity-oauth-token`, through a
+staged file and one rename, because T3 Code may be reading the same copy. It
+then runs the agy that renewal would use with `HOME` and `USERPROFILE` set to
+the usage home, with `SSH_CONNECTION` and `AGY_ACP_FORCE_FILE_STORAGE=1`,
+without the variables renewal clears, and on Linux with `SSL_CERT_FILE` set to
+the system bundle unless one is already set. agy renews an expired token in
+its copy, so this read never starts the ACP renewal below. The copy is never
+written back.
+
+The direct requests below remain as a fallback: when no agy is found (desktop
+app only), when a profile has only an old ACP sign-in, and when `agy usage`
+fails, for example on an older agy. A failure is logged once until it changes.
+
+Direct quota requests use the Hub compatibility User-Agent
 `antigravity/hub/2.9.1 windows/amd64`:
 
 1. `POST https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` resolves
