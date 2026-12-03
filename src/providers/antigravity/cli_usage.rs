@@ -47,9 +47,14 @@ pub(super) fn read_profile(program: &Path, profile: &Path) -> Result<RateLimits>
     let _reading = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let email = || -> Result<Option<String>> {
+        let token = fs::read(profile.join("antigravity-acp/antigravity-oauth-token"))
+            .context("read the Antigravity profile sign-in")?;
+        Ok(super::parse_credential_blob(&token)?.email)
+    };
     let token = fs::read(profile.join("antigravity-acp/antigravity-oauth-token"))
         .context("read the Antigravity profile sign-in")?;
-    let email = super::parse_credential_blob(&token)?.email;
+    let account = super::parse_credential_blob(&token)?.email;
     copy_token(&token, &home)?;
     let mut command = support::cli_command(program, ["usage", "--json"]);
     for key in super::renew::CLEARED_ENVIRONMENT {
@@ -66,11 +71,18 @@ pub(super) fn read_profile(program: &Path, profile: &Path) -> Result<RateLimits>
     if let Some(bundle) = ca_bundle() {
         command.env("SSL_CERT_FILE", bundle);
     }
-    run(command).map(|limits| super::signed_in_as(limits, email))
+    let limits = run(command)?;
+    // T3 Code copies into a shared usage home without this lock, so a switch
+    // of account during the read could leave agy reading the new account.
+    // Such a reading is dropped rather than named after the old account.
+    ensure!(
+        email()? == account,
+        "the Antigravity profile changed accounts during the quota read"
+    );
+    Ok(super::signed_in_as(limits, account))
 }
 
 /// One lock per usage home, so Minibar's reads of a profile take turns.
-/// T3 Code copies the same profile's token, so it cannot swap the account.
 fn home_lock(home: &Path) -> Arc<Mutex<()>> {
     static LOCKS: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
     LOCKS
