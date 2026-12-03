@@ -65,6 +65,9 @@ fn status_line(instance: &ProviderInstance, status: &InstallStatus) -> (String, 
     }
     let text = match readiness {
         ProviderReadiness::Checking => crate::i18n::tr("checking").to_owned(),
+        ProviderReadiness::NeedsSetup if instance.driver == ProviderKind::Freebuff => {
+            copy.not_found.to_owned()
+        }
         ProviderReadiness::NeedsSetup => match copy.credential {
             Credential::ApiKey => {
                 if instance.is_primary() {

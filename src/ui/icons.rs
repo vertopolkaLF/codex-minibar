@@ -73,6 +73,7 @@ pub fn svg_source(name: &str) -> Option<&'static str> {
         "kiro" => include_str!("../../assets/icons/kiro-iconify.svg"),
         "commandcode" => include_str!("../../assets/icons/commandcode.svg"),
         "workbuddy" => include_str!("../../assets/icons/workbuddy.svg"),
+        "freebuff" => include_str!("../../assets/icons/freebuff.svg"),
         "chatgpt" => include_str!("../../assets/icons/chatgpt-iconify.svg"),
         "fluent-folder" => include_str!("../../assets/icons/fluent-folder-16-filled.svg"),
         "fluent-dismiss" => include_str!("../../assets/icons/fluent-dismiss-16-regular.svg"),

@@ -2196,3 +2196,14 @@ currency-symbol-before = 金额之前
 currency-symbol-after = 金额之后
 currency-source = 汇率来源：Exchange Rate API
 reads-workbuddy-token-history-from-your-local-workbuddy-transcripts = 从本地 WorkBuddy 会话日志中读取 token 使用历史。
+
+freebuff-daily-hours = 每日小时数
+freebuff-wallet = 钱包
+freebuff-cli-folder = Freebuff CLI 文件夹
+freebuff-cli-folder-description = 包含 Freebuff 启动程序的文件夹。留空可自动查找。
+freebuff-sign-in-found = ???????? Freebuff ?????
+freebuff-sign-in-required = ??? Freebuff ????
+freebuff-runtime-description = ?? Freebuff ??????????????
+freebuff-sign-in-rejected = Freebuff ?????????? Freebuff ??????
+freebuff-keychain-unavailable = 无法从系统凭据存储中读取 Freebuff 令牌。
+freebuff-quota-unavailable = Freebuff 未返回此账户的配额。

@@ -4572,3 +4572,24 @@ currency-symbol-before = Before amount
 currency-symbol-after = After amount
 currency-source = Rates by Exchange Rate API
 reads-workbuddy-token-history-from-your-local-workbuddy-transcripts = { "" }
+
+# Daily hours
+freebuff-daily-hours = { "" }
+# Wallet
+freebuff-wallet = { "" }
+# Freebuff CLI folder
+freebuff-cli-folder = { "" }
+# Folder containing the Freebuff launcher. Leave blank to find it automatically.
+freebuff-cli-folder-description = { "" }
+# Found a Freebuff sign-in on this device.
+freebuff-sign-in-found = { "" }
+# Open Freebuff and sign in.
+freebuff-sign-in-required = { "" }
+# Reads daily hours and the wallet balance from your Freebuff account.
+freebuff-runtime-description = { "" }
+# Freebuff rejected your sign-in. Sign in again in Freebuff.
+freebuff-sign-in-rejected = { "" }
+# The Freebuff token could not be read from your system credential store.
+freebuff-keychain-unavailable = { "" }
+# Freebuff did not report a quota for this account.
+freebuff-quota-unavailable = { "" }

@@ -59,6 +59,15 @@ pub(super) fn credits_display_value(provider: ProviderKind, limits: &RateLimits)
         )
     {
         None
+    } else if provider == ProviderKind::Freebuff {
+        let hours = balance
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())?;
+        Some(crate::i18n::format(
+            "hours-h",
+            &[("hours", super::model::format_usage_amount(hours))],
+        ))
     } else {
         // Format only at the display boundary to retain the original precision.
         if crate::providers::registry::descriptor(provider).credits

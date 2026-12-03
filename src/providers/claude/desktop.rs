@@ -381,7 +381,7 @@ struct OsCrypt {
     encrypted_key: Option<String>,
 }
 
-fn master_key(root: &Path) -> Result<Vec<u8>> {
+pub(crate) fn master_key(root: &Path) -> Result<Vec<u8>> {
     let path = root.join("Local State");
     let contents = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
     let state: LocalState =
@@ -389,17 +389,17 @@ fn master_key(root: &Path) -> Result<Vec<u8>> {
     let encoded = state
         .os_crypt
         .and_then(|os_crypt| os_crypt.encrypted_key)
-        .context("Claude desktop Local State has no os_crypt key")?;
+        .context("Local State has no os_crypt key")?;
     let wrapped = STANDARD
         .decode(encoded.trim())
-        .context("decode the Claude desktop os_crypt key")?;
+        .context("decode the os_crypt key")?;
     let wrapped = wrapped
         .strip_prefix(DPAPI_PREFIX)
-        .context("Claude desktop os_crypt key is not DPAPI-wrapped")?;
-    let key = unprotect(wrapped).context("unwrap the Claude desktop os_crypt key with DPAPI")?;
+        .context("os_crypt key is not DPAPI-wrapped")?;
+    let key = unprotect(wrapped).context("unwrap the os_crypt key with DPAPI")?;
     anyhow::ensure!(
         key.len() == 32,
-        "Claude desktop os_crypt key is {} bytes, expected 32",
+        "os_crypt key is {} bytes, expected 32",
         key.len()
     );
     Ok(key)
@@ -423,24 +423,24 @@ fn decrypt_token_cache(envelope: &str, master_key: &[u8]) -> Result<Vec<(String,
         .collect())
 }
 
-fn decrypt_oscrypt_v10(envelope: &str, master_key: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn decrypt_oscrypt_v10(envelope: &str, master_key: &[u8]) -> Result<Vec<u8>> {
     let blob = STANDARD
         .decode(envelope.trim())
-        .context("decode a Claude desktop token cache envelope")?;
+        .context("decode an OSCrypt envelope")?;
     let body = blob
         .strip_prefix(OSCRYPT_V10_PREFIX)
-        .context("Claude desktop token cache is not an OSCrypt v10 envelope")?;
+        .context("expected an OSCrypt v10 envelope")?;
     anyhow::ensure!(
         body.len() > GCM_NONCE_LEN + GCM_TAG_LEN,
-        "Claude desktop token cache envelope is truncated"
+        "OSCrypt envelope is truncated"
     );
     let (nonce, sealed) = body.split_at(GCM_NONCE_LEN);
     // `aes-gcm` expects the tag appended to the ciphertext, which is exactly
     // the OSCrypt layout, so `sealed` is passed through untouched.
     Aes256Gcm::new_from_slice(master_key)
-        .map_err(|_| anyhow!("Claude desktop os_crypt key is not a valid AES-256 key"))?
+        .map_err(|_| anyhow!("os_crypt key is not a valid AES-256 key"))?
         .decrypt(Nonce::from_slice(nonce), sealed)
-        .map_err(|_| anyhow!("could not decrypt the Claude desktop token cache"))
+        .map_err(|_| anyhow!("could not decrypt the OSCrypt envelope"))
 }
 
 /// `CryptUnprotectData` for the current user. The DPAPI blob is bound to the

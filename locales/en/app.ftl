@@ -3115,3 +3115,14 @@ currency-symbol-position = Symbol position
 currency-symbol-before = Before amount
 currency-symbol-after = After amount
 currency-source = Rates by Exchange Rate API
+
+freebuff-daily-hours = Daily hours
+freebuff-wallet = Wallet
+freebuff-cli-folder = Freebuff CLI folder
+freebuff-cli-folder-description = Folder containing the Freebuff launcher. Leave blank to find it automatically.
+freebuff-sign-in-found = Found a Freebuff sign-in on this device.
+freebuff-sign-in-required = Open Freebuff and sign in.
+freebuff-runtime-description = Reads daily hours and the wallet balance from your Freebuff account.
+freebuff-sign-in-rejected = Freebuff rejected your sign-in. Sign in again in Freebuff.
+freebuff-keychain-unavailable = The Freebuff token could not be read from your system credential store.
+freebuff-quota-unavailable = Freebuff did not report a quota for this account.

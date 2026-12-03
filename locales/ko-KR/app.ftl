@@ -3094,3 +3094,14 @@ currency-symbol-before = 금액 앞
 currency-symbol-after = 금액 뒤
 currency-source = 환율 제공: Exchange Rate API
 reads-workbuddy-token-history-from-your-local-workbuddy-transcripts = 로컬 WorkBuddy 세션 기록에서 토큰 사용 내역을 읽습니다.
+
+freebuff-daily-hours = 일일 시간
+freebuff-wallet = 지갑
+freebuff-cli-folder = Freebuff CLI 폴더
+freebuff-cli-folder-description = Freebuff 실행 파일이 있는 폴더입니다. 비워 두면 자동으로 찾습니다.
+freebuff-sign-in-found = ? ???? Freebuff ??? ??? ?????.
+freebuff-sign-in-required = Freebuff? ?? ??????.
+freebuff-runtime-description = Freebuff ??? ?? ?? ??? ?? ??? ????.
+freebuff-sign-in-rejected = Freebuff? ??? ??? ??????. Freebuff?? ?? ??????.
+freebuff-keychain-unavailable = 시스템 자격 증명 저장소에서 Freebuff 토큰을 읽을 수 없습니다.
+freebuff-quota-unavailable = Freebuff에서 이 계정의 한도를 반환하지 않았습니다.

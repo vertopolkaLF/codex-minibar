@@ -3094,3 +3094,14 @@ currency-symbol-before = Tutardan önce
 currency-symbol-after = Tutardan sonra
 currency-source = Kurlar: Exchange Rate API
 reads-workbuddy-token-history-from-your-local-workbuddy-transcripts = Yerel WorkBuddy oturum günlüklerinizden token geçmişini okur.
+
+freebuff-daily-hours = Günlük saat
+freebuff-wallet = Cüzdan
+freebuff-cli-folder = Freebuff CLI klasörü
+freebuff-cli-folder-description = Freebuff başlatıcısının bulunduğu klasör. Otomatik bulmak için boş bırakın.
+freebuff-sign-in-found = Bu cihazda bir Freebuff oturumu bulundu.
+freebuff-sign-in-required = Freebuff?? a??p oturum a??n.
+freebuff-runtime-description = Freebuff hesab?n?z?n g?nl?k saatlerini ve c?zdan bakiyesini okur.
+freebuff-sign-in-rejected = Freebuff oturumunuzu reddetti. Freebuff?ta yeniden oturum a??n.
+freebuff-keychain-unavailable = Freebuff jetonu sistemin kimlik bilgisi deposundan okunamadı.
+freebuff-quota-unavailable = Freebuff bu hesap için kota bildirmedi.

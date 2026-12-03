@@ -196,6 +196,7 @@ pub(crate) enum Card<'a> {
     /// arrived yet.
     UsageLoading,
     Credits {
+        title: &'static str,
         value: String,
     },
     /// Cards that must stay glued together (an instance section or an
@@ -618,7 +619,14 @@ pub(crate) fn provider_cards<'a>(
                 }),
                 credits: Some(credits),
             }),
-            _ => cards.push(Card::Credits { value }),
+            _ => cards.push(Card::Credits {
+                title: if kind == ProviderKind::Freebuff {
+                    crate::providers::registry::credits_label(kind)
+                } else {
+                    crate::i18n::tr("credits-338f52")
+                },
+                value,
+            }),
         }
     }
     cards
@@ -912,7 +920,7 @@ pub(crate) fn usage_amount_label(
     ))
 }
 
-fn format_usage_amount(value: f64) -> String {
+pub(super) fn format_usage_amount(value: f64) -> String {
     if value == 0.0 {
         return "0".into();
     }

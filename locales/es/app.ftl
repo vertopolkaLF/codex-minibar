@@ -2217,3 +2217,14 @@ currency-symbol-before = Antes del importe
 currency-symbol-after = Después del importe
 currency-source = Tipos de cambio de Exchange Rate API
 reads-workbuddy-token-history-from-your-local-workbuddy-transcripts = Lee el historial de tokens de tus registros locales de sesiones de WorkBuddy.
+
+freebuff-daily-hours = Horas diarias
+freebuff-wallet = Monedero
+freebuff-cli-folder = Carpeta de la CLI de Freebuff
+freebuff-cli-folder-description = Carpeta que contiene el ejecutable de Freebuff. Déjala vacía para buscarlo automáticamente.
+freebuff-sign-in-found = Se encontr? una sesi?n de Freebuff en este dispositivo.
+freebuff-sign-in-required = Abre Freebuff e inicia sesi?n.
+freebuff-runtime-description = Lee las horas diarias y el saldo del monedero de tu cuenta de Freebuff.
+freebuff-sign-in-rejected = Freebuff ha rechazado tu sesi?n. Vuelve a iniciar sesi?n en Freebuff.
+freebuff-keychain-unavailable = No se pudo leer el token de Freebuff del almacén de credenciales del sistema.
+freebuff-quota-unavailable = Freebuff no ha indicado ninguna cuota para esta cuenta.

@@ -5,6 +5,7 @@ pub mod commandcode;
 pub mod cursor;
 pub(crate) mod drivers;
 pub mod fake;
+pub mod freebuff;
 pub mod grok;
 pub mod instances;
 pub mod kiro;

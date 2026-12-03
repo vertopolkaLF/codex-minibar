@@ -41,9 +41,13 @@ Codex Minibar reads quota data from locally authenticated provider sessions and 
 
 Click the tray icon for a native popup with the current plan, five-hour and weekly windows,
 credits, reset countdowns and usage pace of every enabled provider: Codex, Claude, Cursor,
-OpenCode Zen, OpenCode Go, OpenRouter, Antigravity, Grok, Kiro, and Command Code. Providers are
+OpenCode Zen, OpenCode Go, OpenRouter, Antigravity, Grok, Kiro, Command Code, and Freebuff. Providers are
 enabled independently in **Settings → Providers** and refresh independently. Antigravity, Grok,
 Kiro and Command Code show subscription quota rather than unrelated API billing.
+
+Freebuff shows your daily hours, reset time, and wallet balance. Enable Freebuff
+in **Settings → Providers** after signing in to Freebuff Desktop or the CLI.
+On Linux, use the CLI when Desktop stores its sign-in in the system keyring.
 
 ### Several accounts and your own Home
 

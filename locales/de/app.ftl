@@ -3116,3 +3116,14 @@ currency-symbol-before = Vor dem Betrag
 currency-symbol-after = Nach dem Betrag
 currency-source = Kurse von Exchange Rate API
 reads-workbuddy-token-history-from-your-local-workbuddy-transcripts = Liest den Tokenverlauf aus Ihren lokalen WorkBuddy-Sitzungsprotokollen.
+
+freebuff-daily-hours = Tagesstunden
+freebuff-wallet = Guthaben
+freebuff-cli-folder = Ordner der Freebuff-CLI
+freebuff-cli-folder-description = Ordner mit dem Freebuff-Programm. Leer lassen, um es automatisch zu finden.
+freebuff-sign-in-found = Eine Anmeldung bei Freebuff wurde auf diesem Ger?t gefunden.
+freebuff-sign-in-required = Freebuff ?ffnen und anmelden.
+freebuff-runtime-description = Liest Tagesstunden und Guthaben aus deinem Freebuff-Konto.
+freebuff-sign-in-rejected = Freebuff hat die Anmeldung abgelehnt. Melde dich erneut bei Freebuff an.
+freebuff-keychain-unavailable = Das Freebuff-Token konnte nicht aus dem Anmeldedatenspeicher des Systems gelesen werden.
+freebuff-quota-unavailable = Freebuff hat kein Kontingent für dieses Konto gemeldet.

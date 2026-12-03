@@ -3123,3 +3123,14 @@ currency-symbol-before = Avant le montant
 currency-symbol-after = Après le montant
 currency-source = Taux fournis par Exchange Rate API
 reads-workbuddy-token-history-from-your-local-workbuddy-transcripts = Lit l’historique des tokens dans vos journaux de session WorkBuddy locaux.
+
+freebuff-daily-hours = Heures quotidiennes
+freebuff-wallet = Portefeuille
+freebuff-cli-folder = Dossier de la CLI Freebuff
+freebuff-cli-folder-description = Dossier contenant le lanceur Freebuff. Laissez ce champ vide pour le détecter automatiquement.
+freebuff-sign-in-found = Une connexion ? Freebuff a ?t? trouv?e sur cet appareil.
+freebuff-sign-in-required = Ouvrez Freebuff et connectez-vous.
+freebuff-runtime-description = Lit les heures quotidiennes et le solde du portefeuille de votre compte Freebuff.
+freebuff-sign-in-rejected = Freebuff a refus? la connexion. Reconnectez-vous dans Freebuff.
+freebuff-keychain-unavailable = Impossible de lire le jeton Freebuff dans le gestionnaire d’identifiants du système.
+freebuff-quota-unavailable = Freebuff n’a indiqué aucun quota pour ce compte.

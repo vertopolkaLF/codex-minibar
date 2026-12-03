@@ -332,7 +332,7 @@ impl PopupRoot {
             )
             .mx(px(4.0))
             .into_any_element(),
-            Card::Credits { value } => {
+            Card::Credits { title, value } => {
                 let palette = &self.palette;
                 card(palette)
                     .px(px(16.0))
@@ -342,10 +342,7 @@ impl PopupRoot {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(components::body(
-                                crate::i18n::tr("credits-338f52"),
-                                palette.text_tertiary,
-                            ))
+                            .child(components::body(*title, palette.text_tertiary))
                             .child(caption(
                                 crate::i18n::tr("available-balance"),
                                 palette.text_tertiary,
