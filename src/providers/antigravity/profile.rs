@@ -12,7 +12,9 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{Duration, Utc};
 use serde::Deserialize;
 
-use super::{AntigravitySession, parse_credential_blob, renew, session_is_stale};
+use crate::quota::limits::RateLimits;
+
+use super::{AntigravitySession, cli_usage, parse_credential_blob, renew, session_is_stale};
 
 /// How long a profile whose sign-in agy could not renew waits before the
 /// next attempt, so a signed-out account does not start agy on every poll.
@@ -189,6 +191,20 @@ impl Profile {
                 Err(error)
             }
         }
+    }
+
+    /// The quota through `agy usage`, run by the agy that would renew this
+    /// profile. `None` when there is no CLI sign-in or no agy: agy reads only
+    /// the CLI token, and renews it in its copy, so no renewal is needed here.
+    pub(super) fn read_cli_usage(&self, cli_folder: Option<&Path>) -> Option<Result<RateLimits>> {
+        let Ok(Credential::Cli(session)) = self.credential() else {
+            return None;
+        };
+        let program = renew::candidates(cli_folder).into_iter().next()?;
+        Some(
+            cli_usage::read_profile(&program, &self.home)
+                .map(|limits| super::signed_in_as(limits, session.email)),
+        )
     }
 
     /// The profile's CLI sign-in, if its token is current.

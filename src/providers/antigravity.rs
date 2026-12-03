@@ -1,5 +1,6 @@
 //! Antigravity subscription quota using official agy and ACP sign-ins.
 
+mod cli_usage;
 mod identity;
 mod profile;
 mod renew;
@@ -51,6 +52,8 @@ pub struct AntigravityClient {
     /// The generic client identity returns model availability, including
     /// synthetic full quotas; the `agy` CLI identity sees subscription usage.
     identity: identity::ClientIdentity,
+    /// The last `agy usage` failure, logged once rather than every refresh.
+    cli_error: Option<String>,
 }
 
 impl AntigravityClient {
@@ -63,6 +66,7 @@ impl AntigravityClient {
             identity: identity::ClientIdentity::new(cli_folder.clone()),
             cli_folder,
             profile: None,
+            cli_error: None,
         }
     }
 
@@ -96,6 +100,24 @@ impl LimitProvider for AntigravityClient {
     }
 
     fn read_limits(&mut self) -> Result<RateLimits> {
+        // agy's own quota check first; the direct requests below remain for
+        // the desktop app alone, older agy releases and old ACP sign-ins.
+        match self.read_cli_usage() {
+            Some(Ok(limits)) => {
+                self.cli_error = None;
+                return Ok(limits);
+            }
+            Some(Err(error)) => {
+                let message = format!("{error:#}");
+                if self.cli_error.as_deref() != Some(message.as_str()) {
+                    crate::platform::logger::info(format!(
+                        "Antigravity `agy usage` failed, reading the quota directly: {message}"
+                    ));
+                }
+                self.cli_error = Some(message);
+            }
+            None => {}
+        }
         let user_agent = self.identity.user_agent();
         if let Some(profile) = &mut self.profile {
             let (session, project) = profile.session(&self.agent, self.cli_folder.as_deref())?;
@@ -120,6 +142,33 @@ impl LimitProvider for AntigravityClient {
         )
         .map(|limits| signed_in_as(limits, session.email))
     }
+}
+
+impl AntigravityClient {
+    /// `None` when agy cannot read this instance: no CLI is installed, or a
+    /// profile has no CLI sign-in to copy.
+    fn read_cli_usage(&self) -> Option<Result<RateLimits>> {
+        let cli_folder = self.cli_folder.as_deref();
+        match &self.profile {
+            Some(profile) => profile.read_cli_usage(cli_folder),
+            None => {
+                let program = cli_available(cli_folder)?;
+                Some(
+                    cli_usage::read_default(&program)
+                        .map(|limits| signed_in_as(limits, default_session_email())),
+                )
+            }
+        }
+    }
+}
+
+/// The default sign-in's account, best effort: the quota comes from
+/// `agy usage`, so an unreadable credential only hides the account name.
+fn default_session_email() -> Option<String> {
+    credential_blob()
+        .and_then(|blob| parse_credential_blob(&blob))
+        .ok()
+        .and_then(|session| session.email)
 }
 
 /// Names the signed-in account, which tells accounts apart in the popup when
@@ -692,26 +741,28 @@ fn observations_from_summary(value: &Value) -> Vec<QuotaObservation> {
                 .flatten()
                 .filter(|bucket| bucket.get("disabled").and_then(Value::as_bool) != Some(true))
                 .map(move |bucket| {
-                    let id = bucket
-                        .get("bucketId")
+                    let id = field(bucket, "bucketId", "id")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     let cadence = bucket.get("window").and_then(Value::as_str);
                     QuotaObservation {
                         id: id.to_owned(),
-                        label: group
-                            .get("displayName")
+                        label: field(group, "displayName", "name")
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned(),
-                        remaining_fraction: bucket
-                            .get("remainingFraction")
-                            .or_else(|| bucket.pointer("/remaining/remainingFraction"))
-                            .and_then(Value::as_f64)
-                            .filter(|fraction| {
-                                fraction.is_finite() && (0.0..=1.0).contains(fraction)
-                            }),
-                        reset_time: bucket.get("resetTime").and_then(parse_expiry),
+                        remaining_fraction: field(
+                            bucket,
+                            "remainingFraction",
+                            "remaining_fraction",
+                        )
+                        .or_else(|| bucket.pointer("/remaining/remainingFraction"))
+                        .and_then(Value::as_f64)
+                        .filter(|fraction| fraction.is_finite() && (0.0..=1.0).contains(fraction)),
+                        // An unused 5h bucket reports the Unix epoch.
+                        reset_time: field(bucket, "resetTime", "reset_time")
+                            .and_then(parse_expiry)
+                            .filter(|time| time.timestamp() > 0),
                         duration_minutes: match cadence {
                             Some("5h") => Some(300),
                             Some("weekly") => Some(WEEKLY_MINUTES),
@@ -723,6 +774,11 @@ fn observations_from_summary(value: &Value) -> Vec<QuotaObservation> {
                 })
         })
         .collect()
+}
+
+/// The quota API names fields in camelCase; `agy usage --json` in snake_case.
+fn field<'a>(value: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
+    value.get(camel).or_else(|| value.get(snake))
 }
 
 #[derive(Clone, Copy)]
