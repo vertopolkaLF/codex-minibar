@@ -8,8 +8,10 @@
 
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -31,10 +33,14 @@ pub(super) fn read_default(program: &Path) -> Result<RateLimits> {
     run(support::cli_command(program, ["usage", "--json"]))
 }
 
-/// Reads the CLI sign-in stored in `profile`.
+/// Reads the CLI sign-in stored in `profile`, named after the account in
+/// the same token snapshot agy reads.
 pub(super) fn read_profile(program: &Path, profile: &Path) -> Result<RateLimits> {
     let home = usage_home(profile)?;
-    copy_token(profile, &home)?;
+    let token = fs::read(profile.join("antigravity-acp/antigravity-oauth-token"))
+        .context("read the Antigravity profile sign-in")?;
+    let email = super::parse_credential_blob(&token)?.email;
+    copy_token(&token, &home)?;
     let mut command = support::cli_command(program, ["usage", "--json"]);
     for key in super::renew::CLEARED_ENVIRONMENT {
         command.env_remove(key);
@@ -50,7 +56,7 @@ pub(super) fn read_profile(program: &Path, profile: &Path) -> Result<RateLimits>
     if let Some(bundle) = ca_bundle() {
         command.env("SSL_CERT_FILE", bundle);
     }
-    run(command)
+    run(command).map(|limits| super::signed_in_as(limits, email))
 }
 
 /// T3 Code's usage home for the profile when it has made one, so the two
@@ -71,20 +77,21 @@ fn usage_home(profile: &Path) -> Result<PathBuf> {
 
 /// Copies the profile's token before each read, so the read follows the
 /// profile's current account. The copy replaces the old one in one rename:
-/// T3 Code may be reading the same file.
-fn copy_token(profile: &Path, home: &Path) -> Result<()> {
-    let source = profile.join("antigravity-acp/antigravity-oauth-token");
+/// T3 Code may be reading the same file, and a retired worker may still be
+/// copying, so each copy is staged under a name of its own.
+fn copy_token(token: &[u8], home: &Path) -> Result<()> {
+    static STAGED: AtomicU64 = AtomicU64::new(0);
     let folder = home.join(".gemini/antigravity-cli");
     fs::create_dir_all(&folder).context("create the Antigravity usage home")?;
     let target = folder.join("antigravity-oauth-token");
     let staged = folder.join(format!(
-        "antigravity-oauth-token.minibar-{}",
-        std::process::id()
+        "antigravity-oauth-token.minibar-{}-{}",
+        std::process::id(),
+        STAGED.fetch_add(1, Ordering::Relaxed)
     ));
-    let copied = fs::copy(&source, &staged)
+    let copied = write_private(&staged, token)
         .context("copy the Antigravity profile sign-in")
-        .and_then(|_| {
-            restrict(&staged);
+        .and_then(|()| {
             fs::rename(&staged, &target).context("replace the Antigravity usage sign-in")
         });
     if copied.is_err() {
@@ -93,14 +100,17 @@ fn copy_token(profile: &Path, home: &Path) -> Result<()> {
     copied
 }
 
-#[cfg(unix)]
-fn restrict(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+/// Creates the file readable by its owner alone before any token byte is in
+/// it.
+fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
 }
-
-#[cfg(not(unix))]
-fn restrict(_: &Path) {}
 
 /// Moving `HOME` can hide the system certificates from agy on Linux; T3 Code
 /// names the bundle explicitly unless the user already did.
@@ -210,19 +220,22 @@ mod tests {
     #[test]
     fn prefers_t3_codes_usage_home_and_replaces_the_token_copy() {
         let profile = tempfile::tempdir().unwrap();
-        let acp = profile.path().join("antigravity-acp");
-        fs::create_dir_all(&acp).unwrap();
         let t3_code = profile.path().join(T3_CODE_USAGE_HOME);
         fs::create_dir_all(&t3_code).unwrap();
         assert_eq!(usage_home(profile.path()).unwrap(), t3_code);
 
         let copy = t3_code.join(".gemini/antigravity-cli/antigravity-oauth-token");
         for token in ["first", "second"] {
-            fs::write(acp.join("antigravity-oauth-token"), token).unwrap();
-            copy_token(profile.path(), &t3_code).unwrap();
+            copy_token(token.as_bytes(), &t3_code).unwrap();
             assert_eq!(fs::read_to_string(&copy).unwrap(), token);
         }
         assert_eq!(fs::read_dir(copy.parent().unwrap()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&copy).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]

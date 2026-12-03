@@ -197,14 +197,11 @@ impl Profile {
     /// profile. `None` when there is no CLI sign-in or no agy: agy reads only
     /// the CLI token, and renews it in its copy, so no renewal is needed here.
     pub(super) fn read_cli_usage(&self, cli_folder: Option<&Path>) -> Option<Result<RateLimits>> {
-        let Ok(Credential::Cli(session)) = self.credential() else {
+        let Ok(Credential::Cli(_)) = self.credential() else {
             return None;
         };
         let program = renew::candidates(cli_folder).into_iter().next()?;
-        Some(
-            cli_usage::read_profile(&program, &self.home)
-                .map(|limits| super::signed_in_as(limits, session.email)),
-        )
+        Some(cli_usage::read_profile(&program, &self.home))
     }
 
     /// The profile's CLI sign-in, if its token is current.
