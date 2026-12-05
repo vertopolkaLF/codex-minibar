@@ -3126,3 +3126,14 @@ freebuff-runtime-description = Reads daily hours and the wallet balance from you
 freebuff-sign-in-rejected = Freebuff rejected your sign-in. Sign in again in Freebuff.
 freebuff-keychain-unavailable = The Freebuff token could not be read from your system credential store.
 freebuff-quota-unavailable = Freebuff did not report a quota for this account.
+
+muse-cli-folder = Muse Code CLI folder
+muse-cli-folder-description = Folder containing the muse launcher. Leave blank to find it automatically.
+muse-sign-in-found = Found a Muse Code sign-in on this device.
+muse-sign-in-required = Run `muse login` to sign in to Muse Code.
+muse-runtime-description = Reads your Muse Code plan, 5-hour and weekly usage, and token history from your Muse Code CLI sign-in.
+muse-sign-in-rejected = Muse Code rejected your sign-in. Run `muse login` again.
+muse-device-login-required = Muse Code needs a device sign-in. Run `muse login` again.
+muse-keychain-unavailable = The Muse Code token could not be read from your system credential store.
+muse-payment-required = Muse Code needs a payment method. Finish billing at dev.meta.ai.
+muse-no-subscription = No Muse Code subscription is active for this sign-in.

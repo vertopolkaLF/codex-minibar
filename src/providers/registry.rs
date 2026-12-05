@@ -26,10 +26,12 @@ pub enum ProviderKind {
     /// Tencent's agentic IDE/CLI. Local usage only: no quota windows exist.
     WorkBuddy,
     Freebuff,
+    /// Meta's Muse Code CLI.
+    Muse,
 }
 
 impl ProviderKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Codex,
         Self::Claude,
         Self::Cursor,
@@ -42,6 +44,7 @@ impl ProviderKind {
         Self::CommandCode,
         Self::WorkBuddy,
         Self::Freebuff,
+        Self::Muse,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -446,6 +449,16 @@ const COMMAND_CODE_METRICS: &[MetricDescriptor] = &[
         "monthly",
         MetricSource::Additional(COMMAND_CODE_MONTHLY_LIMIT_ID),
     ),
+];
+
+const MUSE_METRICS: &[MetricDescriptor] = &[
+    MetricDescriptor::new(
+        "muse.session",
+        "5h session",
+        "msg-5h-session",
+        MetricSource::Primary,
+    ),
+    MetricDescriptor::new("muse.weekly", "Weekly", "weekly", MetricSource::Secondary),
 ];
 
 const WHITE: Rgb = (255, 255, 255);
@@ -875,6 +888,38 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
             MetricSource::Primary,
         )],
         default_tray_metrics: &["freebuff.daily"],
+    },
+    ProviderDescriptor {
+        kind: ProviderKind::Muse,
+        id: "muse",
+        display_name: "Muse Code",
+        icon: "muse",
+        brand_rgb: (0, 100, 224),
+        icon_rgb: ThemedRgb {
+            light: (0, 100, 224),
+            dark: (64, 150, 255),
+        },
+        spend_rgb: ThemedRgb::same((0, 130, 251)),
+        series_rgb: ThemedRgb::same((0, 130, 251)),
+        supports_activation: false,
+        include_in_total_spend: true,
+        supports_multiple_instances: false,
+        config_folder: false,
+        banked_resets: BankedResets::Unsupported,
+        credits: Credits::Unsupported,
+        usage_stats: UsageStats::Local,
+        usage_value: UsageValue::EstimatedTokens,
+        spending_strips: false,
+        balance_only: false,
+        monthly_only: false,
+        limit_titles: LimitTitles::STANDARD,
+        // The subscription endpoint is the CLI's own key mint; poll it gently.
+        default_refresh_seconds: 300,
+        activation_state_file: "activation-muse.toml",
+        pricing_prefixes: &[],
+        status_page: None,
+        metrics: MUSE_METRICS,
+        default_tray_metrics: &["muse.session", "muse.weekly"],
     },
 ];
 

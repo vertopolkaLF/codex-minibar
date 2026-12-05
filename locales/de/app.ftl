@@ -3127,3 +3127,14 @@ freebuff-runtime-description = Liest Tagesstunden und Guthaben aus deinem Freebu
 freebuff-sign-in-rejected = Freebuff hat die Anmeldung abgelehnt. Melde dich erneut bei Freebuff an.
 freebuff-keychain-unavailable = Das Freebuff-Token konnte nicht aus dem Anmeldedatenspeicher des Systems gelesen werden.
 freebuff-quota-unavailable = Freebuff hat kein Kontingent für dieses Konto gemeldet.
+
+muse-cli-folder = Muse Code CLI-Ordner
+muse-cli-folder-description = Ordner mit dem muse-Starter. Leer lassen, um ihn automatisch zu finden.
+muse-sign-in-found = Auf diesem Gerät wurde eine Muse Code-Anmeldung gefunden.
+muse-sign-in-required = Führe `muse login` aus, um dich bei Muse Code anzumelden.
+muse-runtime-description = Liest deinen Muse Code-Tarif, die 5-Stunden- und Wochennutzung sowie den Tokenverlauf aus deiner Muse Code CLI-Anmeldung.
+muse-sign-in-rejected = Muse Code hat deine Anmeldung abgelehnt. Führe `muse login` erneut aus.
+muse-device-login-required = Muse Code benötigt eine Geräteanmeldung. Führe `muse login` erneut aus.
+muse-keychain-unavailable = Das Muse Code-Token konnte nicht aus dem Anmeldeinformationsspeicher des Systems gelesen werden.
+muse-payment-required = Muse Code benötigt eine Zahlungsmethode. Schließe die Abrechnung auf dev.meta.ai ab.
+muse-no-subscription = Für diese Anmeldung ist kein Muse Code-Abo aktiv.

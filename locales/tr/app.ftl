@@ -3105,3 +3105,14 @@ freebuff-runtime-description = Freebuff hesab?n?z?n g?nl?k saatlerini ve c?zdan 
 freebuff-sign-in-rejected = Freebuff oturumunuzu reddetti. Freebuff?ta yeniden oturum a??n.
 freebuff-keychain-unavailable = Freebuff jetonu sistemin kimlik bilgisi deposundan okunamadı.
 freebuff-quota-unavailable = Freebuff bu hesap için kota bildirmedi.
+
+muse-cli-folder = Muse Code CLI klasörü
+muse-cli-folder-description = muse başlatıcısını içeren klasör. Otomatik bulmak için boş bırakın.
+muse-sign-in-found = Bu cihazda bir Muse Code oturumu bulundu.
+muse-sign-in-required = Muse Code'a giriş yapmak için `muse login` komutunu çalıştırın.
+muse-runtime-description = Muse Code planınızı, 5 saatlik ve haftalık kullanımınızı ve token geçmişinizi Muse Code CLI oturumunuzdan okur.
+muse-sign-in-rejected = Muse Code oturumunuzu reddetti. `muse login` komutunu yeniden çalıştırın.
+muse-device-login-required = Muse Code bir cihaz oturumu gerektiriyor. `muse login` komutunu yeniden çalıştırın.
+muse-keychain-unavailable = Muse Code token'ı sistem kimlik bilgisi deposundan okunamadı.
+muse-payment-required = Muse Code bir ödeme yöntemi gerektiriyor. Faturalandırmayı dev.meta.ai adresinde tamamlayın.
+muse-no-subscription = Bu oturum için etkin bir Muse Code aboneliği yok.

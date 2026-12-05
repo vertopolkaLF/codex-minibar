@@ -18,7 +18,7 @@ use super::{
 };
 
 /// The settings format this build writes.
-pub const SETTINGS_VERSION: u32 = 42;
+pub const SETTINGS_VERSION: u32 = 43;
 /// First version where the taskbar widget is shown by default.
 pub(super) const TASKBAR_DEFAULT_VERSION: u32 = 41;
 /// First version with provider instances.
@@ -328,7 +328,8 @@ fn instances_from_legacy(legacy: &LegacyV38) -> Migrated {
             | ProviderKind::OpenCodeGo
             | ProviderKind::CommandCode
             | ProviderKind::WorkBuddy
-            | ProviderKind::Freebuff => instances.push(base),
+            | ProviderKind::Freebuff
+            | ProviderKind::Muse => instances.push(base),
         }
     }
 
@@ -1307,6 +1308,22 @@ pub(super) fn migrate(document: &mut toml::Value, mut version: u32) -> Result<()
                 root.insert("version".into(), toml::Value::Integer(42));
                 version = 42;
             }
+            42 => {
+                let root = document
+                    .as_table_mut()
+                    .context("settings root must be a TOML table")?;
+                if let Some(instances) = root
+                    .get_mut("instances")
+                    .and_then(toml::Value::as_array_mut)
+                    && !instances.iter().any(|instance| {
+                        instance.get("driver").and_then(toml::Value::as_str) == Some("muse")
+                    })
+                {
+                    instances.push(to_value(&ProviderInstance::primary(ProviderKind::Muse))?);
+                }
+                root.insert("version".into(), toml::Value::Integer(43));
+                version = 43;
+            }
             // Unknown future/gap versions: stamp current and keep decoding with
             // serde defaults rather than refusing to start.
             _ => {
@@ -1355,6 +1372,35 @@ enabled = true
         super::migrate(&mut document, SETTINGS_VERSION).unwrap();
         let settings: Settings = document.try_into().unwrap();
         assert!(settings.instance_by_id("freebuff").is_none());
+    }
+
+    #[test]
+    fn adds_muse_disabled_on_upgrade_and_respects_removal_afterward() {
+        let mut document: toml::Value = toml::from_str(
+            r#"
+version = 42
+[[instances]]
+id = "codex"
+driver = "codex"
+name = "Codex"
+enabled = true
+"#,
+        )
+        .unwrap();
+        super::migrate(&mut document, 42).unwrap();
+        let mut settings: Settings = document.try_into().unwrap();
+        assert_eq!(settings.enabled_providers().len(), 1);
+        let muse = settings.instance_by_id("muse").unwrap();
+        assert_eq!(muse.driver, ProviderKind::Muse);
+        assert!(!muse.enabled);
+
+        settings
+            .instances
+            .retain(|instance| instance.driver != ProviderKind::Muse);
+        let mut document = to_value(&settings).unwrap();
+        super::migrate(&mut document, SETTINGS_VERSION).unwrap();
+        let settings: Settings = document.try_into().unwrap();
+        assert!(settings.instance_by_id("muse").is_none());
     }
 
     fn migrate(raw: &str) -> Settings {

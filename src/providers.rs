@@ -9,6 +9,7 @@ pub mod freebuff;
 pub mod grok;
 pub mod instances;
 pub mod kiro;
+pub mod muse;
 pub mod opencode;
 pub mod openrouter;
 pub mod registry;

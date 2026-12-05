@@ -2228,3 +2228,14 @@ freebuff-runtime-description = Lee las horas diarias y el saldo del monedero de 
 freebuff-sign-in-rejected = Freebuff ha rechazado tu sesi?n. Vuelve a iniciar sesi?n en Freebuff.
 freebuff-keychain-unavailable = No se pudo leer el token de Freebuff del almacén de credenciales del sistema.
 freebuff-quota-unavailable = Freebuff no ha indicado ninguna cuota para esta cuenta.
+
+muse-cli-folder = Carpeta de Muse Code CLI
+muse-cli-folder-description = Carpeta que contiene el ejecutable muse. Déjala vacía para buscarla automáticamente.
+muse-sign-in-found = Se encontró un inicio de sesión de Muse Code en este dispositivo.
+muse-sign-in-required = Ejecuta `muse login` para iniciar sesión en Muse Code.
+muse-runtime-description = Lee tu plan de Muse Code, el uso de 5 horas y semanal, y el historial de tokens desde tu sesión de Muse Code CLI.
+muse-sign-in-rejected = Muse Code rechazó tu inicio de sesión. Vuelve a ejecutar `muse login`.
+muse-device-login-required = Muse Code necesita un inicio de sesión de dispositivo. Vuelve a ejecutar `muse login`.
+muse-keychain-unavailable = No se pudo leer el token de Muse Code del almacén de credenciales del sistema.
+muse-payment-required = Muse Code necesita un método de pago. Completa la facturación en dev.meta.ai.
+muse-no-subscription = No hay ninguna suscripción de Muse Code activa para este inicio de sesión.

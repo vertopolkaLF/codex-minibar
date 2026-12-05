@@ -3134,3 +3134,14 @@ freebuff-runtime-description = Lit les heures quotidiennes et le solde du portef
 freebuff-sign-in-rejected = Freebuff a refus? la connexion. Reconnectez-vous dans Freebuff.
 freebuff-keychain-unavailable = Impossible de lire le jeton Freebuff dans le gestionnaire d’identifiants du système.
 freebuff-quota-unavailable = Freebuff n’a indiqué aucun quota pour ce compte.
+
+muse-cli-folder = Dossier de Muse Code CLI
+muse-cli-folder-description = Dossier contenant le lanceur muse. Laissez vide pour le trouver automatiquement.
+muse-sign-in-found = Une connexion Muse Code a été trouvée sur cet appareil.
+muse-sign-in-required = Exécutez `muse login` pour vous connecter à Muse Code.
+muse-runtime-description = Lit votre forfait Muse Code, l’utilisation sur 5 heures et sur la semaine, et l’historique des jetons depuis votre connexion Muse Code CLI.
+muse-sign-in-rejected = Muse Code a refusé votre connexion. Exécutez de nouveau `muse login`.
+muse-device-login-required = Muse Code nécessite une connexion par appareil. Exécutez de nouveau `muse login`.
+muse-keychain-unavailable = Impossible de lire le jeton Muse Code dans le magasin d’identifiants du système.
+muse-payment-required = Muse Code nécessite un moyen de paiement. Terminez la facturation sur dev.meta.ai.
+muse-no-subscription = Aucun abonnement Muse Code n’est actif pour cette connexion.

@@ -4593,3 +4593,24 @@ freebuff-sign-in-rejected = { "" }
 freebuff-keychain-unavailable = { "" }
 # Freebuff did not report a quota for this account.
 freebuff-quota-unavailable = { "" }
+
+# Muse Code CLI folder
+muse-cli-folder = { "" }
+# Folder containing the muse launcher. Leave blank to find it automatically.
+muse-cli-folder-description = { "" }
+# Found a Muse Code sign-in on this device.
+muse-sign-in-found = { "" }
+# Run `muse login` to sign in to Muse Code.
+muse-sign-in-required = { "" }
+# Reads your Muse Code plan, 5-hour and weekly usage, and token history from your Muse Code CLI sign-in.
+muse-runtime-description = { "" }
+# Muse Code rejected your sign-in. Run `muse login` again.
+muse-sign-in-rejected = { "" }
+# Muse Code needs a device sign-in. Run `muse login` again.
+muse-device-login-required = { "" }
+# The Muse Code token could not be read from your system credential store.
+muse-keychain-unavailable = { "" }
+# Muse Code needs a payment method. Finish billing at dev.meta.ai.
+muse-payment-required = { "" }
+# No Muse Code subscription is active for this sign-in.
+muse-no-subscription = { "" }

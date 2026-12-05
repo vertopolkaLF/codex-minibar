@@ -65,7 +65,9 @@ fn status_line(instance: &ProviderInstance, status: &InstallStatus) -> (String, 
     }
     let text = match readiness {
         ProviderReadiness::Checking => crate::i18n::tr("checking").to_owned(),
-        ProviderReadiness::NeedsSetup if instance.driver == ProviderKind::Freebuff => {
+        ProviderReadiness::NeedsSetup
+            if matches!(instance.driver, ProviderKind::Freebuff | ProviderKind::Muse) =>
+        {
             copy.not_found.to_owned()
         }
         ProviderReadiness::NeedsSetup => match copy.credential {

@@ -41,13 +41,16 @@ Codex Minibar reads quota data from locally authenticated provider sessions and 
 
 Click the tray icon for a native popup with the current plan, five-hour and weekly windows,
 credits, reset countdowns and usage pace of every enabled provider: Codex, Claude, Cursor,
-OpenCode Zen, OpenCode Go, OpenRouter, Antigravity, Grok, Kiro, Command Code, and Freebuff. Providers are
+OpenCode Zen, OpenCode Go, OpenRouter, Antigravity, Grok, Kiro, Command Code, Freebuff, and Muse Code. Providers are
 enabled independently in **Settings → Providers** and refresh independently. Antigravity, Grok,
 Kiro and Command Code show subscription quota rather than unrelated API billing.
 
 Freebuff shows your daily hours, reset time, and wallet balance. Enable Freebuff
 in **Settings → Providers** after signing in to Freebuff Desktop or the CLI.
 On Linux, use the CLI when Desktop stores its sign-in in the system keyring.
+
+Muse Code shows your plan, five-hour and weekly usage with reset times, and daily token history
+by model. Run `muse login`, then enable Muse Code in **Settings → Providers**.
 
 ### Several accounts and your own Home
 
@@ -176,6 +179,14 @@ row is sized from the reported grant or the plan's published allowance, so an un
 shows only the rolling windows. Usage statistics come from the CLI's local session logs in
 `~/.commandcode/projects`, using the credit cost the CLI recorded for each response; transcripts
 written by CLI versions that did not record token usage contribute nothing.
+For Muse Code, run `muse login`; Minibar reads the device sign-in token from
+`~/.config/muse/auth.json` (or `MUSE_AUTH_PATH`), falling back to the CLI's
+`ai.meta.dev.credentials` item in Windows Credential Manager or the Secret Service keyring, and
+sends it only to `POST https://api.meta.ai/muse-code/key`, the CLI's own subscription request. The
+inference key in that response is discarded. Meta omits the windows while the five-hour window is
+idle, so they then show as unknown rather than 0%. Usage statistics come from the CLI's local
+session logs in `~/.local/share/muse/sessions` (or `MUSE_SESSIONS_DIR`); Muse models have no public
+API price, so they count tokens without an estimated cost.
 Browser-session access is not used.
 
 ### Add another OpenCode Go key
