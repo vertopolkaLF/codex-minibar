@@ -645,6 +645,14 @@ fn read_remote_limits_for_project(
 }
 
 fn limits_from_summary(summary: &Value, plan_type: Option<String>) -> Result<RateLimits> {
+    limits_from_summary_at(summary, plan_type, Utc::now())
+}
+
+fn limits_from_summary_at(
+    summary: &Value,
+    plan_type: Option<String>,
+    sampled_at: DateTime<Utc>,
+) -> Result<RateLimits> {
     let observations = observations_from_summary(summary);
     // Each family has a 5h session and a weekly allowance. The sessions keep
     // the existing primary and secondary metrics (and saved tray selections);
@@ -675,10 +683,16 @@ fn limits_from_summary(summary: &Value, plan_type: Option<String>) -> Result<Rat
     if gemini.is_none() && third_party.is_none() && additional_limits.is_empty() {
         bail!("Antigravity returned no recognized subscription quota pools")
     }
+    let primary = gemini.map(limit_window).unwrap_or_default();
+    let secondary = third_party.map(limit_window).unwrap_or_default();
+    let primary_window_is_unactivated = primary.looks_like_unactivated_five_hour(sampled_at);
+    let secondary_window_is_unactivated = secondary.looks_like_unactivated_five_hour(sampled_at);
     Ok(RateLimits {
-        primary: gemini.map(limit_window).unwrap_or_default(),
-        secondary: third_party.map(limit_window).unwrap_or_default(),
-        sampled_at: Utc::now(),
+        primary,
+        secondary,
+        sampled_at,
+        primary_window_is_unactivated,
+        secondary_window_is_unactivated,
         plan_type,
         limit_name: Some("Gemini".into()),
         secondary_limit_name: Some("Claude + GPT".into()),
@@ -1449,5 +1463,51 @@ mod tests {
         );
         // Relative to T3 Code's own working folder: unknown here.
         assert_eq!(t3_code_home_from(Some("t3-home".into()), user), None);
+    }
+
+    #[test]
+    fn marks_sliding_five_hour_placeholders_as_unactivated_for_both_pools() {
+        let sampled_at = parse_timestamp("2026-12-07T14:30:00Z").unwrap();
+        let sliding =
+            (sampled_at + chrono::Duration::hours(5) + chrono::Duration::minutes(1)).to_rfc3339();
+        let active_early = (sampled_at + chrono::Duration::hours(4)).to_rfc3339();
+
+        let both_sliding = json!({"groups":[
+            {"displayName":"Gemini Models","buckets":[
+                {"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0,"resetTime":sliding}
+            ]},
+            {"displayName":"Claude and GPT models","buckets":[
+                {"bucketId":"3p-5h","window":"5h","remainingFraction":1.0,"resetTime":sliding}
+            ]}
+        ]});
+        let limits = limits_from_summary_at(&both_sliding, None, sampled_at).unwrap();
+        assert!(limits.primary_window_is_unactivated);
+        assert!(limits.secondary_window_is_unactivated);
+
+        let epoch_unused = json!({"groups":[
+            {"displayName":"Gemini Models","buckets":[
+                {"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0,"resetTime":"1970-01-01T00:00:00Z"}
+            ]},
+            {"displayName":"Claude and GPT models","buckets":[
+                {"bucketId":"3p-5h","window":"5h","remainingFraction":1.0,"resetTime":"1970-01-01T00:00:00Z"}
+            ]}
+        ]});
+        let limits = limits_from_summary_at(&epoch_unused, None, sampled_at).unwrap();
+        assert_eq!(limits.primary.resets_at, None);
+        assert_eq!(limits.secondary.resets_at, None);
+        assert!(!limits.primary_window_is_unactivated);
+        assert!(!limits.secondary_window_is_unactivated);
+
+        let consumed_or_active = json!({"groups":[
+            {"displayName":"Gemini Models","buckets":[
+                {"bucketId":"gemini-5h","window":"5h","remainingFraction":0.95,"resetTime":sliding}
+            ]},
+            {"displayName":"Claude and GPT models","buckets":[
+                {"bucketId":"3p-5h","window":"5h","remainingFraction":1.0,"resetTime":active_early}
+            ]}
+        ]});
+        let limits = limits_from_summary_at(&consumed_or_active, None, sampled_at).unwrap();
+        assert!(!limits.primary_window_is_unactivated);
+        assert!(!limits.secondary_window_is_unactivated);
     }
 }

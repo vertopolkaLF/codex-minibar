@@ -93,9 +93,20 @@ fn usage_reports_rate_limit(usage: &UsageStatistics) -> bool {
 fn effective_limit_poll_interval(
     configured: Duration,
     automatic_activation: bool,
+    automatic_activation_secondary: bool,
     state: &ActivationState,
+    now: chrono::DateTime<Utc>,
 ) -> Duration {
-    if automatic_activation && state.awaits_unactivated_confirmation() {
+    let awaiting_primary = automatic_activation
+        && state.awaits_unactivated_confirmation()
+        && !state.recently_attempted(now);
+    let awaiting_secondary = automatic_activation_secondary
+        && state
+            .for_pool(ActivationPool::Secondary)
+            .is_some_and(|pool| {
+                pool.awaits_unactivated_confirmation() && !pool.recently_attempted(now)
+            });
+    if awaiting_primary || awaiting_secondary {
         configured.min(UNACTIVATED_CONFIRMATION_INTERVAL)
     } else {
         configured
@@ -528,7 +539,13 @@ fn run_limit_task(
             if !(manual_refresh && pause_before_request.is_some() && !rate_limited) {
                 last_poll = Some(completed_at);
                 next_poll = completed_at
-                    + effective_limit_poll_interval(poll_interval, automatic_activation, &state);
+                    + effective_limit_poll_interval(
+                        poll_interval,
+                        automatic_activation,
+                        automatic_activation_secondary,
+                        &state,
+                        Utc::now(),
+                    );
             }
             continue;
         }
@@ -541,7 +558,7 @@ fn run_limit_task(
                 let changed = automatic_activation != enabled;
                 automatic_activation = enabled;
                 if changed && enabled {
-                    state.attempted_without_active_window = false;
+                    state.clear_manual_retry_block();
                     next_poll = Instant::now();
                 }
             }
@@ -551,7 +568,7 @@ fn run_limit_task(
                 if changed && enabled {
                     state
                         .for_pool_mut(ActivationPool::Secondary)
-                        .attempted_without_active_window = false;
+                        .clear_manual_retry_block();
                     next_poll = Instant::now();
                 }
             }
@@ -584,7 +601,9 @@ fn run_limit_task(
                         + effective_limit_poll_interval(
                             poll_interval,
                             automatic_activation,
+                            automatic_activation_secondary,
                             &state,
+                            Utc::now(),
                         );
                 }
             }
@@ -970,14 +989,13 @@ fn tick(
                 .flatten();
             let default_pool_state = ActivationState::default();
             let pool_state = state.for_pool(pool).unwrap_or(&default_pool_state);
+            let is_unactivated = limits.activation_window_is_unactivated(pool);
             let should_activate = if inactive_only {
-                pool_state.decide_when_inactive(window) == Decision::ActivateNow
+                pool_state.decide_when_inactive(window, is_unactivated, limits.sampled_at)
+                    == Decision::ActivateNow
             } else {
-                pool_state.decide(
-                    window,
-                    pool == ActivationPool::Primary && limits.primary_window_is_unactivated,
-                    limits.sampled_at,
-                ) == Decision::ActivateNow
+                pool_state.decide(window, is_unactivated, limits.sampled_at)
+                    == Decision::ActivateNow
             };
             let automatic_due = session_window_available
                 && !weekly_blocks_auto_activation
@@ -997,23 +1015,34 @@ fn tick(
                 events.push(WorkerEvent::ActivationStarted(pool));
                 match activator.activate_pool(pool) {
                     Ok(()) => {
-                        if let Ok(fresh) = provider.read_limits() {
+                        let fresh_read = provider.read_limits();
+                        let fresh_read_ok = fresh_read.is_ok();
+                        if let Ok(fresh) = fresh_read {
                             limits = fresh;
                         }
-                        let confirmed = if pool == ActivationPool::Primary
-                            && limits.primary_window_is_unactivated
-                        {
-                            confirm_unactivated_session(provider, &mut limits)
+                        let confirmed = if limits.activation_window_is_unactivated(pool) {
+                            confirm_unactivated_session(
+                                provider,
+                                &mut limits,
+                                pool,
+                                provider_kind,
+                                fresh_read_ok,
+                            )
                         } else {
                             true
                         };
                         let sample_at = limits.sampled_at;
                         let fresh_window = limits.activation_window(pool).clone();
+                        let fresh_unactivated = limits.activation_window_is_unactivated(pool);
                         if confirmed {
                             // Treat the window as established so the next poll cannot
                             // spend another exec against the same 5-hour session.
                             let pool_state = state.for_pool_mut(pool);
-                            pool_state.observe(&fresh_window, false, sample_at);
+                            pool_state.observe_confirmed_activation(
+                                &fresh_window,
+                                fresh_unactivated,
+                                sample_at,
+                            );
                             if let Some((rule, occurrence)) = scheduled_due {
                                 pool_state.record_scheduled_activation(&rule.id, occurrence);
                             }
@@ -1022,14 +1051,16 @@ fn tick(
                             }
                             events.push(WorkerEvent::ActivationSucceeded(pool));
                         } else {
-                            let unactivated = pool == ActivationPool::Primary
-                                && limits.primary_window_is_unactivated;
-                            state
-                                .for_pool_mut(pool)
-                                .observe(&fresh_window, unactivated, sample_at);
+                            state.for_pool_mut(pool).observe(
+                                &fresh_window,
+                                fresh_unactivated,
+                                sample_at,
+                            );
+                            let provider_name =
+                                provider_kind.map_or("Codex", ProviderKind::display_name);
                             events.push(WorkerEvent::ActivationFailed(
                                 pool,
-                                "Codex 5-hour session window is still inactive".into(),
+                                format!("{provider_name} 5-hour session window is still inactive"),
                             ));
                         }
                     }
@@ -1042,12 +1073,10 @@ fn tick(
                 || state.secondary.is_some()
             {
                 let sample_at = limits.sampled_at;
-                let unactivated =
-                    pool == ActivationPool::Primary && limits.primary_window_is_unactivated;
                 let window = window.clone();
                 state
                     .for_pool_mut(pool)
-                    .observe(&window, unactivated, sample_at);
+                    .observe(&window, is_unactivated, sample_at);
             }
         }
     } else if let Some(sample) = activation_limits(&limits) {
@@ -1077,34 +1106,61 @@ fn activation_confirm_gap() -> Duration {
     }
 }
 
-/// A just-started Codex window still looks unactivated on one sample. Wait,
-/// read again, and only then decide whether the deadline froze.
-fn confirm_unactivated_session(provider: &mut impl LimitProvider, limits: &mut RateLimits) -> bool {
-    let Some(first) = activation_limits(limits).cloned() else {
-        return false;
-    };
+/// A just-started 5-hour window still looks unactivated on one sample
+/// (`0–1%` used and `reset ≈ now + 5h`). Wait, read again, and only then
+/// decide whether the deadline froze.
+fn confirm_unactivated_session(
+    provider: &mut impl LimitProvider,
+    limits: &mut RateLimits,
+    pool: ActivationPool,
+    provider_kind: Option<ProviderKind>,
+    first_is_post_activation: bool,
+) -> bool {
+    let provider_name = provider_kind.map_or("Codex", ProviderKind::display_name);
     let gap = activation_confirm_gap();
+    if !first_is_post_activation {
+        if !gap.is_zero() {
+            thread::sleep(gap);
+        }
+        match provider.read_limits() {
+            Ok(fresh) => {
+                *limits = fresh;
+                if !limits.activation_window_is_unactivated(pool) {
+                    let confirmed = !limits.activation_window(pool).is_empty();
+                    crate::platform::logger::info(format!(
+                        "{provider_name} {pool:?} 5-hour window activation confirmed={confirmed}"
+                    ));
+                    return confirmed;
+                }
+            }
+            Err(error) => {
+                crate::platform::logger::info(format!(
+                    "{provider_name} {pool:?} 5-hour window could not be re-read after exec: {error:#}"
+                ));
+                return false;
+            }
+        }
+    }
+    let first = limits.activation_window(pool).clone();
     if !gap.is_zero() {
         thread::sleep(gap);
     }
     match provider.read_limits() {
         Ok(second) => {
-            let confirmed = activation_limits(&second).is_some_and(|sample| {
-                scheduler::session_activation_confirmed(
-                    &first.primary,
-                    &sample.primary,
-                    sample.primary_window_is_unactivated,
-                )
-            });
+            let confirmed = scheduler::session_activation_confirmed(
+                &first,
+                second.activation_window(pool),
+                second.activation_window_is_unactivated(pool),
+            );
             crate::platform::logger::info(format!(
-                "Codex Default 5-hour window activation confirmed={confirmed}"
+                "{provider_name} {pool:?} 5-hour window activation confirmed={confirmed}"
             ));
             *limits = second;
             confirmed
         }
         Err(error) => {
             crate::platform::logger::info(format!(
-                "Codex 5-hour window could not be re-read after exec: {error:#}"
+                "{provider_name} {pool:?} 5-hour window could not be re-read after exec: {error:#}"
             ));
             false
         }
@@ -1466,11 +1522,33 @@ mod tests {
         let configured = Duration::from_secs(15 * 60);
 
         assert_eq!(
-            effective_limit_poll_interval(configured, true, &state),
+            effective_limit_poll_interval(configured, true, false, &state, sampled_at),
             UNACTIVATED_CONFIRMATION_INTERVAL
         );
         assert_eq!(
-            effective_limit_poll_interval(configured, false, &state),
+            effective_limit_poll_interval(configured, false, false, &state, sampled_at),
+            configured
+        );
+
+        let mut secondary_only = ActivationState::default();
+        secondary_only
+            .for_pool_mut(ActivationPool::Secondary)
+            .observe(&primary, true, sampled_at);
+        assert_eq!(
+            effective_limit_poll_interval(configured, false, true, &secondary_only, sampled_at),
+            UNACTIVATED_CONFIRMATION_INTERVAL
+        );
+        secondary_only
+            .for_pool_mut(ActivationPool::Secondary)
+            .record_attempt(sampled_at);
+        assert_eq!(
+            effective_limit_poll_interval(
+                configured,
+                false,
+                true,
+                &secondary_only,
+                sampled_at + ChronoDuration::minutes(1)
+            ),
             configured
         );
     }
@@ -2829,5 +2907,241 @@ mod tests {
         )
         .unwrap();
         assert_eq!(guarded_activator.calls, vec![ActivationPool::Secondary]);
+    }
+
+    #[test]
+    fn antigravity_sliding_windows_confirm_both_pools_and_stay_settled() {
+        let s1 = Utc::now() - ChronoDuration::minutes(2);
+        let s2 = s1 + ChronoDuration::seconds(30);
+        let s3 = s2 + ChronoDuration::seconds(30);
+        let sliding = |sampled_at: chrono::DateTime<Utc>, primary_on: bool, secondary_on: bool| {
+            let mut limits = antigravity_limits(
+                agy_5h_window(
+                    0,
+                    Some(sampled_at + ChronoDuration::hours(5) + ChronoDuration::minutes(1)),
+                ),
+                agy_5h_window(
+                    0,
+                    Some(sampled_at + ChronoDuration::hours(5) + ChronoDuration::minutes(1)),
+                ),
+                10,
+                10,
+            );
+            limits.sampled_at = sampled_at;
+            limits.primary_window_is_unactivated = primary_on;
+            limits.secondary_window_is_unactivated = secondary_on;
+            limits
+        };
+        let frozen_reset = s3 + ChronoDuration::hours(5) + ChronoDuration::minutes(1);
+        let frozen_sample = |sampled_at: chrono::DateTime<Utc>| {
+            let mut limits = antigravity_limits(
+                agy_5h_window(0, Some(frozen_reset)),
+                agy_5h_window(0, Some(frozen_reset)),
+                10,
+                10,
+            );
+            limits.sampled_at = sampled_at;
+            limits.primary_window_is_unactivated = true;
+            limits.secondary_window_is_unactivated = true;
+            limits
+        };
+
+        let mut provider = ScriptedProvider::new(vec![
+            sliding(s1, true, true),
+            sliding(s2, true, true),
+            sliding(s3, true, true),
+            // Two confirmation reads after Primary activates (secondary still unactivated until its turn).
+            frozen_sample(s3 + ChronoDuration::seconds(5)),
+            frozen_sample(s3 + ChronoDuration::seconds(15)),
+            // Two confirmation reads after Secondary activates.
+            frozen_sample(s3 + ChronoDuration::seconds(20)),
+            frozen_sample(s3 + ChronoDuration::seconds(30)),
+            // Poll 4: both pools stay frozen at 0% and still within 5m of +5h.
+            frozen_sample(s3 + ChronoDuration::seconds(60)),
+        ]);
+        let mut activator = MultiPoolActivator::new();
+        let mut state = ActivationState::default();
+        let configured = Duration::from_secs(15 * 60);
+
+        tick(
+            &mut provider,
+            Some(&mut activator),
+            &mut state,
+            true,
+            true,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(activator.calls.is_empty());
+        assert_eq!(
+            effective_limit_poll_interval(configured, true, true, &state, s1),
+            UNACTIVATED_CONFIRMATION_INTERVAL
+        );
+
+        tick(
+            &mut provider,
+            Some(&mut activator),
+            &mut state,
+            true,
+            true,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(activator.calls.is_empty());
+
+        let events = tick(
+            &mut provider,
+            Some(&mut activator),
+            &mut state,
+            true,
+            true,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            activator.calls,
+            vec![ActivationPool::Primary, ActivationPool::Secondary]
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::ActivationSucceeded(ActivationPool::Primary)
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::ActivationSucceeded(ActivationPool::Secondary)
+        )));
+        assert_eq!(
+            effective_limit_poll_interval(configured, true, true, &state, s3),
+            configured
+        );
+
+        // Poll 4 neither double-activates nor drops back to 30s probing.
+        activator.calls.clear();
+        tick(
+            &mut provider,
+            Some(&mut activator),
+            &mut state,
+            true,
+            true,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(activator.calls.is_empty());
+        assert_eq!(
+            effective_limit_poll_interval(configured, true, true, &state, s3),
+            configured
+        );
+    }
+
+    #[test]
+    fn antigravity_unconfirmed_sliding_activation_emits_provider_message_and_cools_down() {
+        let s1 = Utc::now() - ChronoDuration::minutes(2);
+        let s2 = s1 + ChronoDuration::seconds(30);
+        let s3 = s2 + ChronoDuration::seconds(30);
+        let sliding_primary = |sampled_at: chrono::DateTime<Utc>| {
+            let mut limits = antigravity_limits(
+                agy_5h_window(
+                    0,
+                    Some(sampled_at + ChronoDuration::hours(5) + ChronoDuration::minutes(1)),
+                ),
+                agy_5h_window(50, Some(sampled_at + ChronoDuration::hours(3))),
+                10,
+                10,
+            );
+            limits.sampled_at = sampled_at;
+            limits.primary_window_is_unactivated = true;
+            limits
+        };
+
+        let mut provider = ScriptedProvider::new(vec![
+            sliding_primary(s1),
+            sliding_primary(s2),
+            sliding_primary(s3),
+            sliding_primary(s3 + ChronoDuration::seconds(10)),
+            sliding_primary(s3 + ChronoDuration::seconds(20)),
+        ]);
+        let mut activator = MultiPoolActivator::new();
+        let mut state = ActivationState::default();
+        let configured = Duration::from_secs(15 * 60);
+
+        for _ in 0..2 {
+            tick(
+                &mut provider,
+                Some(&mut activator),
+                &mut state,
+                true,
+                false,
+                &[],
+                &[],
+            )
+            .unwrap();
+        }
+        let events = tick(
+            &mut provider,
+            Some(&mut activator),
+            &mut state,
+            true,
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(activator.calls, vec![ActivationPool::Primary]);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::ActivationFailed(ActivationPool::Primary, message)
+                if message == "Antigravity 5-hour session window is still inactive"
+        )));
+        assert_eq!(
+            effective_limit_poll_interval(configured, true, false, &state, Utc::now()),
+            configured
+        );
+    }
+
+    #[test]
+    fn antigravity_frozen_zero_percent_window_with_old_baseline_never_activates() {
+        let mut state = ActivationState::default();
+        let old_reset = Utc::now() - ChronoDuration::hours(1);
+        state.observe(&agy_5h_window(25, Some(old_reset)), false, old_reset);
+
+        let now = Utc::now();
+        let frozen_reset = now + ChronoDuration::hours(5) + ChronoDuration::minutes(1);
+        let sample = |sampled_at: chrono::DateTime<Utc>, jitter_secs: i64| {
+            let mut limits = antigravity_limits(
+                agy_5h_window(0, Some(frozen_reset + ChronoDuration::seconds(jitter_secs))),
+                agy_5h_window(50, Some(sampled_at + ChronoDuration::hours(3))),
+                10,
+                10,
+            );
+            limits.sampled_at = sampled_at;
+            limits.primary_window_is_unactivated = true;
+            limits
+        };
+
+        let mut provider = ScriptedProvider::new(vec![
+            sample(now, 0),
+            sample(now + ChronoDuration::seconds(30), 1),
+            sample(now + ChronoDuration::seconds(60), 0),
+        ]);
+        let mut activator = MultiPoolActivator::new();
+
+        for _ in 0..3 {
+            tick(
+                &mut provider,
+                Some(&mut activator),
+                &mut state,
+                true,
+                false,
+                &[],
+                &[],
+            )
+            .unwrap();
+        }
+        assert!(activator.calls.is_empty());
+        assert!(!state.awaits_unactivated_confirmation());
     }
 }

@@ -528,6 +528,7 @@ pub fn parse_wham_usage(response: &Value, sampled_at: DateTime<Utc>) -> Result<R
         secondary_usage_amount: None,
         sampled_at,
         primary_window_is_unactivated,
+        secondary_window_is_unactivated: false,
         account_name,
         login_expires_at: None,
         plan_type: response
@@ -781,6 +782,7 @@ pub fn parse_rate_limits(
         secondary_usage_amount: None,
         sampled_at,
         primary_window_is_unactivated,
+        secondary_window_is_unactivated: false,
         account_name: None,
         login_expires_at: None,
         plan_type: limits

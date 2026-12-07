@@ -101,42 +101,9 @@ impl AntigravityActivator {
         let home = usage_home.as_ref().map(|(home, _)| home.as_path());
 
         let initial_model = default_model(pool);
-        match self.run_once(&program, &workspace, home, initial_model, true) {
-            Ok(()) => Ok(()),
-            Err(RunError::Fatal(error)) => Err(error),
-            Err(RunError::Response { raw_error }) => {
-                if is_model_selection_error(&raw_error) {
-                    let available = parse_available_models(&raw_error);
-                    if let Some(fallback) = pick_fallback_model(pool, &available)
-                        && !fallback.eq_ignore_ascii_case(initial_model)
-                    {
-                        let include_effort = !encodes_effort_suffix(&fallback);
-                        return match self.run_once(
-                            &program,
-                            &workspace,
-                            home,
-                            &fallback,
-                            include_effort,
-                        ) {
-                            Ok(()) => Ok(()),
-                            Err(RunError::Fatal(error)) => Err(error),
-                            Err(RunError::Response { raw_error }) => {
-                                bail!("{}", sanitize_error(&raw_error))
-                            }
-                        };
-                    }
-                } else if is_effort_error(&raw_error) {
-                    return match self.run_once(&program, &workspace, home, initial_model, false) {
-                        Ok(()) => Ok(()),
-                        Err(RunError::Fatal(error)) => Err(error),
-                        Err(RunError::Response { raw_error }) => {
-                            bail!("{}", sanitize_error(&raw_error))
-                        }
-                    };
-                }
-                bail!("{}", sanitize_error(&raw_error))
-            }
-        }
+        run_with_fallbacks(pool, initial_model, |model, include_effort| {
+            self.run_once(&program, &workspace, home, model, include_effort)
+        })
     }
 
     fn run_once(
@@ -147,6 +114,14 @@ impl AntigravityActivator {
         model: &str,
         include_effort: bool,
     ) -> std::result::Result<(), RunError> {
+        crate::platform::logger::info(format!(
+            "Antigravity activation exec model={model} effort={}",
+            if include_effort {
+                ACTIVATION_EFFORT
+            } else {
+                "none"
+            }
+        ));
         let command = build_command(program, workspace, home, model, include_effort);
         let mut agy = renew::Agy::spawn(command)
             .context("launch Antigravity activation through `agy`")
@@ -352,6 +327,9 @@ fn build_command(
         if let Some(bundle) = cli_usage::ca_bundle() {
             command.env("SSL_CERT_FILE", bundle);
         }
+    } else {
+        #[cfg(windows)]
+        command.env_remove("SSH_CONNECTION");
     }
     command
         .current_dir(workspace)
@@ -426,9 +404,62 @@ fn is_model_selection_error(text: &str) -> bool {
     lower.contains("invalid model selection") || lower.contains("not recognized as a known model")
 }
 
+fn run_with_fallbacks(
+    pool: ActivationPool,
+    initial_model: &str,
+    mut run: impl FnMut(&str, bool) -> std::result::Result<(), RunError>,
+) -> Result<()> {
+    match run(initial_model, true) {
+        Ok(()) => Ok(()),
+        Err(RunError::Fatal(error)) => Err(error),
+        Err(RunError::Response { raw_error }) => {
+            if is_effort_error(&raw_error) {
+                match run(initial_model, false) {
+                    Ok(()) => Ok(()),
+                    Err(RunError::Fatal(error)) => Err(error),
+                    Err(RunError::Response {
+                        raw_error: retry_error,
+                    }) if is_model_selection_error(&retry_error) => {
+                        try_fallback(pool, initial_model, &retry_error, &mut run)
+                    }
+                    Err(RunError::Response {
+                        raw_error: retry_error,
+                    }) => bail!("{}", sanitize_error(&retry_error)),
+                }
+            } else if is_model_selection_error(&raw_error) {
+                try_fallback(pool, initial_model, &raw_error, &mut run)
+            } else {
+                bail!("{}", sanitize_error(&raw_error))
+            }
+        }
+    }
+}
+
+fn try_fallback(
+    pool: ActivationPool,
+    initial_model: &str,
+    raw_error: &str,
+    run: &mut impl FnMut(&str, bool) -> std::result::Result<(), RunError>,
+) -> Result<()> {
+    let available = parse_available_models(raw_error);
+    if let Some(fallback) = pick_fallback_model(pool, &available)
+        && !fallback.eq_ignore_ascii_case(initial_model)
+    {
+        let include_effort = !encodes_effort_suffix(&fallback);
+        return match run(&fallback, include_effort) {
+            Ok(()) => Ok(()),
+            Err(RunError::Fatal(error)) => Err(error),
+            Err(RunError::Response { raw_error }) => bail!("{}", sanitize_error(&raw_error)),
+        };
+    }
+    bail!("{}", sanitize_error(raw_error))
+}
+
 fn is_effort_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("effort isn't adjustable")
+        || lower.contains("--effort is not supported")
+        || lower.contains("conflicts with --effort")
         || (lower.contains("has no \"") && lower.contains("effort"))
 }
 
@@ -764,5 +795,103 @@ mod tests {
         )));
         assert!(envs.contains(&(std::ffi::OsStr::new("GEMINI_API_KEY"), None)));
         assert!(envs.contains(&(std::ffi::OsStr::new("GEMINI_HOME"), None)));
+
+        let default_cmd = build_command(
+            Path::new("agy"),
+            workspace,
+            None,
+            GEMINI_ACTIVATION_MODEL,
+            true,
+        );
+        let default_envs: Vec<_> = default_cmd.get_envs().collect();
+        if cfg!(windows) {
+            assert!(default_envs.contains(&(std::ffi::OsStr::new("SSH_CONNECTION"), None)));
+        } else {
+            assert!(
+                !default_envs
+                    .iter()
+                    .any(|(key, _)| *key == std::ffi::OsStr::new("SSH_CONNECTION"))
+            );
+        }
+    }
+
+    #[test]
+    fn effort_error_matches_agy_cli_messages() {
+        for message in [
+            "invalid model selection (--model \"x\" --effort \"low\"): --effort is not supported for model \"x\"",
+            "invalid model selection (--model \"gemini-4-hydrogen\" --effort \"max\"): gemini-4-hydrogen has no \"max\" effort",
+            "invalid model selection (--model \"gemini-4-hydrogen-low\" --effort \"max\"): --model gemini-4-hydrogen-low conflicts with --effort=max",
+            "effort isn't adjustable for this model",
+        ] {
+            assert!(is_effort_error(message), "{message}");
+        }
+        assert!(!is_effort_error(
+            "invalid model selection (--model \"x\" --effort \"\"): model x is not recognized as a known model"
+        ));
+    }
+
+    #[test]
+    fn run_with_fallbacks_handles_direct_effort_and_renamed_model_sequences() {
+        let mut calls = Vec::new();
+        run_with_fallbacks(
+            ActivationPool::Primary,
+            "gemini-4-hydrogen",
+            |model, effort| {
+                calls.push((model.to_owned(), effort));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, vec![("gemini-4-hydrogen".into(), true)]);
+
+        let mut calls = Vec::new();
+        run_with_fallbacks(ActivationPool::Primary, "gemini-4-hydrogen", |model, effort| {
+            calls.push((model.to_owned(), effort));
+            if effort {
+                Err(RunError::Response {
+                    raw_error: "invalid model selection (--model \"gemini-4-hydrogen\" --effort \"low\"): gemini-4-hydrogen has no \"low\" effort".into(),
+                })
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                ("gemini-4-hydrogen".into(), true),
+                ("gemini-4-hydrogen".into(), false),
+            ]
+        );
+
+        let mut calls = Vec::new();
+        run_with_fallbacks(ActivationPool::Secondary, "claude-sonnet-5-5", |model, effort| {
+            calls.push((model.to_owned(), effort));
+            match (model, effort) {
+                ("claude-sonnet-5-5", true) => Err(RunError::Response {
+                    raw_error: "invalid model selection (--model \"claude-sonnet-5-5\" --effort \"low\"): --effort is not supported for model \"claude-sonnet-5-5\"".into(),
+                }),
+                ("claude-sonnet-5-5", false) => Err(RunError::Response {
+                    raw_error: concat!(
+                        "invalid model selection (--model \"claude-sonnet-5-5\" --effort \"\"): model claude-sonnet-5-5 is not recognized as a known model\n",
+                        "Available models:\n",
+                        "  Orchestrator (Neon)\n",
+                        "  Claude Sonnet 5.5 (Medium)\n",
+                        "  Claude Sonnet 5.5 (Low)\n",
+                    ).into(),
+                }),
+                ("Claude Sonnet 5.5 (Low)", false) => Ok(()),
+                other => panic!("unexpected call: {other:?}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                ("claude-sonnet-5-5".into(), true),
+                ("claude-sonnet-5-5".into(), false),
+                ("Claude Sonnet 5.5 (Low)".into(), false),
+            ]
+        );
     }
 }

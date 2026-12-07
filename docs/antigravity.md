@@ -176,14 +176,14 @@ Antigravity separates Gemini and Claude + GPT into two independent 5-hour sessio
 
 Both pools start **off** by default on every Antigravity instance because auto-activation spends user quota directly. In particular, auto-activating Claude + GPT 5h consumes roughly 10% of the weekly Claude + GPT allowance on its own over a week, so onboarding's global "Start 5-hour sessions automatically" toggle only ever enables Gemini 5h (`auto_activation`) and leaves `auto_activation_secondary` off. Both settings are exposed independently under Settings > Limit activation and Settings > Providers > Antigravity > Features.
 
-Each pool activates only when its 5-hour window is inactive (`resets_at` absent) and its matching weekly allowance is not exhausted. `AntigravityActivator` (`src/providers/antigravity/activate.rs`) runs headless `agy -p "Reply with letter a"` with:
+Each pool activates only when its 5-hour window is inactive — either never used (`1970-01-01T00:00:00Z`, mapped to `resets_at == None`) or previously used and reset into Antigravity's sliding `now + 5h` placeholder (confirmed across three consecutive probes before firing, then checked to verify the post-activation reset timestamp froze) — and its matching weekly allowance is not exhausted. `AntigravityActivator` (`src/providers/antigravity/activate.rs`) runs headless `agy -p "Reply with letter a"` with:
 
-- `--model` pinned to the target family (`gemini-4-hydrogen` or `claude-sonnet-5-5`, falling back once from `Available models:` if unrecognized),
-- `--effort low` (retrying without `--effort` if the model rejects effort flags),
+- `--model` pinned to the target family (`gemini-4-hydrogen` or `claude-sonnet-5-5`),
+- `--effort low` (retrying without `--effort` if `agy` rejects effort flags, then falling back once from `Available models:` if the model itself is unrecognized),
 - `--output-format json`, `--disable-slash-commands`, `--print-timeout 110s`,
 - `--settings '{"modelProvider":"","useG1Credits":false,"notifications":false,"agentMode":"","toolPermission":"strict"}'` so BYOK keys, credit overages, notifications, agent mode, and tool execution stay disabled.
 
-Execution runs from an empty local-data workspace (`<local app data>/antigravity-activation`) with `BROWSER` overridden to Minibar's URL-discard argument and the environment variables in `renew::CLEARED_ENVIRONMENT` removed. Isolated profile instances stage their `antigravity-oauth-token` into the profile's usage home under `cli_usage::home_lock`. Scheduled activations default to Gemini 5h and expose a per-rule Quota pool selector (`Gemini 5h`, `Claude + GPT 5h`, `Both`), while quiet periods pause all pools on the targeted instance.
+Execution runs from an empty local-data workspace (`<local app data>/antigravity-activation`) with `BROWSER` overridden to Minibar's URL-discard argument, `renew::CLEARED_ENVIRONMENT` removed, and `SSH_CONNECTION` cleared on Windows default-profile runs so `agy` reads Windows Credential Manager. Isolated profile instances stage their `antigravity-oauth-token` into the profile's usage home under `cli_usage::home_lock`. Scheduled activations default to Gemini 5h and expose a per-rule Quota pool selector (`Gemini 5h`, `Claude + GPT 5h`, `Both`), while quiet periods pause all pools on the targeted instance.
 
 ## Local usage history
 

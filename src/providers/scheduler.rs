@@ -206,12 +206,44 @@ impl ActivationState {
         }
     }
 
-    /// Antigravity reports an unused 5-hour pool with no reset deadline
-    /// (`resets_at == None`) and sets a deadline only once a session starts.
-    /// Never double-activate a window that is already running.
-    pub fn decide_when_inactive(&self, window: &LimitWindow) -> Decision {
-        if !window.is_empty() && window.resets_at.is_none() && !self.attempted_without_active_window
-        {
+    /// Antigravity reports a never-used 5-hour pool with no reset deadline
+    /// (`resets_at == None`), and reports a previously-used, reset-and-idle
+    /// 5-hour pool with a synthetic sliding `now + 5h` reset timestamp until
+    /// a real request freezes the deadline. Never double-activate a window
+    /// that is already running.
+    pub fn decide_when_inactive(
+        &self,
+        window: &LimitWindow,
+        is_unactivated_candidate: bool,
+        sampled_at: DateTime<Utc>,
+    ) -> Decision {
+        if window.is_empty() {
+            return Decision::Skip;
+        }
+        if is_unactivated_candidate {
+            let Some(resets_at) = window.resets_at else {
+                return Decision::Skip;
+            };
+            if self
+                .stable_unactivated_candidate_reset
+                .is_some_and(|stable| reset_is_stable(stable, resets_at))
+            {
+                return Decision::Skip;
+            }
+            let observations = &self.unactivated_reset_observations;
+            if observations.len() == 2 {
+                let current = UnactivatedResetObservation {
+                    sampled_at,
+                    resets_at,
+                };
+                if unactivated_reset_series_is_moving(&observations[0], &observations[1], &current)
+                {
+                    return Decision::ActivateNow;
+                }
+            }
+            return Decision::Skip;
+        }
+        if window.resets_at.is_none() && !self.attempted_without_active_window {
             Decision::ActivateNow
         } else {
             Decision::Skip
@@ -254,7 +286,10 @@ impl ActivationState {
             let Some(resets_at) = primary.resets_at else {
                 return Decision::Skip;
             };
-            if self.stable_unactivated_candidate_reset == Some(resets_at) {
+            if self
+                .stable_unactivated_candidate_reset
+                .is_some_and(|stable| reset_is_stable(stable, resets_at))
+            {
                 return Decision::Skip;
             }
             // A freshly reset real session also looks like `sampled_at + 5h`
@@ -322,7 +357,10 @@ impl ActivationState {
         if let Some(resets_at) = primary.resets_at {
             self.last_seen_resets_at = Some(normalize_reset(resets_at));
             if is_unactivated_candidate {
-                if self.stable_unactivated_candidate_reset == Some(resets_at) {
+                if self
+                    .stable_unactivated_candidate_reset
+                    .is_some_and(|stable| reset_is_stable(stable, resets_at))
+                {
                     self.unactivated_reset_observations.clear();
                     self.attempted_without_active_window = false;
                     return;
@@ -331,7 +369,7 @@ impl ActivationState {
                 if self
                     .unactivated_reset_observations
                     .last()
-                    .is_some_and(|previous| previous.resets_at == resets_at)
+                    .is_some_and(|previous| reset_is_stable(previous.resets_at, resets_at))
                 {
                     self.stable_unactivated_candidate_reset = Some(resets_at);
                     self.unactivated_reset_observations.clear();
@@ -359,6 +397,28 @@ impl ActivationState {
                 self.attempted_without_active_window = false;
             }
         }
+    }
+
+    /// Records the snapshot obtained after an activation succeeded and keeps a
+    /// confirmed `now + 5h` reset marked stable so the next poll neither probes
+    /// again nor re-triggers activation.
+    pub fn observe_confirmed_activation(
+        &mut self,
+        window: &LimitWindow,
+        is_unactivated_candidate: bool,
+        sampled_at: DateTime<Utc>,
+    ) {
+        self.observe(window, false, sampled_at);
+        if is_unactivated_candidate && let Some(resets_at) = window.resets_at {
+            self.stable_unactivated_candidate_reset = Some(resets_at);
+        }
+    }
+
+    /// Clears process-local and persisted retry guards when automatic
+    /// activation is turned on in settings.
+    pub fn clear_manual_retry_block(&mut self) {
+        self.attempted_without_active_window = false;
+        self.attempted_this_process = false;
     }
 
     /// The worker uses a short follow-up poll while a Codex reset series still
@@ -414,6 +474,10 @@ fn is_new_window(previous: DateTime<Utc>, current: DateTime<Utc>) -> bool {
     current - previous >= NEW_WINDOW_MINIMUM_ADVANCE
 }
 
+fn reset_is_stable(previous: DateTime<Utc>, current: DateTime<Utc>) -> bool {
+    (current - previous).abs() <= FROZEN_RESET_TOLERANCE
+}
+
 fn unactivated_reset_moved(
     previous: &UnactivatedResetObservation,
     current: &UnactivatedResetObservation,
@@ -422,7 +486,7 @@ fn unactivated_reset_moved(
     let reset_shift = current.resets_at - previous.resets_at;
     sample_gap > Duration::zero()
         && sample_gap <= UNACTIVATED_PROBE_MAX_GAP
-        && reset_shift > Duration::zero()
+        && reset_shift > FROZEN_RESET_TOLERANCE
         && reset_shift <= UNACTIVATED_PROBE_MAX_GAP
 }
 
@@ -897,15 +961,91 @@ mod tests {
         };
 
         let mut state = ActivationState::default();
-        assert_eq!(state.decide_when_inactive(&inactive), Decision::ActivateNow);
-        assert_eq!(state.decide_when_inactive(&active), Decision::Skip);
+        assert_eq!(
+            state.decide_when_inactive(&inactive, false, at(12, 0)),
+            Decision::ActivateNow
+        );
+        assert_eq!(
+            state.decide_when_inactive(&active, false, at(12, 0)),
+            Decision::Skip
+        );
 
         state.record_attempt(at(12, 0));
-        assert_eq!(state.decide_when_inactive(&inactive), Decision::Skip);
+        assert_eq!(
+            state.decide_when_inactive(&inactive, false, at(12, 1)),
+            Decision::Skip
+        );
 
         state.observe(&active, false, at(12, 5));
-        assert_eq!(state.decide_when_inactive(&active), Decision::Skip);
-        assert_eq!(state.decide_when_inactive(&inactive), Decision::ActivateNow);
+        assert_eq!(
+            state.decide_when_inactive(&active, false, at(12, 5)),
+            Decision::Skip
+        );
+        assert_eq!(
+            state.decide_when_inactive(&inactive, false, at(17, 5)),
+            Decision::ActivateNow
+        );
+    }
+
+    #[test]
+    fn decide_when_inactive_activates_after_three_sliding_samples_and_keeps_confirmed_stable() {
+        let s1 = at(12, 0);
+        let s2 = s1 + Duration::seconds(30);
+        let s3 = s2 + Duration::seconds(30);
+        let sliding = |t: DateTime<Utc>| window_at(t + Duration::hours(5) + Duration::minutes(1));
+
+        let mut state = ActivationState::default();
+        assert_eq!(
+            state.decide_when_inactive(&sliding(s1), true, s1),
+            Decision::Skip
+        );
+        state.observe(&sliding(s1), true, s1);
+        assert!(state.awaits_unactivated_confirmation());
+
+        assert_eq!(
+            state.decide_when_inactive(&sliding(s2), true, s2),
+            Decision::Skip
+        );
+        state.observe(&sliding(s2), true, s2);
+        assert!(state.awaits_unactivated_confirmation());
+
+        assert_eq!(
+            state.decide_when_inactive(&sliding(s3), true, s3),
+            Decision::ActivateNow
+        );
+
+        let frozen = sliding(s3);
+        state.observe_confirmed_activation(&frozen, true, s3 + Duration::seconds(10));
+        assert!(!state.awaits_unactivated_confirmation());
+        assert_eq!(
+            state.decide_when_inactive(&frozen, true, s3 + Duration::seconds(40)),
+            Decision::Skip
+        );
+    }
+
+    #[test]
+    fn decide_when_inactive_skips_frozen_zero_percent_candidate_despite_older_baseline() {
+        let mut state = ActivationState::default();
+        state.observe(&window_at(at(11, 0)), false, at(6, 0));
+
+        let s1 = at(12, 0);
+        let frozen_reset = s1 + Duration::hours(5) + Duration::minutes(1);
+        assert_eq!(
+            state.decide_when_inactive(&window_at(frozen_reset), true, s1),
+            Decision::Skip
+        );
+        state.observe(&window_at(frozen_reset), true, s1);
+        assert!(state.awaits_unactivated_confirmation());
+
+        let s2 = s1 + Duration::seconds(30);
+        // Second-level server rounding keeps the window frozen.
+        let rounded = window_at(frozen_reset + Duration::seconds(1));
+        assert_eq!(
+            state.decide_when_inactive(&rounded, true, s2),
+            Decision::Skip
+        );
+        state.observe(&rounded, true, s2);
+        assert!(!state.awaits_unactivated_confirmation());
     }
 
     #[test]

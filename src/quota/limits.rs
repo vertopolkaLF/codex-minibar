@@ -313,11 +313,16 @@ pub struct RateLimits {
     #[serde(default)]
     pub secondary_usage_amount: Option<UsageAmount>,
     pub sampled_at: DateTime<Utc>,
-    /// Provider-derived marker for a possible Codex synthetic 5h response.
-    /// The scheduler confirms it across neighboring reset timestamps; other
-    /// providers leave this false.
+    /// Provider-derived marker for a possible synthetic 5h unactivated placeholder
+    /// (such as Codex's or Antigravity's sliding `now + 5h` reset). The scheduler
+    /// confirms it across neighboring reset timestamps; other providers leave
+    /// this false.
     #[serde(default)]
     pub primary_window_is_unactivated: bool,
+    /// Same sliding 5h placeholder marker for a secondary 5-hour pool
+    /// (Antigravity's Claude + GPT `3p-5h` bucket in `secondary`).
+    #[serde(default)]
+    pub secondary_window_is_unactivated: bool,
     /// Human-readable account identity supplied by the provider, when available.
     pub account_name: Option<String>,
     /// When the login itself stops renewing and needs a new sign-in.
@@ -417,6 +422,7 @@ impl RateLimits {
             self.secondary = std::mem::take(&mut self.primary);
             self.secondary_usage_amount = self.primary_usage_amount.take();
             self.primary_window_is_unactivated = false;
+            self.secondary_window_is_unactivated = false;
         }
         self
     }
@@ -441,6 +447,13 @@ impl RateLimits {
         match pool {
             ActivationPool::Primary => &self.primary,
             ActivationPool::Secondary => &self.secondary,
+        }
+    }
+
+    pub fn activation_window_is_unactivated(&self, pool: ActivationPool) -> bool {
+        match pool {
+            ActivationPool::Primary => self.primary_window_is_unactivated,
+            ActivationPool::Secondary => self.secondary_window_is_unactivated,
         }
     }
 
