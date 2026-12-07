@@ -4748,18 +4748,6 @@ muse-no-subscription = { "" }
 add-activation-provider-in-providers-first = { "" }
 
 # English source:
-# antigravity-third-party-auto-activation-warning = Uses roughly 10% of your weekly Claude + GPT quota on its own.
-antigravity-third-party-auto-activation-warning = { "" }
-
-# English source:
-# antigravity-third-party-auto-activation-provider-warning = Starts this account's Claude + GPT 5-hour window when it resets. Uses roughly 10% of your weekly Claude + GPT quota on its own.
-antigravity-third-party-auto-activation-provider-warning = { "" }
-
-# English source:
-# antigravity-third-party-auto-activation-off-in-providers = Off in Providers. Uses roughly 10% of your weekly Claude + GPT quota on its own.
-antigravity-third-party-auto-activation-off-in-providers = { "" }
-
-# English source:
 # quota-pool = Quota pool
 quota-pool = { "" }
 

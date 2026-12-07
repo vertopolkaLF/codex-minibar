@@ -174,7 +174,7 @@ Protocol reference:
 
 Antigravity separates Gemini and Claude + GPT into two independent 5-hour session pools (`gemini-5h` and `3p-5h`), each gated by its own weekly quota (`antigravity-gemini-weekly` and `antigravity-3p-weekly`).
 
-Both pools start **off** by default on every Antigravity instance because auto-activation spends user quota directly. In particular, auto-activating Claude + GPT 5h consumes roughly 10% of the weekly Claude + GPT allowance on its own over a week, so onboarding's global "Start 5-hour sessions automatically" toggle only ever enables Gemini 5h (`auto_activation`) and leaves `auto_activation_secondary` off. Both settings are exposed independently under Settings > Limit activation and Settings > Providers > Antigravity > Features, with explicit warnings on Claude + GPT.
+Both pools start **off** by default on every Antigravity instance because auto-activation spends user quota directly. In particular, auto-activating Claude + GPT 5h consumes roughly 10% of the weekly Claude + GPT allowance on its own over a week, so onboarding's global "Start 5-hour sessions automatically" toggle only ever enables Gemini 5h (`auto_activation`) and leaves `auto_activation_secondary` off. Both settings are exposed independently under Settings > Limit activation and Settings > Providers > Antigravity > Features.
 
 Each pool activates only when its 5-hour window is inactive (`resets_at` absent) and its matching weekly allowance is not exhausted. `AntigravityActivator` (`src/providers/antigravity/activate.rs`) runs headless `agy -p "Reply with letter a"` with:
 

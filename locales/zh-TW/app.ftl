@@ -2220,9 +2220,6 @@ muse-payment-required = Muse Code 需要付款方式。請在 dev.meta.ai 完成
 muse-no-subscription = 此登入沒有有效的 Muse Code 訂閱。
 
 add-activation-provider-in-providers-first = 請先在服務供應商中新增 Codex、Claude 或 Antigravity。
-antigravity-third-party-auto-activation-warning = 僅此項就會消耗每週 Claude + GPT 配額的大約 10%。
-antigravity-third-party-auto-activation-provider-warning = 當此帳號的 Claude + GPT 5 小時額度重置時自動開啟。僅此項就會消耗每週 Claude + GPT 配額的大約 10%。
-antigravity-third-party-auto-activation-off-in-providers = 已在服務供應商中關閉。僅此項就會消耗每週 Claude + GPT 配額的大約 10%。
 quota-pool = 額度池
 both = 兩者
 provider-pool-label = { $provider } · { $pool }

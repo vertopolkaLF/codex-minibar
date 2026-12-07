@@ -104,7 +104,14 @@
       cursor: { name: "Cursor", metrics: [["cursor.auto", "Cursor Models"], ["cursor.api", "Other Models"], ["cursor.allModels", "All Models"], ["cursor.grokBot", "Grok Bot"]] },
       opencode: { name: "OpenCode Zen", metrics: [] },
       "opencode-go": { name: "OpenCode Go", metrics: [["opencode-go.session", "5h session"], ["opencode-go.weekly", "Weekly"], ["opencode-go.monthly", "Monthly"]] },
-      openrouter: { name: "OpenRouter", metrics: [["openrouter.limit", "Spending limit"]] }
+      openrouter: { name: "OpenRouter", metrics: [["openrouter.limit", "Spending limit"]] },
+      antigravity: { name: "Antigravity", metrics: [["antigravity.gemini", "Gemini 5h"], ["antigravity.geminiWeekly", "Gemini weekly"], ["antigravity.thirdParty", "Claude + GPT 5h"], ["antigravity.thirdPartyWeekly", "Claude + GPT weekly"]] },
+      grok: { name: "Grok", metrics: [["grok.credits", "Credits"]] },
+      kiro: { name: "Kiro", metrics: [["kiro.additional.credits", "Monthly credits"]] },
+      "command-code": { name: "Command Code", metrics: [["command-code.session", "5h session"], ["command-code.weekly", "Weekly"], ["command-code.monthly", "Monthly"]] },
+      workbuddy: { name: "WorkBuddy", metrics: [] },
+      freebuff: { name: "Freebuff", metrics: [["freebuff.daily", "Daily hours"]] },
+      muse: { name: "Muse Code", metrics: [["muse.session", "5h session"], ["muse.weekly", "Weekly"]] }
     };
     const defaultSettings = { provider: "codex", widget: "single_limit", singleMetricId: "codex.session", metricIds: ["codex.session"], presentation: "rings", resetDisplay: "countdown", valueMode: "remaining", showPercentSymbol: true, showPace: true, font: "inter", providerMark: "hidden", coloredProviderMark: false, showCountdown: true, clickAction: "open_popup", cycleProviders: ["codex", "claude", "cursor"], cycleIndex: 0 };
     let settings = { ...defaultSettings };

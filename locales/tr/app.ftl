@@ -3118,9 +3118,6 @@ muse-payment-required = Muse Code bir ödeme yöntemi gerektiriyor. Faturalandı
 muse-no-subscription = Bu oturum için etkin bir Muse Code aboneliği yok.
 
 add-activation-provider-in-providers-first = Önce Sağlayıcılar bölümüne Codex, Claude veya Antigravity ekleyin.
-antigravity-third-party-auto-activation-warning = Tek başına haftalık Claude + GPT kotanızın yaklaşık %10'unu harcar.
-antigravity-third-party-auto-activation-provider-warning = Sıfırlandığında bu hesabın 5 saatlik Claude + GPT dönemini başlatır. Tek başına haftalık Claude + GPT kotanızın yaklaşık %10'unu harcar.
-antigravity-third-party-auto-activation-off-in-providers = Sağlayıcılar bölümünde kapalı. Tek başına haftalık Claude + GPT kotanızın yaklaşık %10'unu harcar.
 quota-pool = Kota havuzu
 both = Her ikisi
 provider-pool-label = { $provider } · { $pool }

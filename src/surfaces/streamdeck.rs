@@ -617,4 +617,164 @@ mod tests {
                 .is_symlink()
         );
     }
+
+    fn extract_js_object_block<'a>(source: &'a str, anchor: &str) -> &'a str {
+        let start = source
+            .find(anchor)
+            .unwrap_or_else(|| panic!("missing anchor: {anchor}"));
+        let after_anchor = &source[start + anchor.len()..];
+        let open_rel = after_anchor
+            .find('{')
+            .unwrap_or_else(|| panic!("missing opening brace after: {anchor}"));
+        let block_start = start + anchor.len() + open_rel;
+        let bytes = source.as_bytes();
+        let mut depth = 0usize;
+        let mut index = block_start;
+        let mut quote: Option<u8> = None;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if let Some(q) = quote {
+                if byte == b'\\' {
+                    index += 2;
+                    continue;
+                }
+                if byte == q {
+                    quote = None;
+                }
+                index += 1;
+                continue;
+            }
+            match byte {
+                b'"' | b'\'' | b'`' => quote = Some(byte),
+                b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                    while index < bytes.len() && bytes[index] != b'\n' {
+                        index += 1;
+                    }
+                    continue;
+                }
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[block_start..=index];
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        panic!("unterminated object block after: {anchor}");
+    }
+
+    fn top_level_js_object_keys(block: &str) -> Vec<String> {
+        let bytes = block.as_bytes();
+        let mut keys = Vec::new();
+        let mut depth = 0usize;
+        let mut index = 0usize;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+                continue;
+            }
+            if byte == b'{' {
+                depth += 1;
+                index += 1;
+                continue;
+            }
+            if byte == b'}' {
+                depth -= 1;
+                index += 1;
+                continue;
+            }
+            if depth == 1 && (byte == b'"' || byte == b'\'' || byte.is_ascii_alphanumeric()) {
+                let (key, next_index) = if byte == b'"' || byte == b'\'' {
+                    let quote = byte;
+                    let start = index + 1;
+                    let mut end = start;
+                    while end < bytes.len() && bytes[end] != quote {
+                        end += 1;
+                    }
+                    (block[start..end].to_owned(), end + 1)
+                } else {
+                    let start = index;
+                    let mut end = start;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric()
+                            || bytes[end] == b'_'
+                            || bytes[end] == b'-')
+                    {
+                        end += 1;
+                    }
+                    (block[start..end].to_owned(), end)
+                };
+                let mut lookahead = next_index;
+                while lookahead < bytes.len() && bytes[lookahead].is_ascii_whitespace() {
+                    lookahead += 1;
+                }
+                if bytes.get(lookahead) == Some(&b':') {
+                    keys.push(key);
+                }
+                index = next_index;
+                continue;
+            }
+            if byte == b'"' || byte == b'\'' || byte == b'`' {
+                let quote = byte;
+                index += 1;
+                while index < bytes.len() {
+                    if bytes[index] == b'\\' {
+                        index += 2;
+                        continue;
+                    }
+                    if bytes[index] == quote {
+                        index += 1;
+                        break;
+                    }
+                    index += 1;
+                }
+                continue;
+            }
+            index += 1;
+        }
+        keys
+    }
+
+    #[test]
+    fn streamdeck_plugin_covers_every_provider_icon_and_fallback() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        let render_ts = fs::read_to_string(root.join("streamdeck/src/render.ts"))
+            .expect("read streamdeck/src/render.ts");
+        let logos_block = extract_js_object_block(&render_ts, "const PROVIDER_LOGOS");
+        let logo_keys = top_level_js_object_keys(logos_block);
+
+        for descriptor in registry::PROVIDERS {
+            assert!(
+                logo_keys.iter().any(|key| key == descriptor.icon),
+                "streamdeck/src/render.ts PROVIDER_LOGOS is missing icon '{}'",
+                descriptor.icon
+            );
+        }
+        assert!(
+            logo_keys.iter().any(|key| key == "chatgpt"),
+            "streamdeck/src/render.ts PROVIDER_LOGOS is missing icon 'chatgpt'"
+        );
+
+        let inspector_html = fs::read_to_string(
+            root.join("streamdeck/com.vertopolkalf.codex-minibar.sdPlugin/ui/index.html"),
+        )
+        .expect("read streamdeck inspector index.html");
+        let fallback_block = extract_js_object_block(&inspector_html, "const fallbackProviders");
+        let fallback_keys = top_level_js_object_keys(fallback_block);
+
+        for descriptor in registry::PROVIDERS {
+            assert!(
+                fallback_keys.iter().any(|key| key == descriptor.id),
+                "streamdeck inspector fallbackProviders is missing provider '{}'",
+                descriptor.id
+            );
+        }
+    }
 }

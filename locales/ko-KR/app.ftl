@@ -3118,9 +3118,6 @@ muse-payment-required = Muse Code에 결제 수단이 필요합니다. dev.meta.
 muse-no-subscription = 이 로그인에 활성화된 Muse Code 구독이 없습니다.
 
 add-activation-provider-in-providers-first = 먼저 공급자에서 Codex, Claude 또는 Antigravity를 추가하세요.
-antigravity-third-party-auto-activation-warning = 단독으로 Claude + GPT 주간 할당량의 약 10%를 소모합니다.
-antigravity-third-party-auto-activation-provider-warning = 재설정 시 이 계정의 Claude + GPT 5시간 한도 기간을 시작합니다. 단독으로 Claude + GPT 주간 할당량의 약 10%를 소모합니다.
-antigravity-third-party-auto-activation-off-in-providers = 공급자에서 꺼짐. 단독으로 Claude + GPT 주간 할당량의 약 10%를 소모합니다.
 quota-pool = 할당량 풀
 both = 둘 다
 provider-pool-label = { $provider } · { $pool }

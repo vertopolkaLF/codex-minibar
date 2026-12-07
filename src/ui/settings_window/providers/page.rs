@@ -1110,8 +1110,10 @@ impl SettingsWindow {
                     &[("pool", crate::i18n::tr("claude-gpt-5h").to_owned())],
                 ),
                 Some(
-                    crate::i18n::tr("antigravity-third-party-auto-activation-provider-warning")
-                        .into(),
+                    crate::i18n::tr(
+                        "starts-this-account-s-5-hour-window-when-it-resets-using-its-own",
+                    )
+                    .into(),
                 ),
                 instance.auto_activation_secondary,
                 Capabilities::reason(instance, Capability::AutoActivationSecondary)

@@ -3146,9 +3146,6 @@ muse-payment-required = Muse Code требует способ оплаты. За
 muse-no-subscription = Для этого входа нет активной подписки Muse Code.
 
 add-activation-provider-in-providers-first = Сначала добавьте Codex, Claude или Antigravity в разделе «Провайдеры».
-antigravity-third-party-auto-activation-warning = Сама по себе расходует около 10% недельного лимита Claude + GPT.
-antigravity-third-party-auto-activation-provider-warning = Начинает 5-часовой период Claude + GPT для этого аккаунта после сброса. Сама по себе расходует около 10% недельного лимита Claude + GPT.
-antigravity-third-party-auto-activation-off-in-providers = Выключен в разделе «Провайдеры». Сама по себе расходует около 10% недельного лимита Claude + GPT.
 quota-pool = Пул квоты
 both = Оба
 provider-pool-label = { $provider } · { $pool }

@@ -9,8 +9,8 @@ use super::Host;
 use super::window::SettingsWindow;
 use crate::settings::choice::Choice;
 use crate::settings::{
-    ActivationPool, ActivationTarget, AutoActivationPause, AutoResetLead, ProviderId,
-    ProviderInstance, ScheduledActivation, TimeFormat,
+    ActivationTarget, AutoActivationPause, AutoResetLead, ProviderId, ProviderInstance,
+    ScheduledActivation, TimeFormat,
 };
 use crate::ui::gui::kit::{self, Button, Kit, Row, eid};
 
@@ -269,7 +269,7 @@ impl SettingsWindow {
                                 ("pool", crate::i18n::tr("gemini-5h").to_owned()),
                             ],
                         ),
-                        description,
+                        description.clone(),
                         instance.auto_activation,
                         reason.map(SharedString::from),
                         Self::h(cx, move |this, value: bool, _, cx| {
@@ -280,12 +280,6 @@ impl SettingsWindow {
                     ));
                     let secondary_reason =
                         Capabilities::reason(instance, Capability::AutoActivationSecondary);
-                    let secondary_description =
-                        SharedString::from(crate::i18n::tr(if instance.enabled {
-                            "antigravity-third-party-auto-activation-warning"
-                        } else {
-                            "antigravity-third-party-auto-activation-off-in-providers"
-                        }));
                     automatic.push(kit::toggle_row_with(
                         k,
                         format!("activation-auto-{}-secondary", instance.id),
@@ -296,7 +290,7 @@ impl SettingsWindow {
                                 ("pool", crate::i18n::tr("claude-gpt-5h").to_owned()),
                             ],
                         ),
-                        Some(secondary_description),
+                        description,
                         instance.auto_activation_secondary,
                         secondary_reason.map(SharedString::from),
                         Self::h(cx, move |this, value: bool, _, cx| {
@@ -642,10 +636,7 @@ impl SettingsWindow {
             let supports_secondary = provider_supports_secondary(rule.provider);
             let rule_id = rule.id.clone();
             let target = rule.target;
-            let show_warning = supports_secondary && target.includes(ActivationPool::Secondary);
             let target_key = crate::ui::gui::fx::key(("schedule-target", rule.id.as_str()));
-            let warning_key =
-                crate::ui::gui::fx::key(("schedule-target-warning", rule.id.as_str()));
             let on_select = Self::h(cx, {
                 let rule_id = rule_id.clone();
                 move |this, index: usize, _, cx| {
@@ -670,24 +661,7 @@ impl SettingsWindow {
                         false,
                         on_select,
                     );
-                    let mut group = div().flex().flex_col().child(kit::field(
-                        k,
-                        crate::i18n::tr("quota-pool"),
-                        segmented,
-                    ));
-                    if let Some(warning) = kit::collapsible(k, warning_key, show_warning, |k| {
-                        div()
-                            .pt(px(6.0))
-                            .child(kit::text(
-                                crate::i18n::tr("antigravity-third-party-auto-activation-warning"),
-                                12.0,
-                                k.theme.caution,
-                            ))
-                            .into_any_element()
-                    }) {
-                        group = group.child(warning);
-                    }
-                    group.into_any_element()
+                    kit::field(k, crate::i18n::tr("quota-pool"), segmented)
                 })
             {
                 fields = fields.child(pool_controls);
