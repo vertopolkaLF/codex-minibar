@@ -1080,7 +1080,49 @@ impl SettingsWindow {
                 })
             }),
         )];
-        if descriptor.supports_activation {
+        if descriptor.supports_secondary_activation {
+            rows.push(kit::toggle_row_with(
+                k,
+                format!("provider-{}-auto", provider.id()),
+                crate::i18n::format(
+                    "automatic-activation-pool",
+                    &[("pool", crate::i18n::tr("gemini-5h").to_owned())],
+                ),
+                Some(
+                    crate::i18n::tr(
+                        "starts-this-account-s-5-hour-window-when-it-resets-using-its-own",
+                    )
+                    .into(),
+                ),
+                instance.auto_activation,
+                Capabilities::reason(instance, Capability::AutoActivation).map(SharedString::from),
+                Self::h(cx, move |this, value: bool, _, cx| {
+                    this.edit_instance(cx, provider, move |instance| {
+                        instance.auto_activation = value
+                    })
+                }),
+            ));
+            rows.push(kit::toggle_row_with(
+                k,
+                format!("provider-{}-auto-secondary", provider.id()),
+                crate::i18n::format(
+                    "automatic-activation-pool",
+                    &[("pool", crate::i18n::tr("claude-gpt-5h").to_owned())],
+                ),
+                Some(
+                    crate::i18n::tr("antigravity-third-party-auto-activation-provider-warning")
+                        .into(),
+                ),
+                instance.auto_activation_secondary,
+                Capabilities::reason(instance, Capability::AutoActivationSecondary)
+                    .map(SharedString::from),
+                Self::h(cx, move |this, value: bool, _, cx| {
+                    this.edit_instance(cx, provider, move |instance| {
+                        instance.auto_activation_secondary = value
+                    })
+                }),
+            ));
+        } else if descriptor.supports_activation {
             rows.push(kit::toggle_row_with(
                 k,
                 format!("provider-{}-auto", provider.id()),

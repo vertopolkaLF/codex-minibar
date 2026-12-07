@@ -82,8 +82,8 @@ pub(super) fn read_profile(program: &Path, profile: &Path) -> Result<RateLimits>
     Ok(super::signed_in_as(limits, account))
 }
 
-/// One lock per usage home, so Minibar's reads of a profile take turns.
-fn home_lock(home: &Path) -> Arc<Mutex<()>> {
+/// One lock per usage home, so Minibar's reads and activations of a profile take turns.
+pub(super) fn home_lock(home: &Path) -> Arc<Mutex<()>> {
     static LOCKS: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
     LOCKS
         .lock()
@@ -95,7 +95,7 @@ fn home_lock(home: &Path) -> Arc<Mutex<()>> {
 
 /// T3 Code's usage home for the profile when it has made one, so the two
 /// apps share one copy of agy's state, and otherwise Minibar's own.
-fn usage_home(profile: &Path) -> Result<PathBuf> {
+pub(super) fn usage_home(profile: &Path) -> Result<PathBuf> {
     let t3_code = profile.join(T3_CODE_USAGE_HOME);
     if t3_code.is_dir() {
         return Ok(t3_code);
@@ -113,7 +113,7 @@ fn usage_home(profile: &Path) -> Result<PathBuf> {
 /// profile's current account. The copy replaces the old one in one rename:
 /// T3 Code may be reading the same file, and a retired worker may still be
 /// copying, so each copy is staged under a name of its own.
-fn copy_token(token: &[u8], home: &Path) -> Result<()> {
+pub(super) fn copy_token(token: &[u8], home: &Path) -> Result<()> {
     static STAGED: AtomicU64 = AtomicU64::new(0);
     let folder = home.join(".gemini/antigravity-cli");
     fs::create_dir_all(&folder).context("create the Antigravity usage home")?;
@@ -148,7 +148,7 @@ fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 
 /// Moving `HOME` can hide the system certificates from agy on Linux; T3 Code
 /// names the bundle explicitly unless the user already did.
-fn ca_bundle() -> Option<PathBuf> {
+pub(super) fn ca_bundle() -> Option<PathBuf> {
     if !cfg!(target_os = "linux")
         || std::env::var_os("SSL_CERT_FILE").is_some()
         || std::env::var_os("SSL_CERT_DIR").is_some()

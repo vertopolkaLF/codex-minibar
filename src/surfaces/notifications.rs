@@ -13,7 +13,10 @@ use chrono::{DateTime, Duration, Timelike, Utc};
 
 use crate::providers::registry::{self, MetricDescriptor, MetricSource};
 use crate::quota::limits::RateLimits;
-use crate::{providers::instances::ProviderId, settings::NotificationSettings};
+use crate::{
+    providers::instances::ProviderId,
+    settings::{ActivationPool, NotificationSettings},
+};
 
 /// App User Model ID of the process (taskbar identity of its windows).
 pub const AUMID: &str = "dev.CodexMinibar";
@@ -472,23 +475,49 @@ fn update_available(version: &str, release_url: &str, installable: bool) -> Noti
     notification
 }
 
+fn activation_title(provider: ProviderId, pool: ActivationPool, base: &str) -> String {
+    if registry::descriptor(provider.kind()).supports_secondary_activation {
+        let pool_label = match pool {
+            ActivationPool::Primary => crate::i18n::tr("gemini-5h"),
+            ActivationPool::Secondary => crate::i18n::tr("claude-gpt-5h"),
+        };
+        format!("{pool_label} \u{00b7} {base}")
+    } else {
+        base.to_owned()
+    }
+}
+
 /// Notification after a provider successfully starts a 5-hour limit, with
 /// its quotas when they are known.
-pub fn show_activation_succeeded(provider: ProviderId, limits: Option<&RateLimits>) {
+pub fn show_activation_succeeded(
+    provider: ProviderId,
+    pool: ActivationPool,
+    limits: Option<&RateLimits>,
+) {
     show_activation(
         NotificationKind::Success,
-        crate::i18n::tr("msg-5-hour-limit-started"),
+        &activation_title(provider, pool, crate::i18n::tr("msg-5-hour-limit-started")),
         provider,
+        pool,
         limits,
     );
 }
 
 /// Notification after automatic activation follows a newly reset 5-hour window.
-pub fn show_activation_succeeded_after_reset(provider: ProviderId, limits: &RateLimits) {
+pub fn show_activation_succeeded_after_reset(
+    provider: ProviderId,
+    pool: ActivationPool,
+    limits: &RateLimits,
+) {
     show_activation(
         NotificationKind::Reset,
-        crate::i18n::tr("msg-5-hour-limit-reset-and-activated"),
+        &activation_title(
+            provider,
+            pool,
+            crate::i18n::tr("msg-5-hour-limit-reset-and-activated"),
+        ),
         provider,
+        pool,
         Some(limits),
     );
 }
@@ -497,13 +526,16 @@ fn show_activation(
     kind: NotificationKind,
     title: &str,
     provider: ProviderId,
+    pool: ActivationPool,
     limits: Option<&RateLimits>,
 ) {
     let name = provider.qualified_name();
+    let focus = match pool {
+        ActivationPool::Primary => LimitFocus::Primary,
+        ActivationPool::Secondary => LimitFocus::Secondary,
+    };
     notify(match limits {
-        Some(limits) => {
-            Notification::limit(kind, title, &name, provider, limits, LimitFocus::Primary)
-        }
+        Some(limits) => Notification::limit(kind, title, &name, provider, limits, focus),
         None => Notification::new(kind, title, &name),
     });
 }
@@ -531,6 +563,7 @@ pub(crate) fn play_sound(notification: &Notification) {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct LimitNotificationResult {
     pub primary_reset: bool,
+    pub secondary_reset: bool,
 }
 
 /// Tracks the previous limit snapshot so reset and low-usage notifications
@@ -564,7 +597,7 @@ impl LimitNotificationTracker {
         settings: &NotificationSettings,
         provider: ProviderId,
     ) -> LimitNotificationResult {
-        self.observe_at(limits, settings, provider, Utc::now(), false)
+        self.observe_at(limits, settings, provider, Utc::now(), false, false)
     }
 
     pub fn observe_with_primary_reset_deferred(
@@ -573,7 +606,25 @@ impl LimitNotificationTracker {
         settings: &NotificationSettings,
         provider: ProviderId,
     ) -> LimitNotificationResult {
-        self.observe_at(limits, settings, provider, Utc::now(), true)
+        self.observe_at(limits, settings, provider, Utc::now(), true, false)
+    }
+
+    pub fn observe_with_deferred_resets(
+        &mut self,
+        limits: &RateLimits,
+        settings: &NotificationSettings,
+        provider: ProviderId,
+        defer_primary_reset: bool,
+        defer_secondary_reset: bool,
+    ) -> LimitNotificationResult {
+        self.observe_at(
+            limits,
+            settings,
+            provider,
+            Utc::now(),
+            defer_primary_reset,
+            defer_secondary_reset,
+        )
     }
 
     fn observe_at(
@@ -583,6 +634,7 @@ impl LimitNotificationTracker {
         provider: ProviderId,
         now: DateTime<Utc>,
         defer_primary_reset: bool,
+        defer_secondary_reset: bool,
     ) -> LimitNotificationResult {
         // An incomplete key set can select a healthier sibling's aggregate
         // without a real reset or recovery. Keep the last complete history so
@@ -614,7 +666,13 @@ impl LimitNotificationTracker {
             reset_has_occurred(self.secondary_resets_at, limits.secondary.resets_at, now);
         // Exhausted weekly already blocks auto-activation. A 5h reset toast is
         // equally useless until that weekly quota comes back.
-        let notify_five_hour_reset = can_notify_five_hour_reset(limits);
+        let notify_five_hour_reset = can_notify_five_hour_reset(provider.kind(), limits);
+        let notify_secondary_reset =
+            if registry::descriptor(provider.kind()).supports_secondary_activation {
+                !limits.weekly_exhausted_for(provider.kind(), ActivationPool::Secondary)
+            } else {
+                can_notify_weekly(limits)
+            };
         let name = self
             .name
             .clone()
@@ -644,10 +702,11 @@ impl LimitNotificationTracker {
         }
         // Free plans have no weekly limit. Their single monthly quota may shift
         // while the Codex API refreshes, which must not create a reset toast.
-        if secondary_reset && can_notify_weekly(limits) {
+        if secondary_reset && notify_secondary_reset {
             self.startup_low_usage_secondary = None;
             if let Some(metric) = secondary_metric
                 && settings.limits_changed
+                && !defer_secondary_reset
             {
                 notify(Notification::limit(
                     NotificationKind::Reset,
@@ -704,6 +763,7 @@ impl LimitNotificationTracker {
         self.capture(limits);
         LimitNotificationResult {
             primary_reset: primary_reset && notify_five_hour_reset,
+            secondary_reset: secondary_reset && notify_secondary_reset,
         }
     }
 
@@ -755,8 +815,11 @@ fn can_notify_weekly(limits: &RateLimits) -> bool {
     !limits.is_free_plan()
 }
 
-fn can_notify_five_hour_reset(limits: &RateLimits) -> bool {
-    !limits.weekly_exhausted()
+fn can_notify_five_hour_reset(
+    kind: crate::providers::registry::ProviderKind,
+    limits: &RateLimits,
+) -> bool {
+    !limits.weekly_exhausted_for(kind, ActivationPool::Primary)
 }
 
 /// `Codex 5-hour`, `Codex weekly`, `Kiro Monthly credits`.
@@ -947,23 +1010,30 @@ mod tests {
         tracker.named(name.into());
 
         // An initial failed poll must not prime quota notification history.
-        tracker.observe_at(&failed, &settings, provider, at(14, 8), false);
+        tracker.observe_at(&failed, &settings, provider, at(14, 8), false, false);
         assert!(!tracker.primed);
-        tracker.observe_at(&sample(at(14, 10)), &settings, provider, at(14, 9), false);
+        tracker.observe_at(
+            &sample(at(14, 10)),
+            &settings,
+            provider,
+            at(14, 9),
+            false,
+            false,
+        );
         assert!(delivered_for(name).is_empty());
 
         // Both normal and deferred notification paths must ignore diagnostics.
         for defer in [false, true] {
-            let result = tracker.observe_at(&failed, &settings, provider, at(14, 10), defer);
+            let result = tracker.observe_at(&failed, &settings, provider, at(14, 10), defer, false);
             assert!(!result.primary_reset);
             assert_eq!(tracker.primary_resets_at, Some(at(14, 10)));
         }
         assert!(delivered_for(name).is_empty());
 
         let recovered = sample(at(14, 15));
-        let result = tracker.observe_at(&recovered, &settings, provider, at(14, 11), false);
+        let result = tracker.observe_at(&recovered, &settings, provider, at(14, 11), false, false);
         assert!(result.primary_reset);
-        tracker.observe_at(&recovered, &settings, provider, at(14, 12), false);
+        tracker.observe_at(&recovered, &settings, provider, at(14, 12), false, false);
         let delivered = delivered_for(name);
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].0, NotificationKind::Reset);
@@ -1022,7 +1092,7 @@ mod tests {
         tracker.named(name.into());
         let complete = sample(90, at(14, 15), at(21, 15), false);
         let partial = sample(10, at(14, 16), at(22, 15), true);
-        tracker.observe_at(&partial, &settings, provider, at(14, 8), false);
+        tracker.observe_at(&partial, &settings, provider, at(14, 8), false, false);
         assert!(!tracker.primed);
         tracker.observe_at(
             &sample(50, at(14, 15), at(21, 15), false),
@@ -1030,14 +1100,15 @@ mod tests {
             provider,
             at(14, 9),
             false,
+            false,
         );
-        tracker.observe_at(&complete, &settings, provider, at(14, 10), false);
+        tracker.observe_at(&complete, &settings, provider, at(14, 10), false, false);
         assert_eq!(delivered_for(name).len(), 2);
         for defer in [false, true, false] {
-            tracker.observe_at(&partial, &settings, provider, at(14, 11), defer);
+            tracker.observe_at(&partial, &settings, provider, at(14, 11), defer, false);
             assert_eq!(tracker.primary_resets_at, Some(at(14, 15)));
             assert_eq!(tracker.secondary_resets_at, Some(at(21, 15)));
-            tracker.observe_at(&complete, &settings, provider, at(14, 12), false);
+            tracker.observe_at(&complete, &settings, provider, at(14, 12), false, false);
             assert_eq!(delivered_for(name).len(), 2);
         }
         // Complete samples in genuinely new windows can warn again.
@@ -1047,12 +1118,14 @@ mod tests {
             provider,
             at(22, 9),
             false,
+            false,
         );
         tracker.observe_at(
             &sample(90, at(22, 15), at(28, 15), false),
             &settings,
             provider,
             at(22, 10),
+            false,
             false,
         );
         let delivered = delivered_for(name);
@@ -1141,12 +1214,14 @@ mod tests {
                 provider,
                 at(14, 11),
                 false,
+                false,
             );
             tracker.observe_at(
                 &limits(90, at(21, 12)),
                 &settings,
                 provider,
                 at(14, 12),
+                false,
                 false,
             );
 
@@ -1193,8 +1268,8 @@ mod tests {
             let mut tracker = LimitNotificationTracker::default();
             tracker.named(name.into());
             let provider = ProviderId::primary(kind);
-            tracker.observe_at(&limits(50), &settings, provider, at(14, 12), false);
-            tracker.observe_at(&limits(90), &settings, provider, at(14, 13), false);
+            tracker.observe_at(&limits(50), &settings, provider, at(14, 12), false, false);
+            tracker.observe_at(&limits(90), &settings, provider, at(14, 13), false, false);
 
             let delivered = delivered_for(name);
             assert_eq!(delivered.len(), 1, "{name}");
@@ -1388,12 +1463,14 @@ mod tests {
             ProviderId::primary(crate::providers::registry::ProviderKind::Codex),
             reset - chrono::Duration::hours(5),
             false,
+            false,
         );
         tracker.observe_at(
             &reset_metadata,
             &settings,
             ProviderId::primary(crate::providers::registry::ProviderKind::Codex),
             reset - chrono::Duration::hours(1),
+            false,
             false,
         );
 
@@ -1432,6 +1509,7 @@ mod tests {
             ProviderId::primary(crate::providers::registry::ProviderKind::Codex),
             previous_reset,
             false,
+            false,
         );
         let result = tracker.observe_at(
             &updated,
@@ -1439,12 +1517,14 @@ mod tests {
             ProviderId::primary(crate::providers::registry::ProviderKind::Codex),
             previous_reset,
             true,
+            false,
         );
 
         assert_eq!(
             result,
             LimitNotificationResult {
-                primary_reset: true
+                primary_reset: true,
+                secondary_reset: false,
             }
         );
     }
@@ -1488,6 +1568,7 @@ mod tests {
             ProviderId::primary(crate::providers::registry::ProviderKind::Codex),
             previous_reset,
             false,
+            false,
         );
         let result = tracker.observe_at(
             &updated,
@@ -1495,9 +1576,144 @@ mod tests {
             ProviderId::primary(crate::providers::registry::ProviderKind::Codex),
             previous_reset,
             false,
+            false,
         );
 
         assert_eq!(result, LimitNotificationResult::default());
+    }
+
+    #[test]
+    fn antigravity_pools_gate_five_hour_resets_on_their_own_weekly_limits() {
+        use crate::providers::registry::{
+            ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
+        };
+        use crate::quota::limits::AdditionalLimit;
+
+        let _host = test_host();
+        let previous_reset = Utc.with_ymd_and_hms(2026, 7, 14, 12, 0, 0).unwrap();
+        let next_reset = Utc.with_ymd_and_hms(2026, 7, 14, 17, 0, 0).unwrap();
+        let weekly_reset = Utc.with_ymd_and_hms(2026, 7, 21, 12, 0, 0).unwrap();
+        let provider = ProviderId::primary(ProviderKind::Antigravity);
+        let settings = NotificationSettings {
+            limits_changed: true,
+            low_usage_enabled: false,
+            weekly_low_usage_enabled: false,
+            ..Default::default()
+        };
+
+        let sample = |primary_used,
+                      primary_reset,
+                      secondary_used,
+                      secondary_reset,
+                      gemini_weekly_used,
+                      third_party_weekly_used| RateLimits {
+            primary: LimitWindow {
+                used_percent: Some(primary_used),
+                resets_at: Some(primary_reset),
+                duration_minutes: Some(300),
+            },
+            secondary: LimitWindow {
+                used_percent: Some(secondary_used),
+                resets_at: Some(secondary_reset),
+                duration_minutes: Some(300),
+            },
+            additional_limits: vec![
+                AdditionalLimit {
+                    id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+                    title: "Gemini weekly".into(),
+                    window: secondary(gemini_weekly_used, weekly_reset),
+                },
+                AdditionalLimit {
+                    id: ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID.into(),
+                    title: "Claude + GPT weekly".into(),
+                    window: secondary(third_party_weekly_used, weekly_reset),
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 3p-5h (`secondary`) at 100% must NOT suppress Gemini 5h (`primary`) reset.
+        let mut tracker = LimitNotificationTracker::default();
+        let name = "agy-reset-gating";
+        tracker.named(name.into());
+        tracker.observe_at(
+            &sample(80, previous_reset, 100, previous_reset, 20, 100),
+            &settings,
+            provider,
+            previous_reset,
+            false,
+            false,
+        );
+        let result = tracker.observe_at(
+            &sample(0, next_reset, 0, next_reset, 20, 100),
+            &settings,
+            provider,
+            previous_reset,
+            false,
+            true,
+        );
+        assert_eq!(
+            result,
+            LimitNotificationResult {
+                primary_reset: true,
+                secondary_reset: false,
+            }
+        );
+
+        // Deferred secondary reset returns secondary_reset=true without sending a duplicate toast.
+        let mut deferred_tracker = LimitNotificationTracker::default();
+        let deferred_name = "agy-deferred-secondary";
+        deferred_tracker.named(deferred_name.into());
+        deferred_tracker.observe_at(
+            &sample(20, previous_reset, 80, previous_reset, 20, 20),
+            &settings,
+            provider,
+            previous_reset,
+            false,
+            false,
+        );
+        let result = deferred_tracker.observe_at(
+            &sample(20, previous_reset, 0, next_reset, 20, 20),
+            &settings,
+            provider,
+            previous_reset,
+            false,
+            true,
+        );
+        assert_eq!(
+            result,
+            LimitNotificationResult {
+                primary_reset: false,
+                secondary_reset: true,
+            }
+        );
+        assert!(delivered_for(deferred_name).is_empty());
+
+        // Exhausted antigravity-gemini-weekly suppresses Gemini 5h reset.
+        let mut exhausted_tracker = LimitNotificationTracker::default();
+        exhausted_tracker.observe_at(
+            &sample(80, previous_reset, 20, previous_reset, 100, 10),
+            &settings,
+            provider,
+            previous_reset,
+            false,
+            false,
+        );
+        let result = exhausted_tracker.observe_at(
+            &sample(0, next_reset, 0, next_reset, 100, 10),
+            &settings,
+            provider,
+            previous_reset,
+            false,
+            false,
+        );
+        assert_eq!(
+            result,
+            LimitNotificationResult {
+                primary_reset: false,
+                secondary_reset: true,
+            }
+        );
     }
 }
 

@@ -45,6 +45,12 @@ pub fn antigravity_usage_homes() -> Result<PathBuf> {
     Ok(data_local_dir()?.join("antigravity-usage"))
 }
 
+/// Empty working folder for headless `agy -p` activation runs so `agy` never
+/// picks up workspace files or profile directories as project context.
+pub fn antigravity_activation_workspace() -> Result<PathBuf> {
+    Ok(data_local_dir()?.join("antigravity-activation"))
+}
+
 pub fn settings() -> Result<PathBuf> {
     Ok(config_dir()?.join("settings.toml"))
 }

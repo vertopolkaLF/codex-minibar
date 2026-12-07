@@ -627,7 +627,7 @@ start-a-5-hour-session-at-a-set-time = Начинать 5-часовую сес�
 time = Время
 
 # src/ui/settings_window/activation.rs
-turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = Сначала включите Codex или Claude в разделе «Провайдеры» с авторизацией из папки конфигурации.
+turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = Сначала включите Codex, Claude или Antigravity в разделе «Провайдеры».
 
 # src/ui/settings_window/activation.rs
 no-quiet-periods-yet = Тихих периодов пока нет.
@@ -1263,7 +1263,7 @@ setup-could-not-be-saved = Не удалось сохранить настрой
 detected = Обнаружен
 
 # src/ui/settings_window/onboarding.rs
-starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = Начинает новую сессию Codex или Claude, как только доступен лимит, не дожидаясь первого запроса.
+starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = Начинает новую сессию Codex, Claude или Antigravity (Gemini), как только доступен лимит, не дожидаясь первого запроса.
 
 # src/ui/settings_window/onboarding.rs
 collect-usage-data = Собирать данные использования
@@ -3144,3 +3144,12 @@ muse-device-login-required = Muse Code требует входа с устрой
 muse-keychain-unavailable = Не удалось прочитать токен Muse Code из системного хранилища учётных данных.
 muse-payment-required = Muse Code требует способ оплаты. Завершите настройку оплаты на dev.meta.ai.
 muse-no-subscription = Для этого входа нет активной подписки Muse Code.
+
+add-activation-provider-in-providers-first = Сначала добавьте Codex, Claude или Antigravity в разделе «Провайдеры».
+antigravity-third-party-auto-activation-warning = Сама по себе расходует около 10% недельного лимита Claude + GPT.
+antigravity-third-party-auto-activation-provider-warning = Начинает 5-часовой период Claude + GPT для этого аккаунта после сброса. Сама по себе расходует около 10% недельного лимита Claude + GPT.
+antigravity-third-party-auto-activation-off-in-providers = Выключен в разделе «Провайдеры». Сама по себе расходует около 10% недельного лимита Claude + GPT.
+quota-pool = Пул квоты
+both = Оба
+provider-pool-label = { $provider } · { $pool }
+automatic-activation-pool = Автоматическая активация · { $pool }

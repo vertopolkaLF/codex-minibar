@@ -392,6 +392,9 @@ updated = { "" }
 # English source:
 # refresh-last-updated-relative = Refresh | Last updated { $relative }
 refresh-last-updated-relative = { "" }
+
+# English source:
+# refresh-provider = Refresh { $provider }
 refresh-provider = { "" }
 
 # English source:
@@ -855,7 +858,7 @@ start-a-5-hour-session-at-a-set-time = { "" }
 time = { "" }
 
 # English source:
-# turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = Turn on Codex or Claude in Providers first, with a config folder login.
+# turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = Turn on Codex, Claude, or Antigravity in Providers first.
 turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = { "" }
 
 # English source:
@@ -1373,7 +1376,13 @@ use-two-columns = { "" }
 # English source:
 # several-accounts-of-one-provider = Several accounts of one provider
 several-accounts-of-one-provider = { "" }
+
+# English source:
+# follow-t3-code-accounts = Add T3 Code accounts automatically
 follow-t3-code-accounts = { "" }
+
+# English source:
+# follow-t3-code-accounts-description = Each Antigravity account you sign in to in T3 Code gets its own instance here, named as in T3 Code.
 follow-t3-code-accounts-description = { "" }
 
 # English source:
@@ -1849,7 +1858,7 @@ setup-could-not-be-saved = { "" }
 detected = { "" }
 
 # English source:
-# starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = Starts a new Codex or Claude session as soon as a window is available, instead of waiting for your first request.
+# starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = Starts a new Codex, Claude, or Antigravity (Gemini) session as soon as a window is available, instead of waiting for your first request.
 starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = { "" }
 
 # English source:
@@ -2725,6 +2734,10 @@ reads-supergrok-subscription-credits-from-your-existing-official = { "" }
 reads-command-code-5h-weekly-and-monthly-credits-from-your-existin = { "" }
 
 # English source:
+# reads-workbuddy-token-history-from-your-local-workbuddy-transcripts = Reads token history from your local WorkBuddy session transcripts.
+reads-workbuddy-token-history-from-your-local-workbuddy-transcripts = { "" }
+
+# English source:
 # fetches-kiro-s-live-monthly-credits-with-its-shared-sign-in-recog = Fetches Kiro's live monthly credits with its shared sign-in; recognizes IDE, Crew, and CLI installs.
 fetches-kiro-s-live-monthly-credits-with-its-shared-sign-in-recog = { "" }
 
@@ -2752,14 +2765,20 @@ cursor-app = { "" }
 # antigravity-app = Antigravity app
 antigravity-app = { "" }
 
+# English source:
 # antigravity-profile-folder = Antigravity profile folder
 antigravity-profile-folder = { "" }
 
+# English source:
 # antigravity-default-profile = Leave blank to use the default agy sign-in, or select the GEMINI_HOME of a signed-in profile.
 antigravity-default-profile = { "" }
 
+# English source:
 # antigravity-isolated-profile = Select a signed-in T3 Code profile, or set GEMINI_HOME to this folder and run agy acp --login in SSH mode.
 antigravity-isolated-profile = { "" }
+
+# English source:
+# antigravity-renewal-failed = Antigravity profile session expired and agy could not renew it; open this account in T3 Code or run agy acp with this profile
 antigravity-renewal-failed = { "" }
 
 # English source:
@@ -4031,10 +4050,25 @@ taskbar-show-pace = { "" }
 # English source:
 # taskbar-show-pace-description = A mark where usage would be right now at an even burn.
 taskbar-show-pace-description = { "" }
+
+# English source:
+# taskbar-all-accounts = Combine all accounts
 taskbar-all-accounts = { "" }
+
+# English source:
+# taskbar-all-accounts-description = Shows the total of every enabled account of this provider: the average left and how many still have quota. The popup lists each account.
 taskbar-all-accounts-description = { "" }
+
+# English source:
+# taskbar-all-accounts-title = { $provider } · all accounts
 taskbar-all-accounts-title = { "" }
+
+# English source:
+# taskbar-accounts-free = Accounts with quota: { $free } of { $total }
 taskbar-accounts-free = { "" }
+
+# English source:
+# taskbar-accounts-next = Next one back in { $time } · { $clock }
 taskbar-accounts-next = { "" }
 
 # English source:
@@ -4300,10 +4334,16 @@ time-late = { "" }
 # English source:
 # popup-floating = Floating panel
 popup-floating = { "" }
+
+# English source:
 # linux-popup-keep-open = Keep open
 linux-popup-keep-open = { "" }
+
+# English source:
 # linux-popup-keep-open-description = Keep the popup open when switching apps. On Wayland, right-click the panel header and choose Always on Top in your desktop's window menu, if available.
 linux-popup-keep-open-description = { "" }
+
+# English source:
 # linux-popup-unpin = Unpin panel
 linux-popup-unpin = { "" }
 
@@ -4446,6 +4486,8 @@ banked-reset-applied = { "" }
 # English source:
 # claude-other-account-needs-cli = Extra Claude accounts need the Claude Code CLI. The Claude app's built-in copy only serves the app's own account.
 claude-other-account-needs-cli = { "" }
+
+# English source:
 # linux-no-tray-title = No system tray found
 linux-no-tray-title = { "" }
 
@@ -4553,64 +4595,182 @@ linux-reads-subscription-quota-from-your-existing-official-agy-windows = { "" }
 # linux-folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = Folder with the agy executable. Leave empty to find it automatically.
 linux-folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = { "" }
 
-linux-folder-with-grok-cli = Folder with the grok executable. Leave empty to find it automatically.
-linux-folder-with-command-code-cli = Folder with command-code or cmd. Leave empty to find it automatically.
+# English source:
+# linux-folder-with-grok-cli = Folder with the grok executable. Leave empty to find it automatically.
+linux-folder-with-grok-cli = { "" }
 
-usage-currency = Usage currency
-usage-currency-description = Display usage costs at the latest available rate, including historical usage.
-currency-unavailable = Rate unavailable; showing USD
-currency-cached = Cached rate
-currency-latest = Latest rate
-currency-usd = Usage currency: USD
-currency-daily-cost = Daily cost in the selected currency
-currency-cost-by-model = Cost by model
-no-matching-currencies = No matching currencies
-currency-symbol = Currency symbol
-currency-symbol-description = Shown exactly as typed, spaces included. Leave empty for the default.
-currency-symbol-position = Symbol position
-currency-symbol-before = Before amount
-currency-symbol-after = After amount
-currency-source = Rates by Exchange Rate API
-reads-workbuddy-token-history-from-your-local-workbuddy-transcripts = { "" }
+# English source:
+# linux-folder-with-command-code-cli = Folder with command-code or cmd. Leave empty to find it automatically.
+linux-folder-with-command-code-cli = { "" }
 
-# Daily hours
+# English source:
+# usage-currency = Usage currency
+usage-currency = { "" }
+
+# English source:
+# usage-currency-description = Display usage costs at the latest available rate, including historical usage.
+usage-currency-description = { "" }
+
+# English source:
+# currency-unavailable = Rate unavailable; showing USD
+currency-unavailable = { "" }
+
+# English source:
+# currency-cached = Cached rate
+currency-cached = { "" }
+
+# English source:
+# currency-latest = Latest rate
+currency-latest = { "" }
+
+# English source:
+# currency-usd = Usage currency: USD
+currency-usd = { "" }
+
+# English source:
+# currency-daily-cost = Daily cost in the selected currency
+currency-daily-cost = { "" }
+
+# English source:
+# currency-cost-by-model = Cost by model
+currency-cost-by-model = { "" }
+
+# English source:
+# no-matching-currencies = No matching currencies
+no-matching-currencies = { "" }
+
+# English source:
+# currency-symbol = Currency symbol
+currency-symbol = { "" }
+
+# English source:
+# currency-symbol-description = Shown exactly as typed, spaces included. Leave empty for the default.
+currency-symbol-description = { "" }
+
+# English source:
+# currency-symbol-position = Symbol position
+currency-symbol-position = { "" }
+
+# English source:
+# currency-symbol-before = Before amount
+currency-symbol-before = { "" }
+
+# English source:
+# currency-symbol-after = After amount
+currency-symbol-after = { "" }
+
+# English source:
+# currency-source = Rates by Exchange Rate API
+currency-source = { "" }
+
+# English source:
+# freebuff-daily-hours = Daily hours
 freebuff-daily-hours = { "" }
-# Wallet
+
+# English source:
+# freebuff-wallet = Wallet
 freebuff-wallet = { "" }
-# Freebuff CLI folder
+
+# English source:
+# freebuff-cli-folder = Freebuff CLI folder
 freebuff-cli-folder = { "" }
-# Folder containing the Freebuff launcher. Leave blank to find it automatically.
+
+# English source:
+# freebuff-cli-folder-description = Folder containing the Freebuff launcher. Leave blank to find it automatically.
 freebuff-cli-folder-description = { "" }
-# Found a Freebuff sign-in on this device.
+
+# English source:
+# freebuff-sign-in-found = Found a Freebuff sign-in on this device.
 freebuff-sign-in-found = { "" }
-# Open Freebuff and sign in.
+
+# English source:
+# freebuff-sign-in-required = Open Freebuff and sign in.
 freebuff-sign-in-required = { "" }
-# Reads daily hours and the wallet balance from your Freebuff account.
+
+# English source:
+# freebuff-runtime-description = Reads daily hours and the wallet balance from your Freebuff account.
 freebuff-runtime-description = { "" }
-# Freebuff rejected your sign-in. Sign in again in Freebuff.
+
+# English source:
+# freebuff-sign-in-rejected = Freebuff rejected your sign-in. Sign in again in Freebuff.
 freebuff-sign-in-rejected = { "" }
-# The Freebuff token could not be read from your system credential store.
+
+# English source:
+# freebuff-keychain-unavailable = The Freebuff token could not be read from your system credential store.
 freebuff-keychain-unavailable = { "" }
-# Freebuff did not report a quota for this account.
+
+# English source:
+# freebuff-quota-unavailable = Freebuff did not report a quota for this account.
 freebuff-quota-unavailable = { "" }
 
-# Muse Code CLI folder
+# English source:
+# muse-cli-folder = Muse Code CLI folder
 muse-cli-folder = { "" }
-# Folder containing the muse launcher. Leave blank to find it automatically.
+
+# English source:
+# muse-cli-folder-description = Folder containing the muse launcher. Leave blank to find it automatically.
 muse-cli-folder-description = { "" }
-# Found a Muse Code sign-in on this device.
+
+# English source:
+# muse-sign-in-found = Found a Muse Code sign-in on this device.
 muse-sign-in-found = { "" }
-# Run `muse login` to sign in to Muse Code.
+
+# English source:
+# muse-sign-in-required = Run `muse login` to sign in to Muse Code.
 muse-sign-in-required = { "" }
-# Reads your Muse Code plan, 5-hour and weekly usage, and token history from your Muse Code CLI sign-in.
+
+# English source:
+# muse-runtime-description = Reads your Muse Code plan, 5-hour and weekly usage, and token history from your Muse Code CLI sign-in.
 muse-runtime-description = { "" }
-# Muse Code rejected your sign-in. Run `muse login` again.
+
+# English source:
+# muse-sign-in-rejected = Muse Code rejected your sign-in. Run `muse login` again.
 muse-sign-in-rejected = { "" }
-# Muse Code needs a device sign-in. Run `muse login` again.
+
+# English source:
+# muse-device-login-required = Muse Code needs a device sign-in. Run `muse login` again.
 muse-device-login-required = { "" }
-# The Muse Code token could not be read from your system credential store.
+
+# English source:
+# muse-keychain-unavailable = The Muse Code token could not be read from your system credential store.
 muse-keychain-unavailable = { "" }
-# Muse Code needs a payment method. Finish billing at dev.meta.ai.
+
+# English source:
+# muse-payment-required = Muse Code needs a payment method. Finish billing at dev.meta.ai.
 muse-payment-required = { "" }
-# No Muse Code subscription is active for this sign-in.
+
+# English source:
+# muse-no-subscription = No Muse Code subscription is active for this sign-in.
 muse-no-subscription = { "" }
+
+# English source:
+# add-activation-provider-in-providers-first = Add Codex, Claude, or Antigravity in Providers first.
+add-activation-provider-in-providers-first = { "" }
+
+# English source:
+# antigravity-third-party-auto-activation-warning = Uses roughly 10% of your weekly Claude + GPT quota on its own.
+antigravity-third-party-auto-activation-warning = { "" }
+
+# English source:
+# antigravity-third-party-auto-activation-provider-warning = Starts this account's Claude + GPT 5-hour window when it resets. Uses roughly 10% of your weekly Claude + GPT quota on its own.
+antigravity-third-party-auto-activation-provider-warning = { "" }
+
+# English source:
+# antigravity-third-party-auto-activation-off-in-providers = Off in Providers. Uses roughly 10% of your weekly Claude + GPT quota on its own.
+antigravity-third-party-auto-activation-off-in-providers = { "" }
+
+# English source:
+# quota-pool = Quota pool
+quota-pool = { "" }
+
+# English source:
+# both = Both
+both = { "" }
+
+# English source:
+# provider-pool-label = { $provider } · { $pool }
+provider-pool-label = { "" }
+
+# English source:
+# automatic-activation-pool = Automatic activation · { $pool }
+automatic-activation-pool = { "" }

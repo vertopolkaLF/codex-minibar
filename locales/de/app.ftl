@@ -626,7 +626,7 @@ start-a-5-hour-session-at-a-set-time = Beginnen Sie eine 5-stündige Sitzung zu 
 time = Uhrzeit
 
 # src/ui/settings_window/activation.rs
-turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = Aktivieren Sie zunächst Codex oder Claude in den Anbietern mit einer Anmeldung im Konfigurationsordner.
+turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = Aktivieren Sie zunächst Codex, Claude oder Antigravity unter „Anbieter“.
 
 # src/ui/settings_window/activation.rs
 no-quiet-periods-yet = Noch keine Ruhezeiten.
@@ -1245,7 +1245,7 @@ setup-could-not-be-saved = Setup konnte nicht gespeichert werden
 detected = Erkannt
 
 # src/ui/settings_window/onboarding.rs
-starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = Startet eine neue Codex- oder Claude-Sitzung, sobald ein Nutzungskontingent verfügbar ist, ohne auf die erste Anfrage zu warten.
+starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = Startet eine neue Codex-, Claude- oder Antigravity (Gemini)-Sitzung, sobald ein Nutzungskontingent verfügbar ist, ohne auf die erste Anfrage zu warten.
 
 # src/ui/settings_window/onboarding.rs
 collect-usage-data = Sammeln Sie Nutzungsdaten
@@ -3138,3 +3138,12 @@ muse-device-login-required = Muse Code benötigt eine Geräteanmeldung. Führe `
 muse-keychain-unavailable = Das Muse Code-Token konnte nicht aus dem Anmeldeinformationsspeicher des Systems gelesen werden.
 muse-payment-required = Muse Code benötigt eine Zahlungsmethode. Schließe die Abrechnung auf dev.meta.ai ab.
 muse-no-subscription = Für diese Anmeldung ist kein Muse Code-Abo aktiv.
+
+add-activation-provider-in-providers-first = Fügen Sie zuerst Codex, Claude oder Antigravity unter „Anbieter“ hinzu.
+antigravity-third-party-auto-activation-warning = Verbraucht allein etwa 10 % Ihres wöchentlichen Kontingents für Claude + GPT.
+antigravity-third-party-auto-activation-provider-warning = Startet nach dem Reset das 5-Stunden-Kontingent für Claude + GPT dieses Kontos. Verbraucht allein etwa 10 % Ihres wöchentlichen Kontingents für Claude + GPT.
+antigravity-third-party-auto-activation-off-in-providers = Aus bei Anbietern. Verbraucht allein etwa 10 % Ihres wöchentlichen Kontingents für Claude + GPT.
+quota-pool = Kontingentpool
+both = Beide
+provider-pool-label = { $provider } · { $pool }
+automatic-activation-pool = Automatische Aktivierung · { $pool }

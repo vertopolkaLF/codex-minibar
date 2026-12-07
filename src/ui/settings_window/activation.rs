@@ -9,10 +9,24 @@ use super::Host;
 use super::window::SettingsWindow;
 use crate::settings::choice::Choice;
 use crate::settings::{
-    AutoActivationPause, AutoResetLead, ProviderId, ProviderInstance, ScheduledActivation,
-    TimeFormat,
+    ActivationPool, ActivationTarget, AutoActivationPause, AutoResetLead, ProviderId,
+    ProviderInstance, ScheduledActivation, TimeFormat,
 };
 use crate::ui::gui::kit::{self, Button, Kit, Row, eid};
+
+fn provider_supports_secondary(provider: Option<ProviderId>) -> bool {
+    provider.is_some_and(|provider| {
+        crate::providers::registry::descriptor(provider.kind()).supports_secondary_activation
+    })
+}
+
+fn activation_target_label(target: ActivationTarget) -> &'static str {
+    match target {
+        ActivationTarget::Primary => crate::i18n::tr("gemini-5h"),
+        ActivationTarget::Secondary => crate::i18n::tr("claude-gpt-5h"),
+        ActivationTarget::Both => crate::i18n::tr("both"),
+    }
+}
 
 fn weekday_labels() -> [&'static str; 7] {
     [
@@ -131,6 +145,7 @@ struct RuleView {
     id: String,
     enabled: bool,
     provider: Option<ProviderId>,
+    target: ActivationTarget,
     weekdays: Vec<u8>,
     times: Vec<(&'static str, u16)>,
     summary: String,
@@ -232,29 +247,79 @@ impl SettingsWindow {
         if candidates.is_empty() {
             rows.push(kit::caption(
                 k,
-                crate::i18n::tr("add-codex-or-claude-in-providers-first"),
+                crate::i18n::tr("add-activation-provider-in-providers-first"),
             ));
         } else {
             let mut automatic = Vec::new();
             for instance in candidates {
                 use crate::providers::instances::{Capabilities, Capability};
                 let provider = instance.provider_id();
+                let descriptor = crate::providers::registry::descriptor(instance.driver);
                 let reason = Capabilities::reason(instance, Capability::AutoActivation);
                 let description = (!instance.enabled)
                     .then(|| SharedString::from(crate::i18n::tr("off-in-providers")));
-                automatic.push(kit::toggle_row_with(
-                    k,
-                    format!("activation-auto-{}", instance.id),
-                    provider.qualified_name(),
-                    description,
-                    instance.auto_activation,
-                    reason.map(SharedString::from),
-                    Self::h(cx, move |this, value: bool, _, cx| {
-                        this.edit_instance(cx, provider, move |instance| {
-                            instance.auto_activation = value
-                        })
-                    }),
-                ));
+                if descriptor.supports_secondary_activation {
+                    automatic.push(kit::toggle_row_with(
+                        k,
+                        format!("activation-auto-{}", instance.id),
+                        crate::i18n::format(
+                            "provider-pool-label",
+                            &[
+                                ("provider", provider.qualified_name()),
+                                ("pool", crate::i18n::tr("gemini-5h").to_owned()),
+                            ],
+                        ),
+                        description,
+                        instance.auto_activation,
+                        reason.map(SharedString::from),
+                        Self::h(cx, move |this, value: bool, _, cx| {
+                            this.edit_instance(cx, provider, move |instance| {
+                                instance.auto_activation = value
+                            })
+                        }),
+                    ));
+                    let secondary_reason =
+                        Capabilities::reason(instance, Capability::AutoActivationSecondary);
+                    let secondary_description =
+                        SharedString::from(crate::i18n::tr(if instance.enabled {
+                            "antigravity-third-party-auto-activation-warning"
+                        } else {
+                            "antigravity-third-party-auto-activation-off-in-providers"
+                        }));
+                    automatic.push(kit::toggle_row_with(
+                        k,
+                        format!("activation-auto-{}-secondary", instance.id),
+                        crate::i18n::format(
+                            "provider-pool-label",
+                            &[
+                                ("provider", provider.qualified_name()),
+                                ("pool", crate::i18n::tr("claude-gpt-5h").to_owned()),
+                            ],
+                        ),
+                        Some(secondary_description),
+                        instance.auto_activation_secondary,
+                        secondary_reason.map(SharedString::from),
+                        Self::h(cx, move |this, value: bool, _, cx| {
+                            this.edit_instance(cx, provider, move |instance| {
+                                instance.auto_activation_secondary = value
+                            })
+                        }),
+                    ));
+                } else {
+                    automatic.push(kit::toggle_row_with(
+                        k,
+                        format!("activation-auto-{}", instance.id),
+                        provider.qualified_name(),
+                        description,
+                        instance.auto_activation,
+                        reason.map(SharedString::from),
+                        Self::h(cx, move |this, value: bool, _, cx| {
+                            this.edit_instance(cx, provider, move |instance| {
+                                instance.auto_activation = value
+                            })
+                        }),
+                    ));
+                }
             }
             rows.push(kit::card(k, automatic));
         }
@@ -303,6 +368,7 @@ impl SettingsWindow {
                     id: pause.id.clone(),
                     enabled: pause.enabled,
                     provider: pause.provider(),
+                    target: ActivationTarget::Primary,
                     weekdays: pause.weekdays.clone(),
                     times: vec![
                         (crate::i18n::tr("from"), pause.start_time_minutes),
@@ -340,17 +406,25 @@ impl SettingsWindow {
             .settings
             .scheduled_activations
             .iter()
-            .map(|schedule| RuleView {
-                id: schedule.id.clone(),
-                enabled: schedule.enabled,
-                provider: schedule.provider(),
-                weekdays: schedule.weekdays.clone(),
-                times: vec![(crate::i18n::tr("time"), schedule.time_minutes)],
-                summary: format!(
+            .map(|schedule| {
+                let mut summary = format!(
                     "{} · {}",
                     weekdays_summary(&schedule.weekdays),
                     time_label(time_format, schedule.time_minutes)
-                ),
+                );
+                if provider_supports_secondary(schedule.provider()) {
+                    summary.push_str(" · ");
+                    summary.push_str(activation_target_label(schedule.target));
+                }
+                RuleView {
+                    id: schedule.id.clone(),
+                    enabled: schedule.enabled,
+                    provider: schedule.provider(),
+                    target: schedule.target,
+                    weekdays: schedule.weekdays.clone(),
+                    times: vec![(crate::i18n::tr("time"), schedule.time_minutes)],
+                    summary,
+                }
             })
             .collect::<Vec<_>>();
         rows.extend(self.rule_cards(
@@ -362,6 +436,34 @@ impl SettingsWindow {
             time_format,
         ));
         rows
+    }
+
+    fn edit_schedule_target(
+        &mut self,
+        cx: &mut Context<Self>,
+        id: String,
+        target: ActivationTarget,
+    ) {
+        let changed = self
+            .settings
+            .scheduled_activations
+            .iter()
+            .find(|rule| rule.id == id)
+            .is_some_and(|rule| {
+                provider_supports_secondary(rule.provider()) && rule.target != target
+            });
+        if changed {
+            self.edit(cx, move |settings| {
+                if let Some(rule) = settings
+                    .scheduled_activations
+                    .iter_mut()
+                    .find(|rule| rule.id == id)
+                    && provider_supports_secondary(rule.provider())
+                {
+                    rule.target = target;
+                }
+            });
+        }
     }
 
     fn edit_rule(
@@ -536,6 +638,61 @@ impl SettingsWindow {
                 ),
             ));
         }
+        if list == RuleList::Schedule {
+            let supports_secondary = provider_supports_secondary(rule.provider);
+            let rule_id = rule.id.clone();
+            let target = rule.target;
+            let show_warning = supports_secondary && target.includes(ActivationPool::Secondary);
+            let target_key = crate::ui::gui::fx::key(("schedule-target", rule.id.as_str()));
+            let warning_key =
+                crate::ui::gui::fx::key(("schedule-target-warning", rule.id.as_str()));
+            let on_select = Self::h(cx, {
+                let rule_id = rule_id.clone();
+                move |this, index: usize, _, cx| {
+                    this.edit_schedule_target(
+                        cx,
+                        rule_id.clone(),
+                        ActivationTarget::from_index(index),
+                    );
+                }
+            });
+            if let Some(pool_controls) =
+                kit::collapsible(k, target_key, supports_secondary, move |k| {
+                    let segmented = kit::segmented(
+                        k,
+                        format!("schedule-{rule_id}-target"),
+                        &[
+                            crate::i18n::tr("gemini-5h"),
+                            crate::i18n::tr("claude-gpt-5h"),
+                            crate::i18n::tr("both"),
+                        ],
+                        target.index(),
+                        false,
+                        on_select,
+                    );
+                    let mut group = div().flex().flex_col().child(kit::field(
+                        k,
+                        crate::i18n::tr("quota-pool"),
+                        segmented,
+                    ));
+                    if let Some(warning) = kit::collapsible(k, warning_key, show_warning, |k| {
+                        div()
+                            .pt(px(6.0))
+                            .child(kit::text(
+                                crate::i18n::tr("antigravity-third-party-auto-activation-warning"),
+                                12.0,
+                                k.theme.caution,
+                            ))
+                            .into_any_element()
+                    }) {
+                        group = group.child(warning);
+                    }
+                    group.into_any_element()
+                })
+            {
+                fields = fields.child(pool_controls);
+            }
+        }
         let pause = list == RuleList::Pause;
         let mut time_row = div().flex().gap(px(16.0)).flex_wrap();
         if pause {
@@ -708,6 +865,11 @@ fn apply_rule(
             );
             if let Some(provider) = provider {
                 rule.provider_id = provider.id().into();
+                if !crate::providers::registry::descriptor(provider.kind())
+                    .supports_secondary_activation
+                {
+                    rule.target = ActivationTarget::Primary;
+                }
             }
             rule.time_minutes = times[0];
             rule.weekday = *rule.weekdays.first().unwrap_or(&0);
@@ -771,5 +933,39 @@ mod tests {
         assert_eq!(time_label(TimeFormat::Hour12, 0), "12:00 AM");
         assert_eq!(time_label(TimeFormat::Hour12, 13 * 60 + 5), "1:05 PM");
         assert_eq!(time_label(TimeFormat::Hour24, 13 * 60 + 5), "13:05");
+    }
+
+    #[test]
+    fn switching_schedule_provider_to_single_pool_resets_target_to_primary() {
+        use crate::providers::registry::ProviderKind;
+
+        let mut settings = crate::settings::Settings::default();
+        settings.instances.iter_mut().for_each(|instance| {
+            instance.enabled = true;
+        });
+        crate::providers::instances::publish(&settings.instances);
+
+        let mut schedule = ScheduledActivation::new(ProviderId::primary(ProviderKind::Antigravity));
+        schedule.target = ActivationTarget::Both;
+        let id = schedule.id.clone();
+        settings.scheduled_activations.push(schedule);
+
+        let codex = ProviderId::primary(ProviderKind::Codex);
+        let changed = apply_rule(
+            &mut settings,
+            RuleList::Schedule,
+            &id,
+            &move |provider, _, _, _| {
+                let changed = *provider != Some(codex);
+                *provider = Some(codex);
+                changed
+            },
+        );
+        assert!(changed);
+        assert_eq!(settings.scheduled_activations[0].provider_id, "codex");
+        assert_eq!(
+            settings.scheduled_activations[0].target,
+            ActivationTarget::Primary
+        );
     }
 }

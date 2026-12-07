@@ -25,7 +25,7 @@ use crate::{
     providers::registry::ProviderKind,
     providers::worker::{UsageAction, UsageClearReply, WorkerCommand, WorkerEvent},
     quota::limits::{ProviderLimits, RateLimits},
-    settings::{NotificationSettings, Settings, TimeFormat, TrayWidget},
+    settings::{ActivationPool, NotificationSettings, Settings, TimeFormat, TrayWidget},
     surfaces::notifications::{self, LimitNotificationTracker},
     surfaces::tray::{MenuCommand, TrayManager},
     ui::popup::{self, Origin},
@@ -36,6 +36,24 @@ use crate::{
     },
     update::UpdatePhase,
 };
+
+fn activation_provider_label(provider: ProviderId, pool: ActivationPool) -> String {
+    if crate::providers::registry::descriptor(provider.kind()).supports_secondary_activation {
+        let pool_label = match pool {
+            ActivationPool::Primary => crate::i18n::tr("gemini-5h"),
+            ActivationPool::Secondary => crate::i18n::tr("claude-gpt-5h"),
+        };
+        crate::i18n::format(
+            "provider-pool-label",
+            &[
+                ("provider", provider.qualified_name()),
+                ("pool", pool_label.to_owned()),
+            ],
+        )
+    } else {
+        provider.qualified_name()
+    }
+}
 
 /// Rejects queued output from a worker that was replaced, and from instances
 /// that were disabled or removed since the event was sent.
@@ -315,7 +333,7 @@ struct Bridge {
     /// Credential revision each tracker was primed with. A tracker primed
     /// on one login must not compare its reset time with another's.
     notified_revisions: HashMap<String, u64>,
-    pending_auto_activation_successes: HashSet<ProviderId>,
+    pending_auto_activation_successes: HashSet<(ProviderId, ActivationPool)>,
     forced_reset_notified_ids: HashSet<String>,
     incident_notified_ids: HashSet<String>,
     usage_clear_generation: u64,
@@ -588,6 +606,9 @@ impl Bridge {
         for (provider, commands) in state.worker_commands() {
             let _ = commands.send(WorkerCommand::SetAutomaticActivation(
                 crate::providers::automatic_activation(provider, &settings),
+            ));
+            let _ = commands.send(WorkerCommand::SetAutomaticActivationSecondary(
+                crate::providers::automatic_activation_secondary(provider, &settings),
             ));
             let _ = commands.send(WorkerCommand::SetScheduledActivations(
                 crate::providers::schedules_for(provider, &settings),
@@ -996,43 +1017,47 @@ impl Bridge {
                 }
                 return;
             }
-            WorkerEvent::ActivationStarted => {
-                crate::platform::logger::info(format!("{name} activation started"));
+            WorkerEvent::ActivationStarted(pool) => {
+                crate::platform::logger::info(format!(
+                    "{} activation started",
+                    activation_provider_label(provider, pool)
+                ));
                 return;
             }
-            WorkerEvent::ActivationSucceeded => {
-                crate::platform::logger::info(format!("{name} activation succeeded"));
+            WorkerEvent::ActivationSucceeded(pool) => {
+                let label = activation_provider_label(provider, pool);
+                crate::platform::logger::info(format!("{label} activation succeeded"));
                 self.ui.last_activation = crate::i18n::format(
                     "succeeded-at",
-                    &[
-                        ("v0", provider.qualified_name().to_string()),
-                        ("v1", format_activation_at(Utc::now())),
-                    ],
+                    &[("v0", label), ("v1", format_activation_at(Utc::now()))],
                 );
                 let settings = &self.ui.settings;
                 let combine_activation_notification =
-                    crate::providers::automatic_activation(provider, settings)
+                    crate::providers::automatic_activation_for(provider, pool, settings)
                         && settings.notifications.limits_changed
                         && settings.notifications.activation_success;
                 if combine_activation_notification {
-                    self.pending_auto_activation_successes.insert(provider);
+                    self.pending_auto_activation_successes
+                        .insert((provider, pool));
                 } else if settings.notifications.activation_success {
-                    notifications::show_activation_succeeded(provider, None);
+                    notifications::show_activation_succeeded(provider, pool, None);
                 }
             }
-            WorkerEvent::ActivationFailed(error) => {
-                self.pending_auto_activation_successes.remove(&provider);
-                crate::platform::logger::info(format!("{name} activation failed: {error}"));
+            WorkerEvent::ActivationFailed(pool, error) => {
+                self.pending_auto_activation_successes
+                    .remove(&(provider, pool));
+                let label = activation_provider_label(provider, pool);
+                crate::platform::logger::info(format!("{label} activation failed: {error}"));
                 self.ui.last_activation = crate::i18n::format(
                     "failed-at-error",
                     &[
-                        ("v0", provider.qualified_name().to_string()),
+                        ("v0", label.clone()),
                         ("v1", format_activation_at(Utc::now())),
                         ("error", error.to_string()),
                     ],
                 );
                 if self.ui.settings.notifications.activation_failure {
-                    notifications::show_error(&provider.qualified_name(), &self.ui.last_activation);
+                    notifications::show_error(&label, &self.ui.last_activation);
                 }
             }
             WorkerEvent::PollFailed(error) => {
@@ -1065,8 +1090,12 @@ impl Bridge {
         self.ui.clear_provider_error(provider);
         let limits = self.state.current_limits();
         let limits = limits.get(provider);
-        let combine_activation_notification =
-            self.pending_auto_activation_successes.remove(&provider);
+        let defer_primary = self
+            .pending_auto_activation_successes
+            .remove(&(provider, ActivationPool::Primary));
+        let defer_secondary = self
+            .pending_auto_activation_successes
+            .remove(&(provider, ActivationPool::Secondary));
         let revision = self.ui.credentials_revision(provider);
         if self
             .notified_revisions
@@ -1081,12 +1110,31 @@ impl Bridge {
             .entry(provider.id().to_owned())
             .or_default()
             .named(provider.qualified_name());
-        if combine_activation_notification {
-            let result = tracker.observe_with_primary_reset_deferred(limits, settings, provider);
-            if result.primary_reset {
-                notifications::show_activation_succeeded_after_reset(provider, limits);
-            } else if settings.activation_success {
-                notifications::show_activation_succeeded(provider, Some(limits));
+        if defer_primary || defer_secondary {
+            let result = tracker.observe_with_deferred_resets(
+                limits,
+                settings,
+                provider,
+                defer_primary,
+                defer_secondary,
+            );
+            for (deferred, pool, did_reset) in [
+                (defer_primary, ActivationPool::Primary, result.primary_reset),
+                (
+                    defer_secondary,
+                    ActivationPool::Secondary,
+                    result.secondary_reset,
+                ),
+            ] {
+                if deferred {
+                    if did_reset {
+                        notifications::show_activation_succeeded_after_reset(
+                            provider, pool, limits,
+                        );
+                    } else if settings.activation_success {
+                        notifications::show_activation_succeeded(provider, pool, Some(limits));
+                    }
+                }
             }
         } else {
             tracker.observe(limits, settings, provider);

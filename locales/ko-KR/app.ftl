@@ -623,7 +623,7 @@ start-a-5-hour-session-at-a-set-time = 지정한 시각에 5시간 세션을 시
 time = 시간
 
 # src/ui/settings_window/activation.rs
-turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = 먼저 구성 폴더 로그인을 통해 Providers에서 Codex 또는 Claude를 켜세요.
+turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = 먼저 공급자에서 Codex, Claude 또는 Antigravity를 켜세요.
 
 # src/ui/settings_window/activation.rs
 no-quiet-periods-yet = 아직 자동 시작 중지 시간이 없습니다.
@@ -1259,7 +1259,7 @@ setup-could-not-be-saved = 설정을 저장할 수 없습니다.
 detected = 감지됨
 
 # src/ui/settings_window/onboarding.rs
-starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = 첫 요청을 기다리지 않고 한도 기간이 열리면 바로 새 Codex 또는 Claude 세션을 시작합니다.
+starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = 첫 요청을 기다리지 않고 한도 기간이 열리면 바로 새 Codex, Claude 또는 Antigravity (Gemini) 세션을 시작합니다.
 
 # src/ui/settings_window/onboarding.rs
 collect-usage-data = 사용 데이터 수집
@@ -3116,3 +3116,12 @@ muse-device-login-required = Muse Code는 기기 로그인이 필요합니다. `
 muse-keychain-unavailable = 시스템 자격 증명 저장소에서 Muse Code 토큰을 읽을 수 없습니다.
 muse-payment-required = Muse Code에 결제 수단이 필요합니다. dev.meta.ai에서 결제 설정을 완료하세요.
 muse-no-subscription = 이 로그인에 활성화된 Muse Code 구독이 없습니다.
+
+add-activation-provider-in-providers-first = 먼저 공급자에서 Codex, Claude 또는 Antigravity를 추가하세요.
+antigravity-third-party-auto-activation-warning = 단독으로 Claude + GPT 주간 할당량의 약 10%를 소모합니다.
+antigravity-third-party-auto-activation-provider-warning = 재설정 시 이 계정의 Claude + GPT 5시간 한도 기간을 시작합니다. 단독으로 Claude + GPT 주간 할당량의 약 10%를 소모합니다.
+antigravity-third-party-auto-activation-off-in-providers = 공급자에서 꺼짐. 단독으로 Claude + GPT 주간 할당량의 약 10%를 소모합니다.
+quota-pool = 할당량 풀
+both = 둘 다
+provider-pool-label = { $provider } · { $pool }
+automatic-activation-pool = 자동 활성화 · { $pool }

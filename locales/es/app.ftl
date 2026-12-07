@@ -425,7 +425,7 @@ start-a-5-hour-session-at-a-set-time = Iniciar una sesión de 5 horas a una hora
 
 time = Hora
 
-turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = Primero activa Codex o Claude en Proveedores, con un inicio de sesión en una carpeta de configuración.
+turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = Primero activa Codex, Claude o Antigravity en Proveedores.
 
 no-quiet-periods-yet = Aún no hay períodos de pausa.
 
@@ -858,7 +858,7 @@ setup-could-not-be-saved = No se pudo guardar la configuración inicial
 
 detected = Detectado
 
-starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = Inicia una nueva sesión de Codex o Claude en cuanto hay una ventana disponible, sin esperar tu primera solicitud.
+starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = Inicia una nueva sesión de Codex, Claude o Antigravity (Gemini) en cuanto hay una ventana disponible, sin esperar tu primera solicitud.
 
 collect-usage-data = Recopilar datos de uso
 
@@ -2239,3 +2239,12 @@ muse-device-login-required = Muse Code necesita un inicio de sesión de disposit
 muse-keychain-unavailable = No se pudo leer el token de Muse Code del almacén de credenciales del sistema.
 muse-payment-required = Muse Code necesita un método de pago. Completa la facturación en dev.meta.ai.
 muse-no-subscription = No hay ninguna suscripción de Muse Code activa para este inicio de sesión.
+
+add-activation-provider-in-providers-first = Primero añade Codex, Claude o Antigravity en Proveedores.
+antigravity-third-party-auto-activation-warning = Por sí sola consume alrededor del 10 % de tu cuota semanal de Claude + GPT.
+antigravity-third-party-auto-activation-provider-warning = Inicia la ventana de 5 horas de Claude + GPT de esta cuenta cuando se restablece. Por sí sola consume alrededor del 10 % de tu cuota semanal de Claude + GPT.
+antigravity-third-party-auto-activation-off-in-providers = Desactivado en Proveedores. Por sí sola consume alrededor del 10 % de tu cuota semanal de Claude + GPT.
+quota-pool = Grupo de cuota
+both = Ambos
+provider-pool-label = { $provider } · { $pool }
+automatic-activation-pool = Activación automática · { $pool }

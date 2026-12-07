@@ -623,7 +623,7 @@ start-a-5-hour-session-at-a-set-time = 設定した時間に 5 時間のセッ�
 time = 時刻
 
 # src/ui/settings_window/activation.rs
-turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = まず、構成フォルダーにログインして、プロバイダーで Codex または Claude をオンにします。
+turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = 先に「プロバイダー」で Codex、Claude、または Antigravity をオンにしてください。
 
 # src/ui/settings_window/activation.rs
 no-quiet-periods-yet = 休止時間はまだありません。
@@ -1242,7 +1242,7 @@ setup-could-not-be-saved = 設定を保存できませんでした
 detected = 検出されました
 
 # src/ui/settings_window/onboarding.rs
-starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = 最初のリクエストを待たず、利用枠が空き次第、新しい Codex または Claude セッションを開始します。
+starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = 最初のリクエストを待たず、利用枠が空き次第、新しい Codex、Claude、または Antigravity (Gemini) セッションを開始します。
 
 # src/ui/settings_window/onboarding.rs
 collect-usage-data = 使用状況データを収集する
@@ -3117,3 +3117,12 @@ muse-device-login-required = Muse Code にはデバイスでのサインイン�
 muse-keychain-unavailable = システムの資格情報ストアから Muse Code のトークンを読み取れませんでした。
 muse-payment-required = Muse Code には支払い方法が必要です。dev.meta.ai で請求の設定を完了してください。
 muse-no-subscription = このサインインには有効な Muse Code サブスクリプションがありません。
+
+add-activation-provider-in-providers-first = 先に「プロバイダー」で Codex、Claude、または Antigravity を追加してください。
+antigravity-third-party-auto-activation-warning = これだけで Claude + GPT の週間クォータを約 10% 消費します。
+antigravity-third-party-auto-activation-provider-warning = リセット時にこのアカウントの Claude + GPT 5時間枠を開始します。これだけで Claude + GPT の週間クォータを約 10% 消費します。
+antigravity-third-party-auto-activation-off-in-providers = プロバイダーではオフ。これだけで Claude + GPT の週間クォータを約 10% 消費します。
+quota-pool = クォータプール
+both = 両方
+provider-pool-label = { $provider } · { $pool }
+automatic-activation-pool = 自動アクティベーション · { $pool }

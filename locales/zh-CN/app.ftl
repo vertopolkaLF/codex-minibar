@@ -422,7 +422,7 @@ start-a-5-hour-session-at-a-set-time = 在指定时间开始 5 小时会话。
 
 time = 时间
 
-turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = 请先在提供商中启用 Codex 或 Claude，并使用配置文件夹登录。
+turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = 请先在提供商中启用 Codex、Claude 或 Antigravity。
 
 no-quiet-periods-yet = 尚未设置暂停时段。
 
@@ -855,7 +855,7 @@ setup-could-not-be-saved = 无法保存初始设置
 
 detected = 已检测到
 
-starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = 额度窗口可用时立即开始新的 Codex 或 Claude 会话，无需等待首次请求。
+starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = 额度窗口可用时立即开始新的 Codex、Claude 或 Antigravity (Gemini) 会话，无需等待首次请求。
 
 collect-usage-data = 收集用量数据
 
@@ -2218,3 +2218,12 @@ muse-device-login-required = Muse Code 需要设备登录。请重新运行 `mus
 muse-keychain-unavailable = 无法从系统凭据存储中读取 Muse Code 令牌。
 muse-payment-required = Muse Code 需要付款方式。请在 dev.meta.ai 完成账单设置。
 muse-no-subscription = 此登录没有有效的 Muse Code 订阅。
+
+add-activation-provider-in-providers-first = 请先在提供商中添加 Codex、Claude 或 Antigravity。
+antigravity-third-party-auto-activation-warning = 仅此项就会消耗每周 Claude + GPT 配额的大约 10%。
+antigravity-third-party-auto-activation-provider-warning = 当此账户的 Claude + GPT 5 小时额度重置时自动开启。仅此项就会消耗每周 Claude + GPT 配额的大约 10%。
+antigravity-third-party-auto-activation-off-in-providers = 已在提供商中关闭。仅此项就会消耗每周 Claude + GPT 配额的大约 10%。
+quota-pool = 额度池
+both = 两者
+provider-pool-label = { $provider } · { $pool }
+automatic-activation-pool = 自动激活 · { $pool }

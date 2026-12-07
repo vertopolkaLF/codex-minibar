@@ -5,7 +5,7 @@ use chrono::{DateTime, Datelike, Duration, Local, TimeZone, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::quota::limits::LimitWindow;
-use crate::settings::{AutoActivationPause, ScheduledActivation};
+use crate::settings::{ActivationPool, AutoActivationPause, ScheduledActivation};
 
 /// Auto activation must leave the upcoming planned window untouched.
 pub const AUTO_ACTIVATION_SCHEDULE_GUARD: Duration = Duration::hours(6);
@@ -63,6 +63,10 @@ pub struct ActivationState {
     /// failed exec must be allowed to try immediately with a new command.
     #[serde(skip)]
     attempted_this_process: bool,
+    /// Independent state for a provider's secondary 5-hour pool (Antigravity
+    /// Claude + GPT). Kept optional so single-pool TOML files stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary: Option<Box<ActivationState>>,
 }
 
 /// Returns the next local-time occurrence on one selected weekday after `now`.
@@ -104,16 +108,29 @@ pub fn next_scheduled_activation(rule: &ScheduledActivation, now: DateTime<Utc>)
         .unwrap_or_else(|| next_scheduled_activation_on(rule, rule.weekday, now))
 }
 
-/// Finds a rule due since the last poll. A six-hour grace period fires a
-/// planned activation after wake/resume without replaying stale calendar work.
+/// Finds a rule due since the last poll for the primary pool.
 pub fn due_scheduled_activation<'a>(
     rules: &'a [ScheduledActivation],
     state: &ActivationState,
     now: DateTime<Utc>,
 ) -> Option<(&'a ScheduledActivation, DateTime<Utc>)> {
+    due_scheduled_activation_for(rules, state, ActivationPool::Primary, now)
+}
+
+/// Finds a rule due since the last poll for `pool`. A six-hour grace period
+/// fires a planned activation after wake/resume without replaying stale calendar work.
+pub fn due_scheduled_activation_for<'a>(
+    rules: &'a [ScheduledActivation],
+    state: &ActivationState,
+    pool: ActivationPool,
+    now: DateTime<Utc>,
+) -> Option<(&'a ScheduledActivation, DateTime<Utc>)> {
+    let fired = state
+        .for_pool(pool)
+        .map(|pool_state| &pool_state.fired_scheduled_occurrences);
     rules
         .iter()
-        .filter(|rule| rule.enabled)
+        .filter(|rule| rule.enabled && rule.target.includes(pool))
         .flat_map(|rule| {
             rule.weekdays
                 .iter()
@@ -123,7 +140,7 @@ pub fn due_scheduled_activation<'a>(
         .filter_map(|(rule, weekday)| {
             let occurrence = next_scheduled_activation_on(rule, weekday, now) - Duration::days(7);
             (now - occurrence <= AUTO_ACTIVATION_SCHEDULE_GUARD
-                && state.fired_scheduled_occurrences.get(&rule.id) != Some(&occurrence))
+                && fired.and_then(|map| map.get(&rule.id)) != Some(&occurrence))
             .then_some((rule, occurrence))
         })
         .min_by_key(|(_, occurrence)| *occurrence)
@@ -134,9 +151,18 @@ pub fn scheduled_activation_within(
     now: DateTime<Utc>,
     within: Duration,
 ) -> bool {
+    scheduled_activation_within_for(rules, ActivationPool::Primary, now, within)
+}
+
+pub fn scheduled_activation_within_for(
+    rules: &[ScheduledActivation],
+    pool: ActivationPool,
+    now: DateTime<Utc>,
+    within: Duration,
+) -> bool {
     rules
         .iter()
-        .filter(|rule| rule.enabled)
+        .filter(|rule| rule.enabled && rule.target.includes(pool))
         .any(|rule| next_scheduled_activation(rule, now) - now <= within)
 }
 
@@ -166,6 +192,32 @@ pub fn auto_activation_paused(rules: &[AutoActivationPause], now: DateTime<Utc>)
 }
 
 impl ActivationState {
+    pub fn for_pool(&self, pool: ActivationPool) -> Option<&Self> {
+        match pool {
+            ActivationPool::Primary => Some(self),
+            ActivationPool::Secondary => self.secondary.as_deref(),
+        }
+    }
+
+    pub fn for_pool_mut(&mut self, pool: ActivationPool) -> &mut Self {
+        match pool {
+            ActivationPool::Primary => self,
+            ActivationPool::Secondary => self.secondary.get_or_insert_with(Default::default),
+        }
+    }
+
+    /// Antigravity reports an unused 5-hour pool with no reset deadline
+    /// (`resets_at == None`) and sets a deadline only once a session starts.
+    /// Never double-activate a window that is already running.
+    pub fn decide_when_inactive(&self, window: &LimitWindow) -> Decision {
+        if !window.is_empty() && window.resets_at.is_none() && !self.attempted_without_active_window
+        {
+            Decision::ActivateNow
+        } else {
+            Decision::Skip
+        }
+    }
+
     pub fn record_scheduled_activation(&mut self, rule_id: &str, occurrence: DateTime<Utc>) {
         self.fired_scheduled_occurrences
             .insert(rule_id.into(), occurrence);
@@ -723,6 +775,7 @@ mod tests {
             weekdays: vec![when.weekday().num_days_from_monday() as u8],
             time_minutes: (when.hour() * 60 + when.minute()) as u16,
             enabled: true,
+            target: crate::settings::ActivationTarget::Primary,
         }
     }
 
@@ -762,6 +815,7 @@ mod tests {
             weekdays: vec![today, tomorrow],
             time_minutes: (local_now.hour() * 60 + local_now.minute()) as u16,
             enabled: true,
+            target: crate::settings::ActivationTarget::Primary,
         };
 
         let (_, occurrence) = due_scheduled_activation(&[rule], &ActivationState::default(), now)
@@ -826,6 +880,134 @@ mod tests {
         assert!(auto_activation_paused(
             &[pause],
             morning.with_timezone(&Utc)
+        ));
+    }
+
+    #[test]
+    fn decide_when_inactive_only_activates_missing_reset_until_active_window_resets() {
+        let inactive = LimitWindow {
+            used_percent: Some(0),
+            resets_at: None,
+            duration_minutes: Some(300),
+        };
+        let active = LimitWindow {
+            used_percent: Some(0),
+            resets_at: Some(at(17, 0)),
+            duration_minutes: Some(300),
+        };
+
+        let mut state = ActivationState::default();
+        assert_eq!(state.decide_when_inactive(&inactive), Decision::ActivateNow);
+        assert_eq!(state.decide_when_inactive(&active), Decision::Skip);
+
+        state.record_attempt(at(12, 0));
+        assert_eq!(state.decide_when_inactive(&inactive), Decision::Skip);
+
+        state.observe(&active, false, at(12, 5));
+        assert_eq!(state.decide_when_inactive(&active), Decision::Skip);
+        assert_eq!(state.decide_when_inactive(&inactive), Decision::ActivateNow);
+    }
+
+    #[test]
+    fn activation_state_toml_roundtrip_handles_optional_secondary_pool() {
+        let mut single = ActivationState::default();
+        single.observe(&window_at(at(17, 0)), false, at(12, 0));
+        let single_toml = toml::to_string_pretty(&single).unwrap();
+        assert!(!single_toml.contains("secondary"));
+        let decoded_single: ActivationState = toml::from_str(&single_toml).unwrap();
+        assert_eq!(decoded_single, single);
+
+        let mut dual = single.clone();
+        dual.for_pool_mut(ActivationPool::Secondary).observe(
+            &window_at(at(18, 0)),
+            false,
+            at(13, 0),
+        );
+        let dual_toml = toml::to_string_pretty(&dual).unwrap();
+        assert!(dual_toml.contains("secondary"));
+        let decoded_dual: ActivationState = toml::from_str(&dual_toml).unwrap();
+        assert_eq!(decoded_dual, dual);
+    }
+
+    #[test]
+    fn scheduled_helpers_respect_activation_targets() {
+        use crate::settings::ActivationTarget;
+
+        let now = Utc::now();
+        let past_local = (now - Duration::minutes(1)).with_timezone(&Local);
+        let past_day = past_local.weekday().num_days_from_monday() as u8;
+        let past_minutes = (past_local.hour() * 60 + past_local.minute()) as u16;
+        let future_local = (now + Duration::hours(2)).with_timezone(&Local);
+        let future_day = future_local.weekday().num_days_from_monday() as u8;
+        let future_minutes = (future_local.hour() * 60 + future_local.minute()) as u16;
+
+        let due_secondary = ScheduledActivation {
+            id: "sec".into(),
+            provider_id: "antigravity".into(),
+            weekday: past_day,
+            weekdays: vec![past_day],
+            time_minutes: past_minutes,
+            enabled: true,
+            target: ActivationTarget::Secondary,
+        };
+        let state = ActivationState::default();
+        assert!(
+            due_scheduled_activation_for(
+                std::slice::from_ref(&due_secondary),
+                &state,
+                ActivationPool::Primary,
+                now
+            )
+            .is_none()
+        );
+        assert!(
+            due_scheduled_activation_for(
+                std::slice::from_ref(&due_secondary),
+                &state,
+                ActivationPool::Secondary,
+                now
+            )
+            .is_some()
+        );
+
+        let due_both = ScheduledActivation {
+            target: ActivationTarget::Both,
+            ..due_secondary
+        };
+        assert!(
+            due_scheduled_activation_for(
+                std::slice::from_ref(&due_both),
+                &state,
+                ActivationPool::Primary,
+                now
+            )
+            .is_some()
+        );
+        assert!(
+            due_scheduled_activation_for(&[due_both], &state, ActivationPool::Secondary, now)
+                .is_some()
+        );
+
+        let upcoming_primary = ScheduledActivation {
+            id: "prim-soon".into(),
+            provider_id: "antigravity".into(),
+            weekday: future_day,
+            weekdays: vec![future_day],
+            time_minutes: future_minutes,
+            enabled: true,
+            target: ActivationTarget::Primary,
+        };
+        assert!(scheduled_activation_within_for(
+            std::slice::from_ref(&upcoming_primary),
+            ActivationPool::Primary,
+            now,
+            AUTO_ACTIVATION_SCHEDULE_GUARD
+        ));
+        assert!(!scheduled_activation_within_for(
+            &[upcoming_primary],
+            ActivationPool::Secondary,
+            now,
+            AUTO_ACTIVATION_SCHEDULE_GUARD
         ));
     }
 }

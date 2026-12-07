@@ -1,5 +1,6 @@
 //! Antigravity subscription quota using official agy and ACP sign-ins.
 
+mod activate;
 mod cli_usage;
 mod identity;
 mod profile;
@@ -193,12 +194,13 @@ fn start_worker(instance: &ProviderInstance, options: WorkerOptions) -> Result<W
         crate::platform::logger::info(format!("Antigravity executable: {}", executable.display()));
     }
     let folder = profile_folder(instance)?;
-    let mut client = AntigravityClient::new(path);
+    let mut client = AntigravityClient::new(path.clone());
     client.profile = folder.clone().map(profile::Profile::new);
+    let activator = activate::AntigravityActivator::new(path, folder.clone());
     Ok(crate::providers::worker::start_worker(
         client,
         usage::Reader::new(instance.provider_id(), folder),
-        None,
+        Some(Box::new(activator)),
         options,
     ))
 }

@@ -18,7 +18,7 @@ use crate::quota::banked_reset::Outcome;
 use crate::quota::limits::{
     LimitWindow, RateLimitResetCredit, RateLimitResetCreditsSummary, RateLimits,
 };
-use crate::settings::{AutoResetLead, Settings};
+use crate::settings::{ActivationPool, AutoResetLead, Settings};
 use crate::usage::UsageStatistics;
 
 static CODEX_SPENT: AtomicBool = AtomicBool::new(false);
@@ -162,5 +162,17 @@ impl crate::providers::worker::UsageProvider for FakeProvider {
 impl crate::providers::worker::Activator for FakeProvider {
     fn activate(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    fn activate_pool(&mut self, _pool: ActivationPool) -> Result<()> {
+        Ok(())
+    }
+
+    fn supports_secondary_pool(&self) -> bool {
+        self.0 == ProviderKind::Antigravity
+    }
+
+    fn provider_kind(&self) -> Option<ProviderKind> {
+        Some(self.0)
     }
 }

@@ -370,6 +370,9 @@ pub struct ProviderInstance {
     pub badge_color: BadgeColor,
     pub show_on_home: bool,
     pub auto_activation: bool,
+    /// Secondary 5-hour pool auto-activation (Antigravity's Claude + GPT pool).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_activation_secondary: bool,
     /// Spend a banked reset credit shortly before it expires so it is not
     /// lost. The lead time is the global `Settings::auto_reset_lead`.
     pub auto_reset: bool,
@@ -432,6 +435,7 @@ impl ProviderInstance {
             badge_color: BadgeColor::Auto,
             show_on_home: true,
             auto_activation: false,
+            auto_activation_secondary: false,
             auto_reset: false,
             usage_stats: true,
             in_usage_overview: true,
@@ -616,6 +620,12 @@ impl ProviderInstance {
             && self.auto_activation
         {
             self.auto_activation = false;
+            changed = true;
+        }
+        if !crate::providers::registry::descriptor(self.driver).supports_secondary_activation
+            && self.auto_activation_secondary
+        {
+            self.auto_activation_secondary = false;
             changed = true;
         }
         if !Capabilities::of(self).auto_reset && self.auto_reset {
@@ -806,6 +816,7 @@ pub struct Capabilities {
     pub limits: bool,
     pub usage_stats: bool,
     pub auto_activation: bool,
+    pub auto_activation_secondary: bool,
     pub auto_reset: bool,
     pub sign_in: bool,
     pub config_folder: bool,
@@ -816,6 +827,7 @@ pub struct Capabilities {
 pub enum Capability {
     UsageStats,
     AutoActivation,
+    AutoActivationSecondary,
     AutoReset,
     SignIn,
     ConfigFolder,
@@ -836,6 +848,7 @@ impl Capabilities {
             limits: true,
             usage_stats: descriptor.usage_stats.is_supported() && !manual && !shared_local_history,
             auto_activation: descriptor.supports_activation && !manual,
+            auto_activation_secondary: descriptor.supports_secondary_activation && !manual,
             auto_reset: descriptor.banked_resets
                 != crate::providers::registry::BankedResets::Unsupported
                 && !manual,
@@ -846,13 +859,17 @@ impl Capabilities {
     }
 
     pub fn limits_only(self) -> bool {
-        !self.usage_stats && !self.auto_activation && !self.sign_in
+        !self.usage_stats
+            && !self.auto_activation
+            && !self.auto_activation_secondary
+            && !self.sign_in
     }
 
     pub fn has(self, capability: Capability) -> bool {
         match capability {
             Capability::UsageStats => self.usage_stats,
             Capability::AutoActivation => self.auto_activation,
+            Capability::AutoActivationSecondary => self.auto_activation_secondary,
             Capability::AutoReset => self.auto_reset,
             Capability::SignIn => self.sign_in,
             Capability::ConfigFolder => self.config_folder,
@@ -879,7 +896,7 @@ impl Capabilities {
                 crate::i18n::tr("opencode-s-local-history-is-tracked-by-the-first-opencode-instanc")
             }
             Capability::UsageStats => crate::i18n::tr("this-provider-has-no-local-usage-history"),
-            Capability::AutoActivation => {
+            Capability::AutoActivation | Capability::AutoActivationSecondary => {
                 crate::i18n::tr("this-provider-has-no-session-window-to-start")
             }
             Capability::AutoReset => crate::i18n::tr("this-provider-has-no-banked-resets"),
@@ -1028,5 +1045,24 @@ mod tests {
         publish(&[primary, work]);
         assert_eq!(solo.badge().unwrap().text, "WO");
         assert_eq!(solo.qualified_name(), "Kiro \u{00b7} Work");
+    }
+
+    #[test]
+    fn antigravity_auto_activation_pools_default_off_and_non_agy_secondary_normalizes_off() {
+        let primary = ProviderInstance::primary(ProviderKind::Antigravity);
+        assert!(!primary.auto_activation);
+        assert!(!primary.auto_activation_secondary);
+        let extra = ProviderInstance::new(ProviderKind::Antigravity, "Work");
+        assert!(!extra.auto_activation);
+        assert!(!extra.auto_activation_secondary);
+
+        let caps = Capabilities::of(&primary);
+        assert!(caps.auto_activation);
+        assert!(caps.auto_activation_secondary);
+
+        let mut codex = ProviderInstance::primary(ProviderKind::Codex);
+        codex.auto_activation_secondary = true;
+        assert!(codex.normalize());
+        assert!(!codex.auto_activation_secondary);
     }
 }

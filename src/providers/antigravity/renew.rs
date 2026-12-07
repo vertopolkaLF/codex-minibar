@@ -340,7 +340,7 @@ fn acp_command(program: &Path, home: &Path) -> Command {
 /// agy splits `BROWSER` like a shell command line and puts the page where
 /// `%s` stands; T3 Code quotes each word the same way. A path that cannot
 /// be quoted safely leaves the SSH guard above as the only protection.
-fn discard_browser_command() -> Option<String> {
+pub(super) fn discard_browser_command() -> Option<String> {
     let exe = env::current_exe().ok()?;
     browser_command_for(exe.to_str()?)
 }
@@ -362,14 +362,14 @@ fn browser_command_for(exe: &str) -> Option<String> {
 /// One agy run, ended with everything it started (a `.cmd`/`.ps1` or shell
 /// wrapper's real agy included) when stopped or dropped: a kill-on-close
 /// job on Windows, a process group elsewhere.
-struct Agy {
-    child: support::ManagedChild,
+pub(super) struct Agy {
+    pub(super) child: support::ManagedChild,
     #[cfg(windows)]
     job: job::Job,
 }
 
 impl Agy {
-    fn spawn(command: Command) -> io::Result<Self> {
+    pub(super) fn spawn(command: Command) -> io::Result<Self> {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -395,7 +395,7 @@ impl Agy {
         }
     }
 
-    fn stop(&mut self) {
+    pub(super) fn stop(&mut self) {
         #[cfg(windows)]
         self.job.terminate();
         support::terminate(&mut self.child);

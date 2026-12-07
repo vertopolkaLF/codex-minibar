@@ -822,6 +822,44 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}-{timestamp:x}-{sequence:x}")
 }
 
+/// Which five-hour session pool an activation operation targets.
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivationPool {
+    #[default]
+    Primary,
+    Secondary,
+}
+
+/// Which five-hour pool(s) a scheduled activation rule starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivationTarget {
+    #[default]
+    Primary,
+    Secondary,
+    Both,
+}
+
+impl Choice for ActivationTarget {
+    const ALL: &'static [Self] = &[Self::Primary, Self::Secondary, Self::Both];
+}
+
+impl ActivationTarget {
+    pub const fn is_primary(&self) -> bool {
+        matches!(self, Self::Primary)
+    }
+
+    pub const fn includes(self, pool: ActivationPool) -> bool {
+        matches!(
+            (self, pool),
+            (Self::Primary, ActivationPool::Primary)
+                | (Self::Secondary, ActivationPool::Secondary)
+                | (Self::Both, _)
+        )
+    }
+}
+
 /// A weekly local-time rule for starting a provider's 5-hour limit window.
 /// Weekdays use Chrono's Monday = 0 convention and `time_minutes` is the
 /// number of minutes after local midnight. `weekday` is retained solely to
@@ -837,6 +875,8 @@ pub struct ScheduledActivation {
     pub weekdays: Vec<u8>,
     pub time_minutes: u16,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "ActivationTarget::is_primary")]
+    pub target: ActivationTarget,
 }
 
 impl Default for ScheduledActivation {
@@ -848,6 +888,7 @@ impl Default for ScheduledActivation {
             weekdays: vec![0],
             time_minutes: 9 * 60,
             enabled: true,
+            target: ActivationTarget::Primary,
         }
     }
 }
@@ -2579,6 +2620,19 @@ impl Settings {
         let mut schedule_ids = std::collections::HashSet::new();
         for schedule in &mut self.scheduled_activations {
             changed |= schedule.normalize();
+            let supports_secondary = self
+                .instances
+                .iter()
+                .find(|instance| instance.id == schedule.provider_id)
+                .map(|instance| instance.driver)
+                .or_else(|| ProviderId::lookup(&schedule.provider_id).map(ProviderId::kind))
+                .is_some_and(|kind| {
+                    crate::providers::registry::descriptor(kind).supports_secondary_activation
+                });
+            if !supports_secondary && !schedule.target.is_primary() {
+                schedule.target = ActivationTarget::Primary;
+                changed = true;
+            }
             if !schedule_ids.insert(schedule.id.clone()) {
                 schedule.id = new_scheduled_activation_id();
                 schedule_ids.insert(schedule.id.clone());
@@ -4118,5 +4172,45 @@ enabled = true
         // Instance-wide indicators stay key-less and keep their old shape.
         let plain = TrayIndicator::new(ProviderId::primary(ProviderKind::Codex), "codex.session");
         assert!(!toml::to_string(&plain).unwrap().contains("key_id"));
+    }
+
+    #[test]
+    fn scheduled_activation_target_defaults_and_normalizes_by_provider_capability() {
+        let legacy: ScheduledActivation = toml::from_str(
+            r#"
+id = "old-rule"
+provider_id = "antigravity"
+weekdays = [1]
+time_minutes = 540
+enabled = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.target, ActivationTarget::Primary);
+        assert!(!toml::to_string(&legacy).unwrap().contains("target"));
+
+        let mut settings = Settings::default();
+        let mut agy_schedule =
+            ScheduledActivation::new(ProviderId::primary(ProviderKind::Antigravity));
+        agy_schedule.target = ActivationTarget::Both;
+        let mut codex_schedule = ScheduledActivation::new(ProviderId::primary(ProviderKind::Codex));
+        codex_schedule.target = ActivationTarget::Secondary;
+        settings.scheduled_activations = vec![agy_schedule, codex_schedule];
+        assert!(settings.repair_inplace());
+        assert_eq!(
+            settings.scheduled_activations[0].target,
+            ActivationTarget::Both
+        );
+        assert_eq!(
+            settings.scheduled_activations[1].target,
+            ActivationTarget::Primary
+        );
+        assert!(
+            settings
+                .instances
+                .iter()
+                .filter(|instance| instance.driver == ProviderKind::Antigravity)
+                .all(|instance| !instance.auto_activation && !instance.auto_activation_secondary)
+        );
     }
 }

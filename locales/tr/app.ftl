@@ -623,7 +623,7 @@ start-a-5-hour-session-at-a-set-time = Belirlenen saatte 5 saatlik oturum başla
 time = Saat
 
 # src/ui/settings_window/activation.rs
-turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = Önce Sağlayıcılar bölümünde yapılandırma klasörüyle oturum açarak Codex veya Claude'u etkinleştirin.
+turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = Önce Sağlayıcılar bölümünde Codex, Claude veya Antigravity'yi etkinleştirin.
 
 # src/ui/settings_window/activation.rs
 no-quiet-periods-yet = Henüz sessiz dönem yok.
@@ -1259,7 +1259,7 @@ setup-could-not-be-saved = Kurulum kaydedilemedi
 detected = Algılandı
 
 # src/ui/settings_window/onboarding.rs
-starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = İlk isteğinizi beklemek yerine, uygun bir zaman aralığı oluşur oluşmaz yeni Codex veya Claude oturumu başlatır.
+starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = İlk isteğinizi beklemek yerine, uygun bir zaman aralığı oluşur oluşmaz yeni Codex, Claude veya Antigravity (Gemini) oturumu başlatır.
 
 # src/ui/settings_window/onboarding.rs
 collect-usage-data = Kullanım verilerini topla
@@ -3116,3 +3116,12 @@ muse-device-login-required = Muse Code bir cihaz oturumu gerektiriyor. `muse log
 muse-keychain-unavailable = Muse Code token'ı sistem kimlik bilgisi deposundan okunamadı.
 muse-payment-required = Muse Code bir ödeme yöntemi gerektiriyor. Faturalandırmayı dev.meta.ai adresinde tamamlayın.
 muse-no-subscription = Bu oturum için etkin bir Muse Code aboneliği yok.
+
+add-activation-provider-in-providers-first = Önce Sağlayıcılar bölümüne Codex, Claude veya Antigravity ekleyin.
+antigravity-third-party-auto-activation-warning = Tek başına haftalık Claude + GPT kotanızın yaklaşık %10'unu harcar.
+antigravity-third-party-auto-activation-provider-warning = Sıfırlandığında bu hesabın 5 saatlik Claude + GPT dönemini başlatır. Tek başına haftalık Claude + GPT kotanızın yaklaşık %10'unu harcar.
+antigravity-third-party-auto-activation-off-in-providers = Sağlayıcılar bölümünde kapalı. Tek başına haftalık Claude + GPT kotanızın yaklaşık %10'unu harcar.
+quota-pool = Kota havuzu
+both = Her ikisi
+provider-pool-label = { $provider } · { $pool }
+automatic-activation-pool = Otomatik etkinleştirme · { $pool }

@@ -425,7 +425,7 @@ start-a-5-hour-session-at-a-set-time = Iniciar uma sessão de 5 horas em um hor�
 
 time = Horário
 
-turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = Ative Codex ou Claude em Provedores primeiro, com login por pasta de configuração.
+turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = Ative Codex, Claude ou Antigravity em Provedores primeiro.
 
 no-quiet-periods-yet = Ainda não há períodos de pausa.
 
@@ -858,7 +858,7 @@ setup-could-not-be-saved = Não foi possível salvar a configuração inicial
 
 detected = Detectado
 
-starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = Inicia uma nova sessão do Codex ou Claude assim que a janela fica disponível, sem esperar sua primeira solicitação.
+starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = Inicia uma nova sessão do Codex, Claude ou Antigravity (Gemini) assim que a janela fica disponível, sem esperar sua primeira solicitação.
 
 collect-usage-data = Coletar dados de uso
 
@@ -2239,3 +2239,12 @@ muse-device-login-required = O Muse Code precisa de um login de dispositivo. Exe
 muse-keychain-unavailable = Não foi possível ler o token do Muse Code no armazenamento de credenciais do sistema.
 muse-payment-required = O Muse Code precisa de uma forma de pagamento. Conclua o faturamento em dev.meta.ai.
 muse-no-subscription = Nenhuma assinatura do Muse Code está ativa para este login.
+
+add-activation-provider-in-providers-first = Adicione Codex, Claude ou Antigravity em Provedores primeiro.
+antigravity-third-party-auto-activation-warning = Consome sozinha cerca de 10% da sua cota semanal de Claude + GPT.
+antigravity-third-party-auto-activation-provider-warning = Inicia a janela de 5 horas de Claude + GPT desta conta quando ela é redefinida. Consome sozinha cerca de 10% da sua cota semanal de Claude + GPT.
+antigravity-third-party-auto-activation-off-in-providers = Desativado em Provedores. Consome sozinha cerca de 10% da sua cota semanal de Claude + GPT.
+quota-pool = Pool de cota
+both = Ambos
+provider-pool-label = { $provider } · { $pool }
+automatic-activation-pool = Ativação automática · { $pool }

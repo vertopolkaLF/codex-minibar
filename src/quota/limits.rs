@@ -2,6 +2,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::providers::instances::ProviderId;
+use crate::providers::registry::{
+    ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID, ProviderKind,
+};
+use crate::settings::ActivationPool;
 use crate::usage::UsageStatistics;
 
 /// Windows longer than this are treated as weekly (or similar), not the 5h session.
@@ -424,6 +428,34 @@ impl RateLimits {
     /// True when the weekly window reports no remaining usage.
     pub fn weekly_exhausted(&self) -> bool {
         self.secondary.remaining_percent() == Some(0)
+    }
+
+    pub fn additional_window(&self, id: &str) -> Option<&LimitWindow> {
+        self.additional_limits
+            .iter()
+            .find(|limit| limit.id == id)
+            .map(|limit| &limit.window)
+    }
+
+    pub fn activation_window(&self, pool: ActivationPool) -> &LimitWindow {
+        match pool {
+            ActivationPool::Primary => &self.primary,
+            ActivationPool::Secondary => &self.secondary,
+        }
+    }
+
+    /// True when the weekly quota that gates `pool` reports no remaining capacity.
+    pub fn weekly_exhausted_for(&self, kind: ProviderKind, pool: ActivationPool) -> bool {
+        match (kind, pool) {
+            (ProviderKind::Antigravity, ActivationPool::Primary) => self
+                .additional_window(ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID)
+                .is_some_and(|window| window.remaining_percent() == Some(0)),
+            (ProviderKind::Antigravity, ActivationPool::Secondary) => self
+                .additional_window(ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID)
+                .is_some_and(|window| window.remaining_percent() == Some(0)),
+            (_, ActivationPool::Primary) => self.weekly_exhausted(),
+            (_, ActivationPool::Secondary) => false,
+        }
     }
 
     /// Codex Plus Luna Reserve window, when the provider reported one.

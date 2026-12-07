@@ -626,7 +626,7 @@ start-a-5-hour-session-at-a-set-time = Start a 5-hour session at a set time.
 time = Time
 
 # src/ui/settings_window/activation.rs
-turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = Turn on Codex or Claude in Providers first, with a config folder login.
+turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l = Turn on Codex, Claude, or Antigravity in Providers first.
 
 # src/ui/settings_window/activation.rs
 no-quiet-periods-yet = No quiet periods yet.
@@ -1262,7 +1262,7 @@ setup-could-not-be-saved = Setup could not be saved
 detected = Detected
 
 # src/ui/settings_window/onboarding.rs
-starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = Starts a new Codex or Claude session as soon as a window is available, instead of waiting for your first request.
+starts-a-new-codex-or-claude-session-as-soon-as-a-window-is-avail = Starts a new Codex, Claude, or Antigravity (Gemini) session as soon as a window is available, instead of waiting for your first request.
 
 # src/ui/settings_window/onboarding.rs
 collect-usage-data = Collect usage data
@@ -3137,3 +3137,12 @@ muse-device-login-required = Muse Code needs a device sign-in. Run `muse login` 
 muse-keychain-unavailable = The Muse Code token could not be read from your system credential store.
 muse-payment-required = Muse Code needs a payment method. Finish billing at dev.meta.ai.
 muse-no-subscription = No Muse Code subscription is active for this sign-in.
+
+add-activation-provider-in-providers-first = Add Codex, Claude, or Antigravity in Providers first.
+antigravity-third-party-auto-activation-warning = Uses roughly 10% of your weekly Claude + GPT quota on its own.
+antigravity-third-party-auto-activation-provider-warning = Starts this account's Claude + GPT 5-hour window when it resets. Uses roughly 10% of your weekly Claude + GPT quota on its own.
+antigravity-third-party-auto-activation-off-in-providers = Off in Providers. Uses roughly 10% of your weekly Claude + GPT quota on its own.
+quota-pool = Quota pool
+both = Both
+provider-pool-label = { $provider } · { $pool }
+automatic-activation-pool = Automatic activation · { $pool }

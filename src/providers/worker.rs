@@ -13,9 +13,10 @@ use anyhow::Result;
 use chrono::Utc;
 
 use crate::{
+    providers::registry::ProviderKind,
     providers::scheduler::{self, ActivationState, Decision},
     quota::limits::RateLimits,
-    settings::{AutoActivationPause, ScheduledActivation},
+    settings::{ActivationPool, AutoActivationPause, ScheduledActivation},
     usage::UsageStatistics,
 };
 
@@ -149,7 +150,27 @@ pub trait UsageProvider: Send + 'static {
 }
 
 pub trait Activator: Send + 'static {
+    fn set_cancellation(&mut self, _cancelled: Arc<AtomicBool>) {}
     fn activate(&mut self) -> Result<()>;
+    fn activate_pool(&mut self, pool: ActivationPool) -> Result<()> {
+        match pool {
+            ActivationPool::Primary => self.activate(),
+            ActivationPool::Secondary => {
+                anyhow::bail!("Secondary pool activation is not supported by this provider")
+            }
+        }
+    }
+    fn supports_secondary_pool(&self) -> bool {
+        false
+    }
+    /// Antigravity activates a pool only when its 5-hour bucket has no active
+    /// reset deadline yet (`resets_at == None`), rather than on reset advances.
+    fn activates_only_when_inactive(&self) -> bool {
+        false
+    }
+    fn provider_kind(&self) -> Option<ProviderKind> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +184,7 @@ pub enum WorkerCommand {
     ResumeUsageRefresh(u64),
     SetLimitRefreshInterval(Duration),
     SetAutomaticActivation(bool),
+    SetAutomaticActivationSecondary(bool),
     SetScheduledActivations(Vec<ScheduledActivation>),
     SetAutoActivationPauses(Vec<AutoActivationPause>),
     SetHistoryRetentionDays(u16),
@@ -202,9 +224,9 @@ pub enum WorkerEvent {
     /// while that clear is in flight.
     UsageDataCleared(u64),
     UsageRefreshFailed(String),
-    ActivationStarted,
-    ActivationSucceeded,
-    ActivationFailed(String),
+    ActivationStarted(ActivationPool),
+    ActivationSucceeded(ActivationPool),
+    ActivationFailed(ActivationPool, String),
     PollFailed(String),
 }
 
@@ -265,6 +287,7 @@ impl Drop for WorkerHandle {
 pub struct WorkerOptions {
     pub activation_path: PathBuf,
     pub automatic_activation: bool,
+    pub automatic_activation_secondary: bool,
     pub schedules: Vec<ScheduledActivation>,
     pub pauses: Vec<AutoActivationPause>,
     pub history_retention_days: u16,
@@ -290,6 +313,10 @@ pub fn start_worker(
     provider.set_cancellation(Arc::clone(&cancelled));
     let mut usage_provider = usage_provider;
     usage_provider.set_cancellation(Arc::clone(&cancelled));
+    let mut activator = activator;
+    if let Some(activator) = &mut activator {
+        activator.set_cancellation(Arc::clone(&cancelled));
+    }
     let (limit_commands, limit_commands_rx) = mpsc::channel();
     let (usage_commands, usage_commands_rx) = mpsc::channel();
     let limits_ready = Arc::new(AtomicBool::new(usage_provider.refresh_without_limits()));
@@ -361,6 +388,10 @@ pub fn start_worker(
                 WorkerCommand::SetAutomaticActivation(enabled) => {
                     let _ = limit_commands.send(WorkerCommand::SetAutomaticActivation(enabled));
                 }
+                WorkerCommand::SetAutomaticActivationSecondary(enabled) => {
+                    let _ = limit_commands
+                        .send(WorkerCommand::SetAutomaticActivationSecondary(enabled));
+                }
                 WorkerCommand::SetScheduledActivations(schedules) => {
                     let _ = limit_commands.send(WorkerCommand::SetScheduledActivations(schedules));
                 }
@@ -420,6 +451,7 @@ fn run_limit_task(
     let WorkerOptions {
         activation_path: state_path,
         mut automatic_activation,
+        mut automatic_activation_secondary,
         schedules: mut scheduled_activations,
         pauses: mut auto_activation_pauses,
         limit_refresh_interval: mut poll_interval,
@@ -453,6 +485,7 @@ fn run_limit_task(
                 activator.as_deref_mut(),
                 &mut state,
                 automatic_activation,
+                automatic_activation_secondary,
                 &scheduled_activations,
                 &auto_activation_pauses,
             ) {
@@ -508,6 +541,17 @@ fn run_limit_task(
                 let changed = automatic_activation != enabled;
                 automatic_activation = enabled;
                 if changed && enabled {
+                    state.attempted_without_active_window = false;
+                    next_poll = Instant::now();
+                }
+            }
+            Ok(WorkerCommand::SetAutomaticActivationSecondary(enabled)) => {
+                let changed = automatic_activation_secondary != enabled;
+                automatic_activation_secondary = enabled;
+                if changed && enabled {
+                    state
+                        .for_pool_mut(ActivationPool::Secondary)
+                        .attempted_without_active_window = false;
                     next_poll = Instant::now();
                 }
             }
@@ -628,6 +672,7 @@ fn run_usage_task_with_rate_limit(
                 | WorkerCommand::RateLimitPauseChanged
                 | WorkerCommand::SetLimitRefreshInterval(_)
                 | WorkerCommand::SetAutomaticActivation(_)
+                | WorkerCommand::SetAutomaticActivationSecondary(_)
                 | WorkerCommand::SetScheduledActivations(_)
                 | WorkerCommand::SetAutoActivationPauses(_),
             ) => {}
@@ -824,6 +869,7 @@ fn run_usage_task_with_rate_limit(
             Ok(
                 WorkerCommand::SetLimitRefreshInterval(_)
                 | WorkerCommand::SetAutomaticActivation(_)
+                | WorkerCommand::SetAutomaticActivationSecondary(_)
                 | WorkerCommand::SetScheduledActivations(_)
                 | WorkerCommand::SetAutoActivationPauses(_)
                 | WorkerCommand::RateLimitPauseChanged,
@@ -848,6 +894,7 @@ fn run_usage_task(
         WorkerOptions {
             activation_path: PathBuf::new(),
             automatic_activation: false,
+            automatic_activation_secondary: false,
             schedules: Vec::new(),
             pauses: Vec::new(),
             history_retention_days,
@@ -874,6 +921,7 @@ fn tick(
     activator: Option<&mut dyn Activator>,
     state: &mut ActivationState,
     automatic_activation: bool,
+    automatic_activation_secondary: bool,
     scheduled_activations: &[ScheduledActivation],
     auto_activation_pauses: &[AutoActivationPause],
 ) -> Result<Vec<WorkerEvent>> {
@@ -885,75 +933,122 @@ fn tick(
         ]);
     }
     let mut events = Vec::new();
+    let mut any_auto_activation_succeeded = false;
 
-    let now = Utc::now();
-    // The UI hides an absent 5h window via this same predicate. Never turn
-    // "this account has no session window" into a request to activate one.
-    // Exhausted weekly also blocks auto-activation: burning a fresh 5h window
-    // cannot help until the weekly quota returns.
-    let activation = activation_limits(&limits);
-    let session_window_available = activation.is_some_and(|sample| !sample.five_hour_disabled());
-    let weekly_blocks_auto_activation = activation.is_some_and(RateLimits::weekly_exhausted);
-    let can_activate = activator.is_some() && session_window_available;
-    let scheduled_due = can_activate
-        .then(|| scheduler::due_scheduled_activation(scheduled_activations, state, now))
-        .flatten();
-    let automatic_due = can_activate
-        && !weekly_blocks_auto_activation
-        && automatic_activation
-        && !scheduler::auto_activation_paused(auto_activation_pauses, now)
-        && !scheduler::scheduled_activation_within(
-            scheduled_activations,
-            now,
-            scheduler::AUTO_ACTIVATION_SCHEDULE_GUARD,
-        )
-        && !state.recently_attempted(now)
-        && activation.is_some_and(|sample| {
-            state.decide(
-                &sample.primary,
-                sample.primary_window_is_unactivated,
-                sample.sampled_at,
-            ) == Decision::ActivateNow
-        });
-    if let Some(activator) = activator.filter(|_| scheduled_due.is_some() || automatic_due) {
-        state.record_attempt(Utc::now());
-        events.push(WorkerEvent::ActivationStarted);
-        match activator.activate() {
-            Ok(()) => {
-                if let Ok(fresh) = provider.read_limits() {
-                    limits = fresh;
+    if let Some(activator) = activator {
+        let now = Utc::now();
+        let supports_secondary = activator.supports_secondary_pool();
+        let inactive_only = activator.activates_only_when_inactive();
+        let provider_kind = activator.provider_kind();
+        let pools: &[ActivationPool] = if supports_secondary {
+            &[ActivationPool::Primary, ActivationPool::Secondary]
+        } else {
+            &[ActivationPool::Primary]
+        };
+
+        for &pool in pools {
+            let auto_enabled = match pool {
+                ActivationPool::Primary => automatic_activation,
+                ActivationPool::Secondary => automatic_activation_secondary,
+            };
+            let window = limits.activation_window(pool);
+            // The UI hides an absent 5h window via this same predicate. Never turn
+            // "this account has no session window" into a request to activate one.
+            // Providers that activate only when inactive also require a 5h window.
+            let session_window_available =
+                !window.is_empty() && (!inactive_only || window.duration_minutes == Some(300));
+            // Exhausted weekly also blocks auto-activation: burning a fresh 5h window
+            // cannot help until the weekly quota returns.
+            let weekly_blocks_auto_activation = match provider_kind {
+                Some(kind) => limits.weekly_exhausted_for(kind, pool),
+                None => pool == ActivationPool::Primary && limits.weekly_exhausted(),
+            };
+            let scheduled_due = session_window_available
+                .then(|| {
+                    scheduler::due_scheduled_activation_for(scheduled_activations, state, pool, now)
+                })
+                .flatten();
+            let default_pool_state = ActivationState::default();
+            let pool_state = state.for_pool(pool).unwrap_or(&default_pool_state);
+            let should_activate = if inactive_only {
+                pool_state.decide_when_inactive(window) == Decision::ActivateNow
+            } else {
+                pool_state.decide(
+                    window,
+                    pool == ActivationPool::Primary && limits.primary_window_is_unactivated,
+                    limits.sampled_at,
+                ) == Decision::ActivateNow
+            };
+            let automatic_due = session_window_available
+                && !weekly_blocks_auto_activation
+                && auto_enabled
+                && !scheduler::auto_activation_paused(auto_activation_pauses, now)
+                && !scheduler::scheduled_activation_within_for(
+                    scheduled_activations,
+                    pool,
+                    now,
+                    scheduler::AUTO_ACTIVATION_SCHEDULE_GUARD,
+                )
+                && !pool_state.recently_attempted(now)
+                && should_activate;
+
+            if scheduled_due.is_some() || automatic_due {
+                state.for_pool_mut(pool).record_attempt(Utc::now());
+                events.push(WorkerEvent::ActivationStarted(pool));
+                match activator.activate_pool(pool) {
+                    Ok(()) => {
+                        if let Ok(fresh) = provider.read_limits() {
+                            limits = fresh;
+                        }
+                        let confirmed = if pool == ActivationPool::Primary
+                            && limits.primary_window_is_unactivated
+                        {
+                            confirm_unactivated_session(provider, &mut limits)
+                        } else {
+                            true
+                        };
+                        let sample_at = limits.sampled_at;
+                        let fresh_window = limits.activation_window(pool).clone();
+                        if confirmed {
+                            // Treat the window as established so the next poll cannot
+                            // spend another exec against the same 5-hour session.
+                            let pool_state = state.for_pool_mut(pool);
+                            pool_state.observe(&fresh_window, false, sample_at);
+                            if let Some((rule, occurrence)) = scheduled_due {
+                                pool_state.record_scheduled_activation(&rule.id, occurrence);
+                            }
+                            if auto_enabled {
+                                any_auto_activation_succeeded = true;
+                            }
+                            events.push(WorkerEvent::ActivationSucceeded(pool));
+                        } else {
+                            let unactivated = pool == ActivationPool::Primary
+                                && limits.primary_window_is_unactivated;
+                            state
+                                .for_pool_mut(pool)
+                                .observe(&fresh_window, unactivated, sample_at);
+                            events.push(WorkerEvent::ActivationFailed(
+                                pool,
+                                "Codex 5-hour session window is still inactive".into(),
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        events.push(WorkerEvent::ActivationFailed(pool, error.to_string()));
+                    }
                 }
-                let confirmed = match activation_limits(&limits) {
-                    Some(sample) if sample.primary_window_is_unactivated => {
-                        confirm_unactivated_session(provider, &mut limits)
-                    }
-                    Some(_) => true,
-                    None => false,
-                };
-                if confirmed {
-                    // Treat the window as established so the next poll cannot
-                    // spend another exec against the same 5-hour session.
-                    if let Some(sample) = activation_limits(&limits) {
-                        state.observe(&sample.primary, false, sample.sampled_at);
-                    }
-                    if let Some((rule, occurrence)) = scheduled_due {
-                        state.record_scheduled_activation(&rule.id, occurrence);
-                    }
-                    events.push(WorkerEvent::ActivationSucceeded);
-                } else {
-                    if let Some(sample) = activation_limits(&limits) {
-                        state.observe(
-                            &sample.primary,
-                            sample.primary_window_is_unactivated,
-                            sample.sampled_at,
-                        );
-                    }
-                    events.push(WorkerEvent::ActivationFailed(
-                        "Codex 5-hour session window is still inactive".into(),
-                    ));
-                }
+            } else if pool == ActivationPool::Primary
+                || !window.is_empty()
+                || state.secondary.is_some()
+            {
+                let sample_at = limits.sampled_at;
+                let unactivated =
+                    pool == ActivationPool::Primary && limits.primary_window_is_unactivated;
+                let window = window.clone();
+                state
+                    .for_pool_mut(pool)
+                    .observe(&window, unactivated, sample_at);
             }
-            Err(error) => events.push(WorkerEvent::ActivationFailed(error.to_string())),
         }
     } else if let Some(sample) = activation_limits(&limits) {
         state.observe(
@@ -966,11 +1061,7 @@ fn tick(
     // When automatic activation succeeds, publish the activation result before
     // its fresh limit snapshot. The bridge can then combine the reset and
     // activation toasts without changing the usual order for other polls.
-    let activation_succeeded = automatic_activation
-        && events
-            .iter()
-            .any(|event| matches!(event, WorkerEvent::ActivationSucceeded));
-    if activation_succeeded {
+    if any_auto_activation_succeeded {
         events.push(WorkerEvent::LimitsUpdated(limits));
     } else {
         events.insert(0, WorkerEvent::LimitsUpdated(limits));
@@ -1066,6 +1157,7 @@ mod tests {
             Some(&mut activator),
             &mut ActivationState::default(),
             true,
+            false,
             &[],
             &[],
         )
@@ -1134,6 +1226,7 @@ mod tests {
                 WorkerOptions {
                     activation_path: state_path,
                     automatic_activation: false,
+                    automatic_activation_secondary: false,
                     schedules: Vec::new(),
                     pauses: Vec::new(),
                     history_retention_days: 30,
@@ -1193,6 +1286,7 @@ mod tests {
             WorkerOptions {
                 activation_path: directory.path().join("activation.toml"),
                 automatic_activation: false,
+                automatic_activation_secondary: false,
                 schedules: Vec::new(),
                 pauses: Vec::new(),
                 history_retention_days: 30,
@@ -1239,6 +1333,7 @@ mod tests {
             WorkerOptions {
                 activation_path: directory.path().join("activation.toml"),
                 automatic_activation: false,
+                automatic_activation_secondary: false,
                 schedules: Vec::new(),
                 pauses: Vec::new(),
                 history_retention_days: 30,
@@ -1397,6 +1492,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1407,6 +1503,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1417,19 +1514,27 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
         .unwrap();
         assert_eq!(activator.0, 1);
-        assert!(matches!(events[0], WorkerEvent::ActivationStarted));
-        assert!(matches!(events[1], WorkerEvent::ActivationSucceeded));
+        assert!(matches!(
+            events[0],
+            WorkerEvent::ActivationStarted(ActivationPool::Primary)
+        ));
+        assert!(matches!(
+            events[1],
+            WorkerEvent::ActivationSucceeded(ActivationPool::Primary)
+        ));
         assert!(matches!(events[2], WorkerEvent::LimitsUpdated(_)));
         tick(
             &mut provider,
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1483,6 +1588,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1493,6 +1599,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1503,6 +1610,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1513,6 +1621,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1559,6 +1668,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1568,7 +1678,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, WorkerEvent::ActivationSucceeded))
+                .any(|event| matches!(event, WorkerEvent::ActivationSucceeded(_)))
         );
     }
 
@@ -1602,6 +1712,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1611,6 +1722,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1620,6 +1732,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1628,13 +1741,13 @@ mod tests {
         assert_eq!(activator.0, 1);
         assert!(events.iter().any(|event| matches!(
             event,
-            WorkerEvent::ActivationFailed(message)
+            WorkerEvent::ActivationFailed(_, message)
                 if message.contains("still inactive")
         )));
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, WorkerEvent::ActivationSucceeded))
+                .any(|event| matches!(event, WorkerEvent::ActivationSucceeded(_)))
         );
     }
 
@@ -1658,6 +1771,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             std::slice::from_ref(&pause),
         )
@@ -1667,6 +1781,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[pause],
         )
@@ -1686,6 +1801,7 @@ mod tests {
             weekdays: vec![weekday],
             time_minutes: (local_now.hour() * 60 + local_now.minute()) as u16,
             enabled: true,
+            target: crate::settings::ActivationTarget::Primary,
         };
         let pause = AutoActivationPause {
             id: "all-day".into(),
@@ -1703,6 +1819,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[schedule],
             &[pause],
         )
@@ -1731,6 +1848,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1764,6 +1882,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1773,6 +1892,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1784,6 +1904,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1801,6 +1922,7 @@ mod tests {
             weekdays: vec![local_now.weekday().num_days_from_monday() as u8],
             time_minutes: (local_now.hour() * 60 + local_now.minute()) as u16,
             enabled: true,
+            target: crate::settings::ActivationTarget::Primary,
         };
         let mut activator = CountingActivator(0);
         let mut state = ActivationState::default();
@@ -1809,6 +1931,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[schedule],
             &[],
         )
@@ -1817,9 +1940,9 @@ mod tests {
         assert_eq!(activator.0, 0);
         assert!(!events.iter().any(|event| matches!(
             event,
-            WorkerEvent::ActivationStarted
-                | WorkerEvent::ActivationSucceeded
-                | WorkerEvent::ActivationFailed(_)
+            WorkerEvent::ActivationStarted(_)
+                | WorkerEvent::ActivationSucceeded(_)
+                | WorkerEvent::ActivationFailed(_, _)
         )));
     }
 
@@ -1843,6 +1966,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1852,6 +1976,7 @@ mod tests {
             Some(&mut activator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1876,6 +2001,7 @@ mod tests {
             Some(&mut FailingActivator),
             &mut state,
             true,
+            false,
             &[],
             &[],
         )
@@ -1883,8 +2009,8 @@ mod tests {
         assert!(matches!(
             events
                 .iter()
-                .find(|event| matches!(event, WorkerEvent::ActivationFailed(_))),
-            Some(WorkerEvent::ActivationFailed(_))
+                .find(|event| matches!(event, WorkerEvent::ActivationFailed(_, _))),
+            Some(WorkerEvent::ActivationFailed(_, _))
         ));
         assert_eq!(
             state.last_seen_resets_at,
@@ -2101,6 +2227,7 @@ mod tests {
             WorkerOptions {
                 activation_path: directory.path().join("activation.toml"),
                 automatic_activation: false,
+                automatic_activation_secondary: false,
                 schedules: Vec::new(),
                 pauses: Vec::new(),
                 history_retention_days: 30,
@@ -2429,5 +2556,278 @@ mod tests {
         tx.send(WorkerCommand::Shutdown).unwrap();
         thread.join().unwrap();
         assert_eq!(scans.load(Ordering::SeqCst), 1);
+    }
+
+    struct MultiPoolActivator {
+        calls: Vec<ActivationPool>,
+        fail_pool: Option<ActivationPool>,
+    }
+
+    impl MultiPoolActivator {
+        fn new() -> Self {
+            Self {
+                calls: Vec::new(),
+                fail_pool: None,
+            }
+        }
+    }
+
+    impl Activator for MultiPoolActivator {
+        fn activate(&mut self) -> Result<()> {
+            self.activate_pool(ActivationPool::Primary)
+        }
+
+        fn activate_pool(&mut self, pool: ActivationPool) -> Result<()> {
+            self.calls.push(pool);
+            if self.fail_pool == Some(pool) {
+                Err(anyhow!("failed {pool:?}"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn supports_secondary_pool(&self) -> bool {
+            true
+        }
+
+        fn activates_only_when_inactive(&self) -> bool {
+            true
+        }
+
+        fn provider_kind(&self) -> Option<crate::providers::registry::ProviderKind> {
+            Some(crate::providers::registry::ProviderKind::Antigravity)
+        }
+    }
+
+    fn antigravity_limits(
+        gemini_5h: LimitWindow,
+        third_party_5h: LimitWindow,
+        gemini_weekly_used: u8,
+        third_party_weekly_used: u8,
+    ) -> RateLimits {
+        use crate::providers::registry::{
+            ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
+        };
+        use crate::quota::limits::AdditionalLimit;
+        RateLimits {
+            primary: gemini_5h,
+            secondary: third_party_5h,
+            sampled_at: Utc::now(),
+            additional_limits: vec![
+                AdditionalLimit {
+                    id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+                    title: "Gemini weekly".into(),
+                    window: LimitWindow {
+                        used_percent: Some(gemini_weekly_used),
+                        resets_at: Some(Utc::now() + ChronoDuration::days(3)),
+                        duration_minutes: Some(10_080),
+                    },
+                },
+                AdditionalLimit {
+                    id: ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID.into(),
+                    title: "Claude + GPT weekly".into(),
+                    window: LimitWindow {
+                        used_percent: Some(third_party_weekly_used),
+                        resets_at: Some(Utc::now() + ChronoDuration::days(3)),
+                        duration_minutes: Some(10_080),
+                    },
+                },
+            ],
+            ..RateLimits::default()
+        }
+    }
+
+    fn agy_5h_window(used_percent: u8, resets_at: Option<chrono::DateTime<Utc>>) -> LimitWindow {
+        LimitWindow {
+            used_percent: Some(used_percent),
+            resets_at,
+            duration_minutes: Some(300),
+        }
+    }
+
+    #[test]
+    fn antigravity_pools_activate_independently_and_respect_own_weekly_quotas() {
+        let inactive = agy_5h_window(0, None);
+        let full_active = agy_5h_window(100, Some(Utc::now() + ChronoDuration::hours(4)));
+
+        // Gemini inactive + 3p-5h at 100% must still activate Gemini (primary),
+        // because 3p-5h is NOT Gemini's weekly quota.
+        let mut activator = MultiPoolActivator::new();
+        let mut state = ActivationState::default();
+        let events = tick(
+            &mut ScriptedProvider::new(vec![
+                antigravity_limits(inactive.clone(), full_active.clone(), 20, 100),
+                antigravity_limits(
+                    agy_5h_window(0, Some(Utc::now() + ChronoDuration::hours(5))),
+                    full_active.clone(),
+                    20,
+                    100,
+                ),
+            ]),
+            Some(&mut activator),
+            &mut state,
+            true,
+            true,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(activator.calls, vec![ActivationPool::Primary]);
+        assert!(matches!(events.last(), Some(WorkerEvent::LimitsUpdated(_))));
+
+        // Exhausted antigravity-gemini-weekly blocks primary, while secondary
+        // activates independently when enabled.
+        let mut activator = MultiPoolActivator::new();
+        let mut state = ActivationState::default();
+        tick(
+            &mut ScriptedProvider::new(vec![
+                antigravity_limits(inactive.clone(), inactive.clone(), 100, 10),
+                antigravity_limits(
+                    inactive.clone(),
+                    agy_5h_window(0, Some(Utc::now() + ChronoDuration::hours(5))),
+                    100,
+                    10,
+                ),
+            ]),
+            Some(&mut activator),
+            &mut state,
+            true,
+            true,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(activator.calls, vec![ActivationPool::Secondary]);
+
+        // Secondary toggle off prevents Claude + GPT activation even when both
+        // pools are inactive and primary toggle is on.
+        let mut activator = MultiPoolActivator::new();
+        let mut state = ActivationState::default();
+        tick(
+            &mut ScriptedProvider::new(vec![
+                antigravity_limits(inactive.clone(), inactive.clone(), 10, 10),
+                antigravity_limits(
+                    agy_5h_window(0, Some(Utc::now() + ChronoDuration::hours(5))),
+                    inactive,
+                    10,
+                    10,
+                ),
+            ]),
+            Some(&mut activator),
+            &mut state,
+            true,
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(activator.calls, vec![ActivationPool::Primary]);
+    }
+
+    #[test]
+    fn antigravity_schedules_and_partial_failures_track_each_pool_separately() {
+        use crate::settings::ActivationTarget;
+
+        let past_local = (Utc::now() - ChronoDuration::minutes(1)).with_timezone(&Local);
+        let past_day = past_local.weekday().num_days_from_monday() as u8;
+        let past_minutes = (past_local.hour() * 60 + past_local.minute()) as u16;
+        let inactive = agy_5h_window(0, None);
+        let schedule = ScheduledActivation {
+            id: "agy-both".into(),
+            provider_id: "antigravity".into(),
+            weekday: past_day,
+            weekdays: vec![past_day],
+            time_minutes: past_minutes,
+            enabled: true,
+            target: ActivationTarget::Both,
+        };
+
+        let mut activator = MultiPoolActivator::new();
+        activator.fail_pool = Some(ActivationPool::Secondary);
+        let mut state = ActivationState::default();
+        let events = tick(
+            &mut ScriptedProvider::new(vec![antigravity_limits(
+                inactive.clone(),
+                inactive.clone(),
+                10,
+                10,
+            )]),
+            Some(&mut activator),
+            &mut state,
+            false,
+            false,
+            std::slice::from_ref(&schedule),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            activator.calls,
+            vec![ActivationPool::Primary, ActivationPool::Secondary]
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::ActivationSucceeded(ActivationPool::Primary)
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::ActivationFailed(ActivationPool::Secondary, _)
+        )));
+
+        // Retry on the next tick runs only the failed secondary pool; primary
+        // stays recorded as fired.
+        activator.calls.clear();
+        activator.fail_pool = None;
+        let events = tick(
+            &mut ScriptedProvider::new(vec![antigravity_limits(
+                inactive.clone(),
+                inactive,
+                10,
+                10,
+            )]),
+            Some(&mut activator),
+            &mut state,
+            false,
+            false,
+            std::slice::from_ref(&schedule),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(activator.calls, vec![ActivationPool::Secondary]);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::ActivationSucceeded(ActivationPool::Secondary)
+        )));
+
+        // A 6-hour schedule guard on Primary must not block Secondary auto-activation.
+        let future_local = (Utc::now() + ChronoDuration::hours(2)).with_timezone(&Local);
+        let future_day = future_local.weekday().num_days_from_monday() as u8;
+        let future_minutes = (future_local.hour() * 60 + future_local.minute()) as u16;
+        let primary_guard = ScheduledActivation {
+            id: "agy-prim-guard".into(),
+            provider_id: "antigravity".into(),
+            weekday: future_day,
+            weekdays: vec![future_day],
+            time_minutes: future_minutes,
+            enabled: true,
+            target: ActivationTarget::Primary,
+        };
+        let mut guarded_activator = MultiPoolActivator::new();
+        let mut clean_state = ActivationState::default();
+        tick(
+            &mut ScriptedProvider::new(vec![antigravity_limits(
+                agy_5h_window(0, None),
+                agy_5h_window(0, None),
+                10,
+                10,
+            )]),
+            Some(&mut guarded_activator),
+            &mut clean_state,
+            true,
+            true,
+            &[primary_guard],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(guarded_activator.calls, vec![ActivationPool::Secondary]);
     }
 }

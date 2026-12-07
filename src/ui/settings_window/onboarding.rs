@@ -1037,4 +1037,18 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(before, after);
     }
+
+    #[test]
+    fn onboarding_automatic_activation_never_enables_antigravity_secondary_pool() {
+        let mut settings = Settings::default();
+        apply_onboarding_choices(&mut settings, [true; DRIVERS], Some(true));
+        let antigravity = settings
+            .instances
+            .iter()
+            .find(|instance| instance.driver == ProviderKind::Antigravity)
+            .expect("antigravity instance");
+        assert!(antigravity.enabled);
+        assert!(antigravity.auto_activation);
+        assert!(!antigravity.auto_activation_secondary);
+    }
 }
