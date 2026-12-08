@@ -1,12 +1,18 @@
+import type { MetricSnapshot, ProviderSnapshot, WindowSnapshot } from "./bridge";
+
 /** Fighting-game burst when a watched limit resets. Preview: streamdeck/preview/reset-burst.html */
 export const RESET_BURST_DURATION_MS = 5000;
 export const RESET_BURST_APPEAR_MS = 1000;
 export const RESET_BURST_FRAME_MS = 33;
 
-export interface LimitWindow {
-  used_percent: number | null;
-  remaining_percent: number | null;
-  resets_at: string | null;
+const ANTIGRAVITY_WEEKLY_METRICS = new Map([
+  ["antigravity.gemini", "antigravity.geminiWeekly"],
+  ["antigravity.thirdParty", "antigravity.thirdPartyWeekly"],
+]);
+
+export interface WatchedLimits {
+  provider: ProviderSnapshot;
+  metrics: MetricSnapshot[];
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -47,7 +53,7 @@ function slam(progress: number, fromX: number): { x: number; scale: number; opac
   };
 }
 
-function windowReset(previous: LimitWindow, next: LimitWindow): boolean {
+function windowReset(previous: WindowSnapshot, next: WindowSnapshot): boolean {
   const remainingJump =
     previous.remaining_percent != null
     && next.remaining_percent != null
@@ -69,13 +75,36 @@ function windowReset(previous: LimitWindow, next: LimitWindow): boolean {
   return next.used_percent != null && next.used_percent <= 20;
 }
 
-export function didLimitsReset(previous: LimitWindow[], next: LimitWindow[]): boolean {
-  const count = Math.min(previous.length, next.length);
-  if (count === 0) return false;
-  for (let index = 0; index < count; index += 1) {
-    if (windowReset(previous[index], next[index])) return true;
-  }
-  return false;
+function antigravityWindowReset(previous: WindowSnapshot, metric: MetricSnapshot, provider: ProviderSnapshot, sampledAt: number): boolean {
+  const next = metric.window;
+  // agy may move an idle deadline on every read or revise the reported balance
+  // mid-window. Require a spent allowance to refill after its old deadline.
+  if (previous.used_percent == null || previous.used_percent <= 0 || next.used_percent !== 0) return false;
+  if (!previous.resets_at || !(Date.parse(previous.resets_at) <= sampledAt)) return false;
+  if (previous.duration_minutes == null || previous.duration_minutes !== next.duration_minutes) return false;
+
+  const weeklyId = ANTIGRAVITY_WEEKLY_METRICS.get(metric.id);
+  const weekly = provider.metrics.find(item => item.id === weeklyId)?.window;
+  if (weekly?.remaining_percent === 0) return false;
+
+  // agy can report an idle 5h window with either a sliding deadline or no deadline.
+  if (next.resets_at === null) return weeklyId !== undefined && next.duration_minutes === 300;
+  return Date.parse(next.resets_at) > sampledAt;
+}
+
+export function didLimitsReset(previous: WatchedLimits, next: WatchedLimits): boolean {
+  if (previous.provider.id !== next.provider.id || previous.provider.kind !== next.provider.kind) return false;
+  const antigravity = next.provider.kind === "antigravity";
+  const sampledAt = Date.parse(next.provider.sampled_at);
+  if (antigravity && !(sampledAt > Date.parse(previous.provider.sampled_at))) return false;
+
+  return next.metrics.some(metric => {
+    const before = previous.metrics.find(item => item.id === metric.id);
+    if (!before) return false;
+    return antigravity
+      ? antigravityWindowReset(before.window, metric, next.provider, sampledAt)
+      : windowReset(before.window, metric.window);
+  });
 }
 
 function speedLines(ms: number, opacity: number, spin: number): string {

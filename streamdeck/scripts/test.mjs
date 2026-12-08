@@ -9,16 +9,19 @@ import typescript from "@rollup/plugin-typescript";
 const directory = await mkdtemp(path.join(tmpdir(), "minibar-streamdeck-tests-"));
 try {
   const bundle = await rollup({
-    input: "src/render.ts",
+    input: { render: "src/render.ts", "reset-burst": "src/reset-burst.ts" },
     external: id => id.startsWith("node:"),
     plugins: [typescript({ tsconfig: "./tsconfig.json" })],
   });
-  const output = path.join(directory, "render.mjs");
-  await bundle.write({ file: output, format: "es" });
+  await bundle.write({ dir: directory, entryFileNames: "[name].mjs", format: "es" });
   await bundle.close();
-  const result = spawnSync(process.execPath, ["--test", "tests/instances.test.mjs"], {
+  const result = spawnSync(process.execPath, ["--test", "tests/*.test.mjs"], {
     stdio: "inherit",
-    env: { ...process.env, MINIBAR_RENDER_TEST_MODULE: pathToFileURL(output).href },
+    env: {
+      ...process.env,
+      MINIBAR_RENDER_TEST_MODULE: pathToFileURL(path.join(directory, "render.mjs")).href,
+      MINIBAR_RESET_TEST_MODULE: pathToFileURL(path.join(directory, "reset-burst.mjs")).href,
+    },
   });
   process.exitCode = result.status ?? 1;
 } finally {

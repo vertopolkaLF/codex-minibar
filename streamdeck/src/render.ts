@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { JsonObject } from "@elgato/utils";
 
-import type { ProviderSnapshot, SnapshotResponse, WindowSnapshot } from "./bridge";
+import type { MetricSnapshot, ProviderSnapshot, SnapshotResponse, WindowSnapshot } from "./bridge";
 
 export type ValueMode = "remaining" | "used";
 export type Presentation =
@@ -504,11 +504,6 @@ function hasWindowData(window: WindowSnapshot): boolean {
   return window.used_percent !== null || window.resets_at !== null;
 }
 
-function metricWindow(provider: ProviderSnapshot, metricId: string): MetricRow | null {
-  const metric = provider.metrics.find(item => item.id === metricId);
-  return metric ? { label: metric.label, window: metric.window } : null;
-}
-
 function defaultMetricIds(provider: ProviderSnapshot): string[] {
   return provider.metrics
     .filter(metric => hasWindowData(metric.window))
@@ -516,20 +511,15 @@ function defaultMetricIds(provider: ProviderSnapshot): string[] {
     .slice(0, 3);
 }
 
-function rowsFor(provider: ProviderSnapshot, settings: ActionSettings): MetricRow[] {
+export function watchedMetrics(provider: ProviderSnapshot, settings: ActionSettings): MetricSnapshot[] {
   const configuredIds = settings.widget === "single_limit"
     ? [settings.singleMetricId || settings.metricIds[0] || defaultMetricIds(provider)[0]]
     : (settings.metricIds.length ? settings.metricIds : defaultMetricIds(provider)).slice(0, 2);
   return configuredIds
     .filter((id): id is string => Boolean(id))
-    .map(id => metricWindow(provider, id))
-    .filter((item): item is MetricRow => item !== null)
+    .map(id => provider.metrics.find(metric => metric.id === id))
+    .filter((metric): metric is MetricSnapshot => metric !== undefined)
     .slice(0, 3);
-}
-
-export function watchedWindows(provider: ProviderSnapshot | null, settings: ActionSettings): WindowSnapshot[] {
-  if (!provider) return [];
-  return rowsFor(provider, settings).map(row => row.window);
 }
 
 function displayedValue(row: MetricRow, settings: ActionSettings): number | null {
@@ -1043,7 +1033,7 @@ function renderResetCountdown(rows: MetricRow[], settings: ActionSettings): stri
 function renderSvg(provider: ProviderSnapshot | null, settings: ActionSettings, connected: boolean): string {
   if (!connected) return renderOffline(settings);
   if (!provider) return renderNoData(settings);
-  const rows = rowsFor(provider, settings);
+  const rows = watchedMetrics(provider, settings);
   if (rows.length === 0) return renderNoData(settings);
   switch (settings.presentation) {
     case "numbers":

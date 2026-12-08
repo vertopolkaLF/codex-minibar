@@ -19,7 +19,7 @@ import {
   normalizeSettings,
   renderIndicator,
   selectedProvider,
-  watchedWindows,
+  watchedMetrics,
   type ActionSettings,
 } from "./render";
 import {
@@ -27,7 +27,7 @@ import {
   RESET_BURST_FRAME_MS,
   didLimitsReset,
   renderResetBurstImage,
-  type LimitWindow,
+  type WatchedLimits,
 } from "./reset-burst";
 
 type Binding = { action: KeyAction<ActionSettings>; settings: ActionSettings };
@@ -45,7 +45,7 @@ const SNAPSHOT_CACHE_MS = 60_000;
 const bridge = new MinibarBridge();
 const bindings = new Map<string, Binding>();
 const pendingPresses = new Map<string, PendingPress>();
-const previousWindows = new Map<string, LimitWindow[]>();
+const previousLimits = new Map<string, WatchedLimits>();
 const bursts = new Map<string, { startedAt: number; timer: NodeJS.Timeout }>();
 let latestSnapshot: SnapshotResponse | null = null;
 let snapshotReceivedAt = 0;
@@ -101,17 +101,17 @@ function startBurst(binding: Binding): void {
 }
 
 async function applySnapshot(binding: Binding, connected: boolean): Promise<void> {
-  const next = connected
-    ? watchedWindows(providerFor(binding.settings), binding.settings)
-    : [];
-  const previous = previousWindows.get(binding.action.id);
-  previousWindows.set(binding.action.id, next);
+  const provider = connected ? providerFor(binding.settings) : null;
+  const next = provider ? { provider, metrics: watchedMetrics(provider, binding.settings) } : null;
+  const previous = previousLimits.get(binding.action.id);
+  if (next) previousLimits.set(binding.action.id, next);
+  else previousLimits.delete(binding.action.id);
   if (!connected) {
     stopBurst(binding.action.id);
     await paint(binding, false);
     return;
   }
-  if (previous && !bursts.has(binding.action.id) && didLimitsReset(previous, next)) {
+  if (previous && next && !bursts.has(binding.action.id) && didLimitsReset(previous, next)) {
     startBurst(binding);
     return;
   }
@@ -178,7 +178,7 @@ async function runClickAction(action: KeyAction<ActionSettings>, settings: Actio
         : (settings.cycleIndex + 1) % settings.cycleProviders.length;
       const nextSettings = { ...settings, cycleIndex: nextIndex };
       stopBurst(action.id);
-      previousWindows.delete(action.id);
+      previousLimits.delete(action.id);
       const binding = bindings.get(action.id);
       if (binding) binding.settings = nextSettings;
       await action.setSettings(nextSettings);
@@ -226,7 +226,7 @@ export class QuotaIndicator extends SingletonAction<ActionSettings> {
   override onWillDisappear(ev: WillDisappearEvent<ActionSettings>): void {
     cancelPendingPress(ev.action.id);
     stopBurst(ev.action.id);
-    previousWindows.delete(ev.action.id);
+    previousLimits.delete(ev.action.id);
     bindings.delete(ev.action.id);
   }
 
@@ -236,7 +236,7 @@ export class QuotaIndicator extends SingletonAction<ActionSettings> {
     const binding = bindings.get(ev.action.id);
     if (!binding) return;
     stopBurst(ev.action.id);
-    previousWindows.delete(ev.action.id);
+    previousLimits.delete(ev.action.id);
     binding.settings = startSettings(ev.payload.settings);
     streamDeck.logger.info(`Quota Indicator settings updated: ${ev.action.id} provider=${binding.settings.provider} widget=${binding.settings.widget}`);
     void paint(binding, latestSnapshot !== null);
