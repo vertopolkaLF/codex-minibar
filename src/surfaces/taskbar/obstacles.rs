@@ -111,7 +111,7 @@ fn measure(automation: &IUIAutomation) -> Option<Obstacles> {
             UIA_AutomationIdPropertyId,
             UIA_BoundingRectanglePropertyId,
         ] {
-            cache.AddProperty(property).ok().ok()?;
+            cache.AddProperty(property).ok()?;
         }
         let root = automation.ElementFromHandle(taskbar).ok()?;
         let condition = automation.CreateTrueCondition().ok()?;

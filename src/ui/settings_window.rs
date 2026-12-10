@@ -56,7 +56,7 @@ const WINDOW_WIDTH: f32 = 1000.0;
 const WINDOW_HEIGHT: f32 = 740.0;
 // The layouts are not built for full-screen widths, so the windows cannot be
 // maximized and stop growing at this size.
-const WINDOW_MAX_SIZE: (f32, f32) = (1240.0, 960.0);
+pub(super) const WINDOW_MAX_SIZE: (f32, f32) = (1240.0, 960.0);
 /// Smallest Settings window that keeps rows, descriptions and controls readable.
 const WINDOW_MIN_SIZE: (f32, f32) = (860.0, 560.0);
 const ONBOARDING_WIDTH: f32 = 780.0;
@@ -191,20 +191,20 @@ pub fn publish_limits(limits: &crate::quota::limits::ProviderLimits) {
 }
 
 /// Execute a [`Command`] on the GPUI thread.
-pub(crate) fn handle(command: Command, state: &Arc<AppState>, cx: &mut AsyncApp) {
+pub(crate) async fn handle(command: Command, state: &Arc<AppState>, cx: &mut AsyncApp) {
     match command {
         Command::Open => {
             if focus_existing(&ONBOARDING_WINDOW, cx) || focus_existing(&SETTINGS_WINDOW, cx) {
                 return;
             }
-            open_settings_window(Arc::clone(state), cx);
+            open_settings_window(Arc::clone(state), cx).await;
         }
         Command::SignIn(provider) => {
             if focus_existing(&ONBOARDING_WINDOW, cx) {
                 return;
             }
             if !focus_existing(&SETTINGS_WINDOW, cx) {
-                open_settings_window(Arc::clone(state), cx);
+                open_settings_window(Arc::clone(state), cx).await;
             }
             let Some(handle) = SETTINGS_WINDOW.with(|slot| *slot.borrow()) else {
                 return;
@@ -218,7 +218,7 @@ pub(crate) fn handle(command: Command, state: &Arc<AppState>, cx: &mut AsyncApp)
                 return;
             }
             close_existing(&SETTINGS_WINDOW, cx);
-            open_onboarding_window(cx);
+            open_onboarding_window(cx).await;
         }
         Command::Sync(settings) => {
             with_settings_window(cx, |root, cx| root.apply_sync((*settings).clone(), cx));
@@ -239,7 +239,7 @@ pub(crate) fn handle(command: Command, state: &Arc<AppState>, cx: &mut AsyncApp)
                 return;
             }
             if !focus_existing(&SETTINGS_WINDOW, cx) {
-                open_settings_window(Arc::clone(state), cx);
+                open_settings_window(Arc::clone(state), cx).await;
             }
             with_settings_window(cx, |root, cx| {
                 root.open_tab(nav::Tab::Taskbar, cx);
@@ -253,7 +253,7 @@ pub(crate) fn handle(command: Command, state: &Arc<AppState>, cx: &mut AsyncApp)
                 return;
             }
             if !focus_existing(&SETTINGS_WINDOW, cx) {
-                open_settings_window(Arc::clone(state), cx);
+                open_settings_window(Arc::clone(state), cx).await;
             }
             with_settings_window(cx, |root, cx| root.open_tab(nav::Tab::Integrations, cx));
         }
@@ -276,7 +276,7 @@ fn with_settings_window(
 fn activate_window(window: &gpui::Window) {
     #[cfg(not(windows))]
     if let Some(token) = crate::platform::linux::instance::take_activation_token() {
-        window.activate_window_with_token(token);
+        crate::platform::linux::window::activate_window_with_token(window, token);
         return;
     }
     window.activate_window();
@@ -312,7 +312,6 @@ fn window_options(
     width: f32,
     height: f32,
     min: (f32, f32),
-    max: (f32, f32),
     cx: &gpui::App,
 ) -> WindowOptions {
     let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
@@ -330,61 +329,68 @@ fn window_options(
         is_resizable: true,
         is_minimizable: true,
         display_id: None,
+        // GPUI 0.3.0's D3D11 renderer clears `Opaque` to solid white, so Windows
+        // uses `MicaBackdrop` to keep the swap chain transparent for Mica
+        // (and falls back cleanly on Windows 10 where `Theme::new` paints opaque).
+        #[cfg(windows)]
+        window_background: WindowBackgroundAppearance::MicaBackdrop,
+        #[cfg(not(windows))]
         window_background: WindowBackgroundAppearance::Opaque,
         #[cfg(windows)]
         app_id: Some("CodexMinibar".into()),
         #[cfg(not(windows))]
         app_id: Some(crate::platform::linux::identity::APP_ID.into()),
         window_min_size: Some(size(px(min.0), px(min.1))),
-        window_max_size: Some(size(px(max.0), px(max.1))),
         // Linux: our own caption is the title bar. GPUI would otherwise ask
         // X11 and KDE window managers for a second, native one.
         window_decorations: (!cfg!(windows)).then_some(gpui::WindowDecorations::Client),
         tabbing_identifier: None,
+        ..Default::default()
     }
 }
 
-fn open_settings_window(state: Arc<AppState>, cx: &mut AsyncApp) {
-    let result = cx.update(|cx| {
-        let options = window_options(
+async fn open_settings_window(state: Arc<AppState>, cx: &mut AsyncApp) {
+    let options = cx.update(|cx| {
+        window_options(
             settings_window_title(),
             WINDOW_WIDTH,
             WINDOW_HEIGHT,
             WINDOW_MIN_SIZE,
-            WINDOW_MAX_SIZE,
             cx,
-        );
-        cx.open_window(options, |window, cx| {
+        )
+    });
+    match cx
+        .open_window(options, move |window, cx| {
             cx.new(|cx| window::SettingsWindow::new(state, window, cx))
         })
-    });
-    match result {
-        Ok(Ok(handle)) => {
+        .await
+    {
+        Ok(handle) => {
             SETTINGS_OPEN.store(true, Ordering::SeqCst);
             SETTINGS_WINDOW.with(|slot| *slot.borrow_mut() = Some(handle));
             let _ = handle.update(cx, |_, window, _| activate_window(window));
         }
-        Ok(Err(error)) => eprintln!("Could not open settings window: {error:#}"),
         Err(error) => eprintln!("Could not open settings window: {error:#}"),
     }
 }
 
-fn open_onboarding_window(cx: &mut AsyncApp) {
-    let result = cx.update(|cx| {
-        let options = window_options(
+async fn open_onboarding_window(cx: &mut AsyncApp) {
+    let options = cx.update(|cx| {
+        window_options(
             onboarding_window_title(),
             ONBOARDING_WIDTH,
             ONBOARDING_HEIGHT,
             (560.0, 420.0),
-            WINDOW_MAX_SIZE,
             cx,
-        );
-        cx.open_window(options, |window, cx| {
+        )
+    });
+    match cx
+        .open_window(options, |window, cx| {
             cx.new(|cx| onboarding::OnboardingWindow::new(window, cx))
         })
-    });
-    match result {
-        Ok(Ok(handle)) => {
+        .await
+    {
+        Ok(handle) => {
             ONBOARDING_OPEN.store(true, Ordering::SeqCst);
             ONBOARDING_WINDOW.with(|slot| *slot.borrow_mut() = Some(handle));
             // The popup stays up beside onboarding as a live preview of
@@ -394,7 +400,6 @@ fn open_onboarding_window(cx: &mut AsyncApp) {
             crate::ui::popup_window::ensure_shown(crate::ui::popup::Origin::PrimaryMonitor);
             let _ = handle.update(cx, |_, window, _| activate_window(window));
         }
-        Ok(Err(error)) => eprintln!("Could not open onboarding: {error:#}"),
         Err(error) => eprintln!("Could not open onboarding: {error:#}"),
     }
 }

@@ -10,7 +10,6 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -51,7 +50,7 @@ pub(crate) const CONTROL_RADIUS: f32 = 6.0;
 #[derive(Default)]
 pub(crate) struct Kit {
     pub(crate) theme: Theme,
-    text_system: Option<Arc<gpui::WindowTextSystem>>,
+    text_system: Option<Rc<gpui::WindowTextSystem>>,
     pub(crate) fx: Fx,
     heights: HashMap<u64, Rc<Cell<f32>>>,
     pub(crate) menus: Menus,
@@ -87,7 +86,7 @@ impl Kit {
 
     pub(crate) fn begin_frame(&mut self, theme: Theme, window: &Window) {
         self.theme = theme;
-        self.text_system = Some(Arc::clone(window.text_system()));
+        self.text_system = Some(Rc::clone(window.text_system()));
         let enabled = crate::ui::theme::animations_enabled();
         self.fx.begin_frame(enabled);
         self.hovers.begin_frame(enabled);
@@ -669,6 +668,7 @@ pub(crate) fn card_shadow(theme: &Theme) -> Vec<gpui::BoxShadow> {
         offset: point(px(0.0), px(1.0)),
         blur_radius: px(3.0),
         spread_radius: px(0.0),
+        inset: false,
     }]
 }
 
@@ -681,12 +681,14 @@ pub(crate) fn float_shadow(theme: &Theme, depth: f32) -> Vec<gpui::BoxShadow> {
             offset: point(px(0.0), px(1.0)),
             blur_radius: px(3.0),
             spread_radius: px(0.0),
+            inset: false,
         },
         gpui::BoxShadow {
             color: theme.shadow,
             offset: point(px(0.0), px(depth)),
             blur_radius: px(depth * 2.0),
             spread_radius: px(0.0),
+            inset: false,
         },
     ]
 }
@@ -2307,6 +2309,7 @@ pub(crate) fn slider(
                     offset: point(px(0.0), px(1.0)),
                     blur_radius: px(2.0),
                     spread_radius: px(0.0),
+                    inset: false,
                 }])
                 .flex()
                 .items_center()
@@ -2546,7 +2549,7 @@ pub(crate) fn dialog_sized(
                 .flex_col()
                 .gap(px(14.0))
                 .p(px(24.0))
-                .flex_shrink()
+                .flex_shrink_1()
                 .min_h_0()
                 .map(|el| match height {
                     Some(_) => el.flex_1().overflow_hidden(),
@@ -2713,7 +2716,7 @@ pub(crate) fn tooltip_host(
 /// Thin overlay scrollbar for a [`gpui::ScrollHandle`] container.
 pub(crate) fn scrollbar(k: &Kit, handle: &gpui::ScrollHandle) -> Option<AnyElement> {
     let bounds = handle.bounds();
-    let max = f32::from(handle.max_offset().height);
+    let max = f32::from(handle.max_offset().y);
     let view = f32::from(bounds.size.height);
     if max <= 0.5 || view <= 0.0 {
         return None;
@@ -3415,6 +3418,7 @@ fn picker_thumb(size: f32, fill: Hsla) -> gpui::Div {
             offset: point(px(0.0), px(1.0)),
             blur_radius: px(3.0),
             spread_radius: px(0.0),
+            inset: false,
         }])
 }
 

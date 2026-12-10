@@ -1058,7 +1058,9 @@ mod platform {
     /// RGBA rows to the ARGB32 (network byte order) pixmap SNI expects.
     fn icon_from_rgba(pixels: &[u8]) -> ksni::Icon {
         let data = pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|pixel| [pixel[3], pixel[0], pixel[1], pixel[2]])
             .collect();
         ksni::Icon {
@@ -1298,7 +1300,7 @@ mod tests {
         widget.presentation = TrayPresentation::Number;
         let pixels = render_widget(&widget, &provider_limits());
         assert_eq!(pixels.len(), ICON_SIZE * ICON_SIZE * 4);
-        assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
     }
 
     #[test]
@@ -1327,7 +1329,7 @@ mod tests {
         let limits = ProviderLimits::from_entries([(ProviderKind::Codex.into(), limits)]);
         let pixels = render_widget(&widget, &limits);
         assert_eq!(pixels.len(), ICON_SIZE * ICON_SIZE * 4);
-        assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
         assert_ne!(pixels, app_icon_pixels());
     }
 
@@ -1371,7 +1373,7 @@ mod tests {
             widget.presentation = presentation;
             let pixels = render_widget(&widget, &ProviderLimits::default());
             assert_eq!(pixels.len(), ICON_SIZE * ICON_SIZE * 4);
-            assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] != 0));
+            assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
             assert_ne!(pixels, app_icon_pixels());
         }
         let tooltip = widget_tooltip(&widget, &ProviderLimits::default());
@@ -1477,7 +1479,9 @@ mod tests {
         let pixels = render_widget(&widget, &limits);
 
         let colors = pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|pixel| pixel[3] != 0)
             .map(|pixel| [pixel[0], pixel[1], pixel[2]])
             .collect::<std::collections::HashSet<_>>();

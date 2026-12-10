@@ -5,7 +5,6 @@ edition = "2024"
 description = "Windows and Linux tray companion for monitoring AI tools usage"
 license = "Apache-2.0"
 repository = "https://github.com/vertopolkaLF/codex-minibar"
-homepage = "https://github.com/vertopolkaLF/codex-minibar"
 readme = "README.md"
 keywords = ["codex", "windows", "linux", "tray", "usage"]
 categories = ["command-line-utilities", "gui"]
@@ -35,22 +34,26 @@ ureq = { version = "2", default-features = false, features = ["tls", "native-tls
 rusqlite = { version = "0.37", features = ["bundled"] }
 zip = "2"
 zeroize = "1"
-# windows-rs is pinned to one commit so windows-core, windows and
-# windows-numerics always resolve to matching versions.
-windows-core = { git = "https://github.com/microsoft/windows-rs", rev = "07f344c019b8fdae4d398d4c2591596044cb416a" }
-gpui = { version = "0.2.2", default-features = false }
+# windows-rs matches GPUI 0.3.0's crates.io version so windows-core,
+# windows and windows-numerics resolve to one set.
+windows-core = "0.62"
+gpui = { version = "0.3.0", default-features = false }
 futures = "0.3"
 raw-window-handle = "0.6"
-resvg = { version = "0.45", default-features = false }
+resvg = { version = "0.49", default-features = false }
 smallvec = "1"
 unicode-segmentation = "1"
 fluent-bundle = "0.16"
 unic-langid = "0.9"
 
 [target.'cfg(windows)'.dependencies]
-windows-numerics = { git = "https://github.com/microsoft/windows-rs", rev = "07f344c019b8fdae4d398d4c2591596044cb416a" }
+windows-numerics = "0.3"
 tray-icon = { version = "0.24", default-features = false }
-windows = { git = "https://github.com/microsoft/windows-rs", rev = "07f344c019b8fdae4d398d4c2591596044cb416a", default-features = false, features = [
+# Depend on the Windows backend directly rather than `gpui_platform`, which
+# enables `gpui/windows-manifest` and conflicts with our own manifest in build.rs.
+gpui_platform_windows = { version = "0.3.0", default-features = false, features = ["d3d11"] }
+gpui_renderer_d3d11 = "0.3.0"
+windows = { version = "0.62", default-features = false, features = [
     "std",
     "Foundation",
     "Graphics_Effects",
@@ -78,19 +81,23 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphic
 # StatusNotifierItem tray, notifications, the XDG portal and, through oo7
 # (already used by GPUI), the Secret Service.
 [target.'cfg(not(windows))'.dependencies]
-ashpd = { version = "0.12", default-features = false, features = ["async-std"] }
-# GPUI's renderer, probed at startup to pick the AppImage's software Vulkan
-# fallback (src/platform/linux/vulkan.rs). Keep it on GPUI's version.
-blade-graphics = "0.7"
+ashpd = { version = "0.13", default-features = false, features = ["async-io"] }
 flate2 = "1"
-font-kit = { package = "zed-font-kit", version = "0.14.1-zed", features = ["source-fontconfig-dlopen"] }
-# The workspace-wide entry disables GPUI's defaults (Windows needs none of
-# them); Linux needs its Wayland and X11 backends, or GPUI runs headless.
-gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11", "keep-alive"] }
+font-kit = { package = "zed-font-kit", version = "0.3.0", features = ["source-fontconfig-dlopen"] }
+# Depend on the Linux backend directly with Wayland and X11 enabled, or GPUI
+# runs headless.
+gpui_platform_linux = { version = "0.3.0", default-features = false, features = ["wayland", "x11"] }
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 libc = "0.2"
-oo7 = { version = "0.5", default-features = false, features = ["async-std", "native_crypto"] }
+oo7 = { version = "0.7", default-features = false, features = ["async-std", "native_crypto"] }
 tar = { version = "0.4", default-features = false }
+wayland-backend = { version = "0.3", default-features = false, features = ["client_system", "dlopen"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging"] }
+# GPUI's renderer, probed at startup to pick the AppImage's software Vulkan
+# fallback (src/platform/linux/vulkan.rs). Keep it on GPUI's version.
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
+x11rb = { version = "0.13", default-features = false }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [dev-dependencies]
@@ -113,16 +120,19 @@ panic = "abort"
 # for the normal `cargo run` / `cargo watch -x run` development workflow.
 [profile.dev.package]
 gpui = { opt-level = 3 }
+gpui_platform_windows = { opt-level = 3 }
+gpui_platform_linux = { opt-level = 3 }
+gpui_renderer_d3d11 = { opt-level = 3 }
+gpui_scheduler = { opt-level = 3 }
 taffy = { opt-level = 3 }
 resvg = { opt-level = 3 }
-rustybuzz = { opt-level = 3 }
+harfrust = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
 
-# GPUI 0.2.2 with its Windows blend state fixed to composite alpha (see the
-# `codex-minibar patch` note in vendor/gpui's directx_renderer.rs).
-# Translucent windows otherwise draw anti-aliased edges as gray hairlines.
+# GPUI's D3D11 renderer with optional live WARP software rendering
+# (see the `codex-minibar patch` notes in vendor/gpui_renderer_d3d11).
 [patch.crates-io]
-gpui = { path = "vendor/gpui" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 
 # HTTPS CONNECT tunnels use origin-form request targets (Cursor rejects absolute-form).
 ureq = { path = "vendor/ureq" }

@@ -49,10 +49,10 @@ pub(super) fn start(
         let mut host = Host { root, window: None };
         while let Some(command) = commands.next().await {
             if let PopupCommand::Settings(command) = command {
-                crate::ui::settings_window::handle(command, &settings_state, cx);
+                crate::ui::settings_window::handle(command, &settings_state, cx).await;
                 continue;
             }
-            host.handle(command, cx);
+            host.handle(command, cx).await;
             host.close_if_hidden(cx);
         }
     })
@@ -60,15 +60,13 @@ pub(super) fn start(
 }
 
 impl Host {
-    fn handle(&mut self, command: PopupCommand, cx: &mut AsyncApp) {
+    async fn handle(&mut self, command: PopupCommand, cx: &mut AsyncApp) {
         match command {
             PopupCommand::Publish(ui) => match self.window {
                 Some(window) => {
                     // GPUI cannot move an open window: open it again in the
                     // new spot. Only X11 honors the position at all.
-                    let uses_x11 = cx
-                        .update(|cx| cx.compositor_name() == "X11")
-                        .unwrap_or(false);
+                    let uses_x11 = cx.update(|cx| cx.compositor_name() == "X11");
                     let moved = uses_x11
                         && window
                             .update(cx, |root, _, _| {
@@ -78,39 +76,37 @@ impl Host {
                     let _ =
                         window.update(cx, |root, window, cx| root.apply_ui(*ui, Some(window), cx));
                     if moved {
-                        let _ = self.root.update(cx, |root, cx| root.begin_hide(cx));
+                        self.root.update(cx, |root, cx| root.begin_hide(cx));
                         crate::ui::popup::show(crate::ui::popup::Origin::Cursor);
                     }
                 }
                 None => {
-                    let _ = self
-                        .root
+                    self.root
                         .update(cx, |root, cx| root.apply_ui(*ui, None, cx));
                 }
             },
-            PopupCommand::Show { .. } => self.show(cx),
+            PopupCommand::Show { .. } => self.show(cx).await,
             PopupCommand::Hide => {
-                let _ = self.root.update(cx, |root, cx| root.begin_hide(cx));
+                self.root.update(cx, |root, cx| root.begin_hide(cx));
             }
             PopupCommand::SelectView(view) => {
-                let _ = self.root.update(cx, |root, cx| root.select_view(view, cx));
+                self.root.update(cx, |root, cx| root.select_view(view, cx));
             }
             PopupCommand::SelectNearest(provider) => {
-                let _ = self.root.update(cx, |root, cx| {
+                self.root.update(cx, |root, cx| {
                     if let Some(view) = root.nearest_view(provider, cx) {
                         root.select_view(view, cx);
                     }
                 });
             }
             PopupCommand::StartHomeEditing => {
-                let _ = self
-                    .root
+                self.root
                     .update(cx, |root, cx| root.set_home_editing(true, cx));
             }
             PopupCommand::AppearanceChanged => {
                 // Portal refreshes finish off-thread. Repaint Settings and
                 // onboarding too, so their next frame uses the new preference.
-                let _ = cx.update(|cx| cx.refresh_windows());
+                cx.update(|cx| cx.refresh_windows());
                 if let Some(window) = self.window {
                     let _ =
                         window.update(cx, |root, window, cx| root.appearance_changed(window, cx));
@@ -121,20 +117,16 @@ impl Host {
         }
     }
 
-    fn show(&mut self, cx: &mut AsyncApp) {
+    async fn show(&mut self, cx: &mut AsyncApp) {
         if self.window.is_some() {
             self.activate(cx);
             return;
         }
-        let Ok(monitor) = cx.update(|cx| primary_monitor(cx)) else {
-            return;
-        };
-        let Ok((width, height, placement)) = self.root.update(cx, |root, cx| {
+        let monitor = cx.update(primary_monitor);
+        let (width, height, placement) = self.root.update(cx, |root, cx| {
             let (width, height) = root.prepare_linux_open(monitor, cx);
             (width, height, root.ui.settings.popup_placement)
-        }) else {
-            return;
-        };
+        });
         let origin = window_origin(monitor, placement, (width, height));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -154,21 +146,22 @@ impl Host {
             window_background: WindowBackgroundAppearance::Transparent,
             app_id: Some(crate::platform::linux::identity::APP_ID.into()),
             window_min_size: None,
-            window_max_size: None,
             // The capsule draws its own rounded frame.
             window_decorations: Some(WindowDecorations::Client),
             tabbing_identifier: None,
+            inactive_frame_interval: None,
+            ..Default::default()
         };
         let root = self.root.clone();
-        let opened = cx.update(|cx| {
-            cx.open_window(options, move |window, cx| {
+        let window = match cx
+            .open_window(options, move |window, cx| {
                 root.update(cx, |root, cx| root.attach_window(window, cx));
                 root
             })
-        });
-        let window = match opened {
-            Ok(Ok(window)) => window,
-            Ok(Err(error)) | Err(error) => {
+            .await
+        {
+            Ok(window) => window,
+            Err(error) => {
                 eprintln!("could not open the popup window: {error:#}");
                 crate::ui::popup::set_lifecycle(false, false);
                 return;
@@ -182,7 +175,10 @@ impl Host {
         };
         let _ = window.update(cx, |root, window, cx| {
             root.begin_show(monitor, placement, window, cx);
-            window.set_always_on_top(root.ui.settings.popup_pinned);
+            crate::platform::linux::window::set_always_on_top(
+                window,
+                root.ui.settings.popup_pinned,
+            );
             activate_window(window);
         });
     }
@@ -198,10 +194,7 @@ impl Host {
         let Some(window) = self.window else {
             return;
         };
-        let visible = self
-            .root
-            .read_with(cx, |root, _| root.host.visible())
-            .unwrap_or(false);
+        let visible = self.root.read_with(cx, |root, _| root.host.visible());
         if !visible {
             self.window = None;
             let _ = window.update(cx, |_, window, _| window.remove_window());
@@ -211,7 +204,7 @@ impl Host {
 
 fn activate_window(window: &gpui::Window) {
     if let Some(token) = crate::platform::linux::instance::take_activation_token() {
-        window.activate_window_with_token(token);
+        crate::platform::linux::window::activate_window_with_token(window, token);
     } else {
         window.activate_window();
     }

@@ -15,10 +15,11 @@ env:
   # Full debuginfo makes Windows codegen/linking slow and bloats the cache;
   # line tables still give file:line in test panics.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  # Vendored gpui is a path dependency, so its mtime-based fingerprint is
-  # stale after every checkout and it always rebuilds. Cargo.toml builds it
-  # at opt-level 3 for local animation smoothness; CI only needs it to compile.
-  CI_CARGO_CONFIG: profile.dev.package.gpui.opt-level=0
+  # Vendored gpui_renderer_d3d11 is a path dependency, so its mtime-based
+  # fingerprint is stale after every checkout and it always rebuilds.
+  # Cargo.toml builds GPUI at opt-level 3 for local animation smoothness; CI
+  # only needs it to compile.
+  CI_CARGO_CONFIG: profile.dev.package.gpui_renderer_d3d11.opt-level=0
 
 jobs:
   format:
@@ -29,7 +30,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --package codex-minibar --check
@@ -42,7 +43,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -61,7 +62,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
@@ -86,7 +87,7 @@ jobs:
             libssl-dev libzstd-dev
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -116,7 +117,7 @@ jobs:
             mesa-vulkan-drivers libvulkan1
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-packages

@@ -1086,7 +1086,7 @@ fn decode_icon(bytes: &[u8]) -> Option<gpui::RenderImage> {
         image
     };
     let mut pixels = image.into_rgba8();
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Some(gpui::RenderImage::new(smallvec::smallvec![
@@ -1143,7 +1143,7 @@ fn follow_into_view(scroll: gpui::ScrollHandle, state: Rc<Cell<RevealState>>) ->
                 return;
             }
             let offset = scroll.offset();
-            let max = scroll.max_offset().height;
+            let max = scroll.max_offset().y;
             // GPUI clamps the offset to the content, which shrinks while a
             // preview above collapses; only a move elsewhere is the user's.
             let at_edge = offset.y >= px(-0.5) || offset.y <= -max + px(0.5);

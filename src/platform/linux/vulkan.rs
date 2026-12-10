@@ -1,9 +1,9 @@
 //! Software Vulkan fallback for the AppImage.
 //!
-//! GPUI renders through blade, which needs a Vulkan device with a few
-//! extensions; without one GPUI cannot start at all. Virtual machines, hosts
-//! without Vulkan drivers and headless test machines (the AppImage catalog's
-//! Xvfb) have none. The AppImage therefore carries Mesa's lavapipe, a CPU
+//! GPUI renders through `wgpu`, which requires a usable Vulkan or OpenGL
+//! device; without one GPUI cannot open windows. Virtual machines, hosts
+//! without GPU drivers and headless test machines (the AppImage catalog's
+//! Xvfb) may have none. The AppImage therefore carries Mesa's lavapipe, a CPU
 //! Vulkan driver, plus a Vulkan loader (`build-linux.sh`). At startup the host
 //! is probed the way GPUI will use it, and only when that fails is the loader
 //! pointed at lavapipe. Distribution packages carry no bundle, so this is a
@@ -60,11 +60,6 @@ pub unsafe fn select_driver() {
         unsafe { std::env::set_var(name, &manifest) };
     }
     let outcome = if host_renders() {
-        // The bundled lavapipe comes from the build host's Mesa. Before 24.1,
-        // Mesa presents to X servers without DRI3 (Xvfb, most VNC and remote
-        // servers) with 24-bit PutImage requests, which GPUI's 32-bit windows
-        // reject: they would stay black. Those servers get opaque windows.
-        gpui::set_x11_opaque_without_shm_present(true);
         "no usable Vulkan device; rendering with the bundled software driver (lavapipe)"
     } else {
         "no usable Vulkan device, and the bundled software driver (lavapipe) failed too"
@@ -109,7 +104,7 @@ fn bundle_dir(exe: &Path) -> Option<PathBuf> {
 }
 
 /// Makes `libvulkan.so.1` loadable, from the bundle if the host has none.
-/// blade loads the loader by its soname, which then resolves to the copy
+/// wgpu loads the loader by its soname, which then resolves to the copy
 /// already loaded here. The bundled loader still finds the host's drivers.
 fn ensure_loader(bundle: &Path) {
     if !dlopen(OsStr::new(LOADER), libc::RTLD_LOCAL) {
@@ -127,17 +122,14 @@ fn dlopen(name: &OsStr, scope: libc::c_int) -> bool {
     !unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | scope) }.is_null()
 }
 
-/// Whether GPUI's renderer can start: the same context GPUI creates.
+/// Whether GPUI's renderer can find an adapter using the same backends it enables.
 fn host_renders() -> bool {
-    // SAFETY: a throwaway context; it is dropped before GPUI creates its own.
-    unsafe {
-        blade_graphics::Context::init(blade_graphics::ContextDesc {
-            presentation: true,
-            validation: false,
-            ..Default::default()
-        })
-    }
-    .is_ok()
+    let backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    !futures::executor::block_on(instance.enumerate_adapters(backends)).is_empty()
 }
 
 #[cfg(test)]

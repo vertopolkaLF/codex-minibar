@@ -1,9 +1,10 @@
 //! Capsule-only desktop blur underneath GPUI's transparent swap chain.
 //!
-//! GPUI 0.2.2 owns the topmost DirectComposition target. Windows permits a
-//! second, non-topmost target on the same HWND, which hosts only our rounded
-//! SpriteVisual. Unlike ACCENT_ENABLE_ACRYLICBLURBEHIND, the host backdrop
-//! brush samples desktop content only where this clipped visual is painted.
+//! Our patched `gpui_renderer_d3d11` owns the topmost DirectComposition target.
+//! Windows permits a second, non-topmost target on the same HWND, which hosts
+//! only our rounded SpriteVisual. Unlike ACCENT_ENABLE_ACRYLICBLURBEHIND, the
+//! host backdrop brush samples desktop content only where this clipped visual
+//! is painted.
 //!
 //! Mica swaps the visual's brush for the compositor's blurred-wallpaper brush
 //! (the same source DWM's Mica uses), so it tints from the desktop wallpaper
@@ -222,18 +223,18 @@ impl Backdrop {
         let bounds = [x, y, width, height, radius];
         if self.last_geometry != Some(bounds) {
             let size = Vector2 {
-                x: width,
-                y: height,
+                X: width,
+                Y: height,
             };
             let radius = radius.max(0.0).min(width * 0.5).min(height * 0.5);
             let update = || -> windows_core::Result<()> {
                 self.geometry.SetSize(size)?;
                 self.geometry.SetCornerRadius(Vector2 {
-                    x: radius,
-                    y: radius,
+                    X: radius,
+                    Y: radius,
                 })?;
                 self.visual.SetSize(size)?;
-                self.visual.SetOffset(Vector3 { x, y, z: 0.0 })
+                self.visual.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })
             };
             if let Err(error) = update() {
                 // A partial update must not leave a stale glass rectangle.

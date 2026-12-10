@@ -992,7 +992,7 @@ impl PopupRoot {
         let plot = if self.cache_graph_paint() {
             plot.cached(plot_style.style().clone())
         } else {
-            plot
+            plot.into_element()
         };
         // Hover is a tiny independent overlay, not part of the cached plot.
         let overlay = canvas(
