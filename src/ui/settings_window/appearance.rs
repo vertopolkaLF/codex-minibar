@@ -1062,7 +1062,8 @@ impl SettingsWindow {
             self.font_picker.preview_task = None;
             cx.defer(end_font_preview);
             if input.read(cx).is_focused(window) {
-                window.focus(&self.focus_handle(cx));
+                let focus = self.focus_handle(cx);
+                window.focus(&focus, cx);
             }
         }
         let query = input.read(cx).text().trim().to_lowercase();
@@ -1166,7 +1167,8 @@ impl SettingsWindow {
                 picker.highlighted = None;
                 picker.reveal = None;
                 input.update(cx, |input, cx| input.set_text("", cx));
-                window.focus(&input.focus_handle(cx));
+                let focus = input.focus_handle(cx);
+                window.focus(&focus, cx);
                 cx.notify();
             })
         };

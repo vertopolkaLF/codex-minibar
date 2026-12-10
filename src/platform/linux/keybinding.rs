@@ -100,14 +100,12 @@ impl Accelerator {
             (*keysym).to_owned()
         } else if key.len() == 1 && key.chars().all(|c| c.is_ascii_alphanumeric()) {
             key.to_ascii_lowercase()
-        } else if let Some(number) = key
-            .strip_prefix('f')
-            .and_then(|n| n.parse::<u8>().ok())
-            .filter(|n| (1..=24).contains(n))
-        {
-            format!("F{number}")
         } else {
-            return None;
+            let number = key
+                .strip_prefix('f')
+                .and_then(|n| n.parse::<u8>().ok())
+                .filter(|n| (1..=24).contains(n))?;
+            format!("F{number}")
         };
         Some(Self {
             ctrl,

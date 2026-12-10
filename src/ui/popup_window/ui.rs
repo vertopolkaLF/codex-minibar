@@ -247,7 +247,15 @@ pub(crate) fn start(
 }
 
 fn run(state: Arc<AppState>, commands: futures::channel::mpsc::UnboundedReceiver<PopupCommand>) {
-    Application::new()
+    #[cfg(windows)]
+    let platform = std::rc::Rc::new(
+        gpui_platform_windows::WindowsPlatform::new(false)
+            .expect("failed to initialize Windows platform"),
+    );
+    #[cfg(not(windows))]
+    let platform = gpui_platform_linux::current_platform(false);
+    Application::with_platform(platform)
+        .with_quit_mode(gpui::QuitMode::Explicit)
         .with_assets(crate::ui::gui::assets::Assets)
         .run(move |cx| {
             crate::ui::gui::theme::register_bundled_fonts(cx);
@@ -290,21 +298,28 @@ fn open_windows_host(
         window_background: WindowBackgroundAppearance::Transparent,
         app_id: None,
         window_min_size: None,
-        window_max_size: None,
         window_decorations: None,
         tabbing_identifier: None,
-    };
-    let window = match cx.open_window(options, |window, cx| {
-        cx.new(|cx| PopupRoot::new(state, default_font, window, cx))
-    }) {
-        Ok(window) => window,
-        Err(error) => {
-            eprintln!("could not create the popup window: {error:#}");
-            return;
-        }
+        // Popup slides in before activation and slides out after focus loss;
+        // do not throttle inactive frames to 30 fps during those transitions.
+        inactive_frame_interval: None,
+        ..Default::default()
     };
 
     cx.spawn(async move |cx| {
+        let window = match cx
+            .open_window(options, move |window, cx| {
+                cx.new(|cx| PopupRoot::new(state, default_font, window, cx))
+            })
+            .await
+        {
+            Ok(window) => window,
+            Err(error) => {
+                eprintln!("could not create the popup window: {error:#}");
+                return;
+            }
+        };
+
         #[cfg(windows)]
         {
             let hwnd = window
@@ -322,17 +337,45 @@ fn open_windows_host(
         }
         while let Some(command) = commands.next().await {
             if let PopupCommand::Settings(command) = command {
-                crate::ui::settings_window::handle(command, &settings_state, cx);
+                crate::ui::settings_window::handle(command, &settings_state, cx).await;
                 continue;
             }
-            handle_command(command, &window, cx);
+            handle_command(command, &window, cx).await;
         }
     })
     .detach();
 }
 
 #[cfg(windows)]
-fn handle_command(
+fn reposition_windows_host(window: &gpui::WindowHandle<PopupRoot>, cx: &mut gpui::AsyncApp) {
+    let plan = window
+        .update(cx, |root, _, cx| {
+            let hwnd = root.host.hwnd?;
+            if !root.host.visible() {
+                return None;
+            }
+            let rect = root.prepare_geometry(None, false);
+            root.remember_floating_origin(rect, cx);
+            root.host.last_region = None;
+            cx.notify();
+            Some((hwnd, rect))
+        })
+        .ok()
+        .flatten();
+    if let Some((hwnd, rect)) = plan
+        && win32::window_rect(hwnd) != rect
+    {
+        win32::place_keep_order(hwnd, rect);
+        let _ = window.update(cx, |root, window, cx| {
+            root.host.last_region = None;
+            window.refresh();
+            cx.notify();
+        });
+    }
+}
+
+#[cfg(windows)]
+async fn handle_command(
     command: PopupCommand,
     window: &gpui::WindowHandle<PopupRoot>,
     cx: &mut gpui::AsyncApp,
@@ -357,7 +400,7 @@ fn handle_command(
                         .update(cx, |root, _, cx| root.animate_reposition(cx))
                         .unwrap_or(false);
                     if !animated {
-                        handle_command(PopupCommand::Reposition, window, cx);
+                        reposition_windows_host(window, cx);
                     }
                 }
             }
@@ -423,7 +466,7 @@ fn handle_command(
             let _ = window.update(cx, |root, window, cx| root.appearance_changed(window, cx));
         }
         PopupCommand::Settings(_) => {}
-        PopupCommand::Toast(notification) => toast::post(*notification, window, cx),
+        PopupCommand::Toast(notification) => toast::post(*notification, window, cx).await,
         PopupCommand::Raise => {
             #[cfg(windows)]
             {
@@ -440,38 +483,13 @@ fn handle_command(
         }
         PopupCommand::Reposition => {
             #[cfg(windows)]
-            {
-                let plan = window
-                    .update(cx, |root, _, cx| {
-                        let hwnd = root.host.hwnd?;
-                        if !root.host.visible() {
-                            return None;
-                        }
-                        let rect = root.prepare_geometry(None, false);
-                        root.remember_floating_origin(rect, cx);
-                        root.host.last_region = None;
-                        cx.notify();
-                        Some((hwnd, rect))
-                    })
-                    .ok()
-                    .flatten();
-                if let Some((hwnd, rect)) = plan
-                    && win32::window_rect(hwnd) != rect
-                {
-                    win32::place_keep_order(hwnd, rect);
-                    let _ = window.update(cx, |root, window, cx| {
-                        root.host.last_region = None;
-                        window.refresh();
-                        cx.notify();
-                    });
-                }
-            }
+            reposition_windows_host(window, cx);
         }
         PopupCommand::Moved => {
             #[cfg(windows)]
             {
                 let _ = window.update(cx, |root, _, cx| root.save_floating_position(cx));
-                handle_command(PopupCommand::Reposition, window, cx);
+                reposition_windows_host(window, cx);
             }
         }
         PopupCommand::ResizeHeight {

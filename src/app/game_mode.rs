@@ -579,7 +579,7 @@ mod os {
 
         #[test]
         fn proc_stat_handles_arbitrary_names_and_excludes_exited_processes() {
-            for state in [b'R', b'S', b'T', b'Z', b'X', b'x'] {
+            for state in *b"RSTZXx" {
                 let mut stat = b"123 (name-\xff with ) parentheses) ".to_vec();
                 stat.push(state);
                 stat.extend_from_slice(format!(" {} 12345 0", ["0"; 18].join(" ")).as_bytes());

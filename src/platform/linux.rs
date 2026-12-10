@@ -21,8 +21,8 @@ pub(crate) mod provider_env;
 pub(crate) mod resume;
 pub mod update;
 pub mod vulkan;
-
 pub mod wake;
+pub mod window;
 
 use std::io::Read;
 

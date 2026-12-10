@@ -104,7 +104,7 @@ fn apply_effects(settings: &Settings) {
     // Names and badges are read by every surface; publish them first.
     crate::providers::instances::publish(&settings.instances);
     #[cfg(windows)]
-    gpui::set_software_rendering(settings.software_rendering);
+    gpui_renderer_d3d11::set_software_rendering(settings.software_rendering);
     crate::surfaces::notifications::set_sound_enabled(settings.notifications.sound);
     crate::surfaces::notifications::set_follow_do_not_disturb(
         settings.notifications.follow_do_not_disturb,

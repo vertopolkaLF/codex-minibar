@@ -96,7 +96,7 @@ impl SettingsWindow {
                 software_rendering,
                 Self::h(cx, |this, value: bool, _, cx| {
                     #[cfg(windows)]
-                    gpui::set_software_rendering(value);
+                    gpui_renderer_d3d11::set_software_rendering(value);
                     this.edit(cx, move |settings| settings.software_rendering = value)
                 }),
             )]

@@ -453,8 +453,10 @@ fn parse_credential_blob(blob: &[u8]) -> Result<AntigravitySession> {
 fn decode_credential_text(blob: &[u8]) -> Result<String> {
     let mut text = if blob.starts_with(&[0xff, 0xfe]) || (blob.len() >= 2 && blob[1] == 0) {
         let utf16 = blob
-            .chunks_exact(2)
-            .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&bytes| u16::from_le_bytes(bytes))
             .collect::<Vec<_>>();
         String::from_utf16_lossy(&utf16)
             .trim_start_matches('\u{feff}')

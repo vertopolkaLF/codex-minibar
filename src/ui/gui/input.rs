@@ -260,7 +260,7 @@ impl TextInput {
         if self.disabled {
             return;
         }
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         self.is_selecting = true;
         if event.click_count >= 2 {
             self.move_to(0, cx);
@@ -588,14 +588,6 @@ struct PrepaintState {
     scroll_x: Pixels,
 }
 
-impl IntoElement for TextElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for TextElement {
     type RequestLayoutState = ();
     type PrepaintState = PrepaintState;
@@ -754,6 +746,8 @@ impl Element for TextElement {
             let _ = line.paint(
                 point(bounds.left() - scroll_x, bounds.top()),
                 window.line_height(),
+                gpui::TextAlign::Left,
+                None,
                 window,
                 cx,
             );

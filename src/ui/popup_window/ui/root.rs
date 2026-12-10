@@ -10,7 +10,7 @@ use std::{
 
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Context, Div, ElementId, Entity, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render, ScrollWheelEvent,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render, ScrollEvent,
     SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window,
     canvas, div, point, px,
 };
@@ -618,7 +618,10 @@ impl PopupRoot {
         if let Some(window) = window {
             #[cfg(not(windows))]
             if pinned_changed {
-                window.set_always_on_top(self.ui.settings.popup_pinned);
+                crate::platform::linux::window::set_always_on_top(
+                    window,
+                    self.ui.settings.popup_pinned,
+                );
             }
             self.refresh_palette(window);
         }
@@ -2116,7 +2119,7 @@ impl PopupRoot {
     pub(super) fn scroll_page(
         &mut self,
         view: PopupView,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         viewport_height: f32,
         cx: &mut Context<Self>,
     ) {
@@ -2612,10 +2615,9 @@ impl PopupRoot {
             .opacity(opacity)
             .child(content);
         if measure {
-            page =
-                page.on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
-                    this.scroll_page(view, event, viewport_height, cx);
-                }));
+            page = page.on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
+                this.scroll_page(view, event, viewport_height, cx);
+            }));
             // A growing shell can temporarily be shorter than its content.
             // Only show a scrollbar when the final shell cannot fit the page.
             let final_viewport = (self.target_height(view) - self.chrome_height()).max(0.0);

@@ -1088,6 +1088,7 @@ impl ToastHost {
                 offset: point(px(0.0), px(SHADOW_OFFSET)),
                 blur_radius: px(SHADOW_BLUR),
                 spread_radius: px(0.0),
+                inset: false,
             }])
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 this.set_hovered(id, *hovered, cx);
@@ -1373,11 +1374,15 @@ fn host_rect(popup_left: Option<i32>) -> super::win32::Rect {
 
 /// Shows `notification`, creating the host on first use. Runs on the GPUI
 /// thread from the command loop, outside any window borrow.
-pub(super) fn post(notification: Notification, popup: &WindowHandle<PopupRoot>, cx: &mut AsyncApp) {
+pub(super) async fn post(
+    notification: Notification,
+    popup: &WindowHandle<PopupRoot>,
+    cx: &mut AsyncApp,
+) {
     let handle = match HOST.with(|slot| *slot.borrow()) {
         Some(handle) => handle,
         None => {
-            let Some(handle) = open_host(*popup, cx) else {
+            let Some(handle) = open_host(*popup, cx).await else {
                 return;
             };
             HOST.with(|slot| *slot.borrow_mut() = Some(handle));
@@ -1414,7 +1419,10 @@ pub(super) fn post(notification: Notification, popup: &WindowHandle<PopupRoot>, 
     let _ = appear;
 }
 
-fn open_host(popup: WindowHandle<PopupRoot>, cx: &mut AsyncApp) -> Option<WindowHandle<ToastHost>> {
+async fn open_host(
+    popup: WindowHandle<PopupRoot>,
+    cx: &mut AsyncApp,
+) -> Option<WindowHandle<ToastHost>> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(0.0), px(0.0)),
@@ -1431,17 +1439,20 @@ fn open_host(popup: WindowHandle<PopupRoot>, cx: &mut AsyncApp) -> Option<Window
         window_background: WindowBackgroundAppearance::Transparent,
         app_id: None,
         window_min_size: None,
-        window_max_size: None,
         window_decorations: None,
         tabbing_identifier: None,
+        // Toasts never take focus; keep their slide animations at full refresh rate.
+        inactive_frame_interval: None,
+        ..Default::default()
     };
-    let handle = match cx.update(|cx| {
-        cx.open_window(options, |window, cx| {
+    let handle = match cx
+        .open_window(options, move |window, cx| {
             cx.new(|cx| ToastHost::new(popup, window, cx))
         })
-    }) {
-        Ok(Ok(handle)) => handle,
-        Ok(Err(error)) | Err(error) => {
+        .await
+    {
+        Ok(handle) => handle,
+        Err(error) => {
             eprintln!("could not create the notification window: {error:#}");
             return None;
         }

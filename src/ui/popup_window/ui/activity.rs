@@ -8,7 +8,7 @@ use std::{
 use chrono::NaiveDate;
 use gpui::{
     AnyElement, AnyView, AppContext, ClickEvent, Context, Entity, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Render, ScrollWheelEvent, SharedString,
+    InteractiveElement, IntoElement, ParentElement, Render, ScrollEvent, SharedString,
     StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 
@@ -866,7 +866,7 @@ impl PopupRoot {
             let bar = if cache_paint {
                 bar.cached(cached_style.style().clone())
             } else {
-                bar
+                bar.into_element()
             };
             let chart_for_hover = chart.clone();
             let chart_for_wheel = chart.clone();
@@ -913,32 +913,30 @@ impl PopupRoot {
                 let bucket_for_page = bucket.clone();
                 let models_for_page = models.clone();
                 let hidden_for_page = Arc::clone(&hidden);
-                slot = slot.on_scroll_wheel(cx.listener(
-                    move |this, event: &ScrollWheelEvent, _, cx| {
-                        let delta = f32::from(event.delta.pixel_delta(px(20.0)).y);
-                        if delta == 0.0 {
-                            return;
-                        }
-                        cx.stop_propagation();
-                        let Some(state) = this.charts.get_mut(&chart_for_wheel) else {
-                            return;
-                        };
-                        state.model_page = next_page(state.model_page, pages, delta);
-                        let page = state.model_page;
-                        let content = this.activity_tip(
-                            &bucket_for_page,
-                            models_for_page.as_deref(),
-                            true,
-                            cost_mode,
-                            page,
-                            &hidden_for_page,
-                        );
-                        if let Some(tip) = this.tip.as_mut() {
-                            tip.content = TipContent::Activity(content);
-                        }
-                        cx.notify();
-                    },
-                ));
+                slot = slot.on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
+                    let delta = f32::from(event.delta.pixel_delta(px(20.0)).y);
+                    if delta == 0.0 {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let Some(state) = this.charts.get_mut(&chart_for_wheel) else {
+                        return;
+                    };
+                    state.model_page = next_page(state.model_page, pages, delta);
+                    let page = state.model_page;
+                    let content = this.activity_tip(
+                        &bucket_for_page,
+                        models_for_page.as_deref(),
+                        true,
+                        cost_mode,
+                        page,
+                        &hidden_for_page,
+                    );
+                    if let Some(tip) = this.tip.as_mut() {
+                        tip.content = TipContent::Activity(content);
+                    }
+                    cx.notify();
+                }));
             }
             bars = bars.child(slot);
         }
@@ -1387,7 +1385,7 @@ impl PopupRoot {
                 div().absolute().top_0().left_0().child(
                     gpui::deferred(
                         gpui::anchored()
-                            .anchor(gpui::Corner::BottomLeft)
+                            .anchor(gpui::Anchor::BottomLeft)
                             .snap_to_window_with_margin(px(8.0))
                             .child(panel),
                     )

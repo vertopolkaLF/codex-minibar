@@ -81,7 +81,7 @@ impl SettingsWindow {
                         ..ShortcutDialog::default()
                     });
                     // Text fields would otherwise consume the keystrokes.
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     cx.notify();
                 }))
                 .render(k),

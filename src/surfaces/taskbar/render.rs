@@ -250,8 +250,8 @@ fn truncate(label: &str) -> String {
 fn on_circle(center: Vector2, radius: f32, turn: f32) -> Vector2 {
     let angle = turn * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
     Vector2 {
-        x: center.x + radius * angle.cos(),
-        y: center.y + radius * angle.sin(),
+        X: center.X + radius * angle.cos(),
+        Y: center.Y + radius * angle.sin(),
     }
 }
 
@@ -370,7 +370,7 @@ impl Renderer {
                 size,
                 w!(""),
             )?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).ok()?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             format
         };
         self.formats.insert(key, format.clone());
@@ -385,7 +385,7 @@ impl Renderer {
                 .dwrite
                 .CreateTextLayout(&wide, &format, 4096.0, 256.0)?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
-            layout.GetMetrics(&mut metrics).ok()?;
+            layout.GetMetrics(&mut metrics)?;
             Ok(Line {
                 layout,
                 width: metrics.widthIncludingTrailingWhitespace,
@@ -417,12 +417,12 @@ impl Renderer {
                 size,
                 w!(""),
             )?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).ok()?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             let layout = self
                 .dwrite
                 .CreateTextLayout(&wide, &format, max_width, 256.0)?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
-            layout.GetMetrics(&mut metrics).ok()?;
+            layout.GetMetrics(&mut metrics)?;
             Ok(Line {
                 layout,
                 width: metrics.widthIncludingTrailingWhitespace,
@@ -971,8 +971,8 @@ impl Renderer {
                 radius -= stroke + gap;
             }
             prims.push(Prim::Ring {
-                cx: center.x,
-                cy: center.y,
+                cx: center.X,
+                cy: center.Y,
                 radius,
                 stroke,
                 row: index,
@@ -994,8 +994,8 @@ impl Renderer {
             Self::leading_icon(view, metrics, &mut prims)
         };
         let center = Vector2 {
-            x: x + diameter / 2.0,
-            y: metrics.thickness / 2.0,
+            X: x + diameter / 2.0,
+            Y: metrics.thickness / 2.0,
         };
         let hole = Self::concentric(view, center, diameter, &mut prims);
         if inside
@@ -1006,8 +1006,8 @@ impl Renderer {
             if size >= 8.0 {
                 prims.push(Prim::Icon {
                     icon,
-                    x: center.x - size / 2.0,
-                    y: center.y - size / 2.0,
+                    x: center.X - size / 2.0,
+                    y: center.Y - size / 2.0,
                     size,
                 });
             }
@@ -1045,8 +1045,8 @@ impl Renderer {
         let row = &view.rows[index];
         let stroke = 2.5;
         prims.push(Prim::Ring {
-            cx: center.x,
-            cy: center.y,
+            cx: center.X,
+            cy: center.Y,
             radius: (diameter - stroke) / 2.0,
             stroke,
             row: index,
@@ -1058,8 +1058,8 @@ impl Renderer {
         }
         let text = self.dial_text(row, diameter)?;
         prims.push(Prim::Text {
-            x: center.x - text.width / 2.0,
-            y: center.y - text.height / 2.0,
+            x: center.X - text.width / 2.0,
+            y: center.Y - text.height / 2.0,
             layout: text.layout,
             tone: Self::value_tone(row),
         });
@@ -1088,8 +1088,8 @@ impl Renderer {
                 x += ROW_ICON + ROW_ICON_GAP;
             }
             let center = Vector2 {
-                x: x + diameter / 2.0,
-                y: metrics.thickness / 2.0,
+                X: x + diameter / 2.0,
+                Y: metrics.thickness / 2.0,
             };
             self.dial(view, index, center, diameter, &mut prims)?;
             x += diameter;
@@ -1181,8 +1181,8 @@ impl Renderer {
                 .min(room);
                 for (index, row) in view.rows.iter().enumerate() {
                     let center = Vector2 {
-                        x: middle,
-                        y: y + diameter / 2.0,
+                        X: middle,
+                        Y: y + diameter / 2.0,
                     };
                     if style == TaskbarWidgetStyle::Dials {
                         if view.row_icons() {
@@ -1196,8 +1196,8 @@ impl Renderer {
                             y += ROW_ICON + ROW_ICON_GAP;
                         }
                         let center = Vector2 {
-                            x: middle,
-                            y: y + diameter / 2.0,
+                            X: middle,
+                            Y: y + diameter / 2.0,
                         };
                         self.dial(view, index, center, diameter, &mut prims)?;
                         y += diameter + DIAL_GAP;
@@ -1205,8 +1205,8 @@ impl Renderer {
                     }
                     let stroke = 3.0;
                     prims.push(Prim::Ring {
-                        cx: center.x,
-                        cy: center.y,
+                        cx: center.X,
+                        cy: center.Y,
                         radius: (diameter - stroke) / 2.0,
                         stroke,
                         row: index,
@@ -1217,8 +1217,8 @@ impl Renderer {
                         let size = (diameter * 0.46).round();
                         prims.push(Prim::Icon {
                             icon: row.icon.clone(),
-                            x: center.x - size / 2.0,
-                            y: center.y - size / 2.0,
+                            x: center.X - size / 2.0,
+                            y: center.Y - size / 2.0,
                             size,
                         });
                     }
@@ -1235,8 +1235,8 @@ impl Renderer {
             TaskbarWidgetStyle::Nested => {
                 let diameter = NESTED.min(room);
                 let center = Vector2 {
-                    x: middle,
-                    y: y + diameter / 2.0,
+                    X: middle,
+                    Y: y + diameter / 2.0,
                 };
                 let hole = Self::concentric(view, center, diameter, &mut prims);
                 if !icon_first
@@ -1247,8 +1247,8 @@ impl Renderer {
                     if size >= 8.0 {
                         prims.push(Prim::Icon {
                             icon,
-                            x: center.x - size / 2.0,
-                            y: center.y - size / 2.0,
+                            x: center.X - size / 2.0,
+                            y: center.Y - size / 2.0,
                             size,
                         });
                     }
@@ -1389,14 +1389,14 @@ impl Renderer {
             contents.push(self.content(item.view, metrics)?);
         }
         unsafe {
-            self.target.BindDC(HDC(hdc), &bounds).ok()?;
+            self.target.BindDC(HDC(hdc), &bounds)?;
             self.target.BeginDraw();
             self.target.Clear(Some(&color([0, 0, 0], 0.0)));
         }
         for (item, content) in items.iter().zip(contents) {
             self.paint_item(item, content, metrics, appearance);
         }
-        unsafe { self.target.EndDraw(None, None).ok() }
+        unsafe { self.target.EndDraw(None, None) }
     }
 
     fn fill(&self, shape: &D2D1_ROUNDED_RECT, rgb: Rgb, alpha: f32) {
@@ -1510,8 +1510,8 @@ impl Renderer {
             };
             let Ok(gradient) = self.target.CreateLinearGradientBrush(
                 &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2 { x: 0.0, y: start },
-                    endPoint: Vector2 { x: 0.0, y: end },
+                    startPoint: Vector2 { X: 0.0, Y: start },
+                    endPoint: Vector2 { X: 0.0, Y: end },
                 },
                 None,
                 &collection,
@@ -1572,8 +1572,8 @@ impl Renderer {
                     self.brush.SetColor(&color(rgb, alpha * opacity));
                     self.target.DrawTextLayout(
                         Vector2 {
-                            x: metrics.snap(x),
-                            y: metrics.snap(y),
+                            X: metrics.snap(x),
+                            Y: metrics.snap(y),
                         },
                         &layout,
                         &self.brush,
@@ -1631,8 +1631,8 @@ impl Renderer {
                             self.brush.SetColor(&color(foreground, opacity));
                             self.target.DrawTextLayout(
                                 Vector2 {
-                                    x: metrics.snap(left + (width - line.width) / 2.0),
-                                    y: metrics.snap(top + (height - line.height) / 2.0),
+                                    X: metrics.snap(left + (width - line.width) / 2.0),
+                                    Y: metrics.snap(top + (height - line.height) / 2.0),
                                 },
                                 &line.layout,
                                 &self.brush,
@@ -1749,7 +1749,7 @@ impl Renderer {
                 pace,
             } => unsafe {
                 let one = 1.0 / metrics.scale;
-                let center = Vector2 { x: cx, y: cy };
+                let center = Vector2 { X: cx, Y: cy };
                 let circle = D2D1_ELLIPSE {
                     point: center,
                     radiusX: radius,
@@ -1823,7 +1823,7 @@ impl Renderer {
                 },
             });
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            sink.Close().ok().ok()?;
+            sink.Close().ok()?;
             Some(path)
         }
     }
@@ -2053,7 +2053,7 @@ impl Renderer {
         };
         let opacity = opacity.clamp(0.0, 1.0);
         unsafe {
-            self.target.BindDC(HDC(hdc), &bounds).ok()?;
+            self.target.BindDC(HDC(hdc), &bounds)?;
             self.target.BeginDraw();
             self.target.Clear(Some(&color([0, 0, 0], 0.0)));
             let top = metrics.snap(CARD_MARGIN + rise);
@@ -2129,7 +2129,7 @@ impl Renderer {
         unsafe {
             self.target
                 .SetTransform(&windows_numerics::Matrix3x2::identity());
-            self.target.EndDraw(None, None).ok()
+            self.target.EndDraw(None, None)
         }
     }
 }
@@ -2230,7 +2230,9 @@ pub(crate) fn snapshot(
         let pixels = std::slice::from_raw_parts(bits as *const u8, (width * height * 4) as usize);
         let rgba = painted.then(|| {
             pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .flat_map(|pixel| {
                     let alpha = pixel[3];
                     let straight = |value: u8| {

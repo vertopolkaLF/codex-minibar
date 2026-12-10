@@ -1,21 +1,16 @@
-//! Mica backdrop for the Settings and onboarding windows.
+//! Mica backdrop and size cap for the Settings and onboarding windows.
 //!
-//! GPUI has no Mica option, but on Windows it presents through a
-//! premultiplied-alpha DirectComposition swap chain cleared to transparent,
-//! so asking DWM for the system backdrop and extending the frame into the
-//! client area lets Mica show wherever the UI leaves pixels uncovered.
-//!
-//! Mica's tint follows the window's immersive dark mode, which GPUI sets from
-//! the system theme (and resets on every system theme change). [`sync`]
-//! re-applies the app's resolved theme whenever either side changes, so a
-//! forced Light/Dark theme tints the backdrop correctly from the first frame.
-//!
-//! With "Show accent color on title bars and window borders" on, DWM paints
-//! the window border and the 1–2px caption strip GPUI keeps above the client
-//! area in the accent color. The border is turned off and the caption gets
-//! an explicit neutral color, so neither reads as a stripe over Mica. (The
-//! strip itself must stay: giving it to the client turns the whole extended
-//! frame into a native caption, with DWM's own buttons drawn under ours.)
+//! GPUI 0.3.0 requests `DWMSBT_MAINWINDOW` and clears the DirectComposition
+//! swap chain to transparent when `WindowBackgroundAppearance::MicaBackdrop` is
+//! used; with `WS_EX_NOREDIRECTIONBITMAP` and GPUI 0.3.0's full-top client
+//! area, DWM paints Mica edge-to-edge without `DwmExtendFrameIntoClientArea`
+//! (extending the frame into the client area would make DWM paint a native
+//! caption bar and buttons over ours). [`Backdrop::install`] probes Mica
+//! support for Windows 10 fallback, hides the accent-colored window border on
+//! Windows 11, removes `WS_MAXIMIZEBOX`, and caps `ptMaxTrackSize` in
+//! `WM_GETMINMAXINFO`. [`sync`] re-applies the app's resolved Light/Dark theme
+//! whenever the app theme or system appearance changes, so a forced theme tints
+//! Mica from the first frame.
 //!
 //! [`sync`]: Backdrop::sync
 
@@ -30,30 +25,23 @@ pub(crate) struct Backdrop {
 }
 
 impl Backdrop {
-    /// Ask DWM for Mica. Falls back to the opaque palette where the system
-    /// backdrop is unavailable (before Windows 11 22H2).
-    pub(crate) fn install(window: &Window) -> Self {
+    /// Ask DWM for Mica and install the native size-cap subclass.
+    /// Falls back to the opaque palette where the system backdrop is
+    /// unavailable (before Windows 11 22H2).
+    pub(crate) fn install(window: &Window, max: (f32, f32)) -> Self {
         #[cfg(windows)]
         {
             use windows_sys::Win32::Graphics::Dwm::{
-                DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DwmExtendFrameIntoClientArea,
-                DwmSetWindowAttribute,
+                DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute,
             };
-            use windows_sys::Win32::UI::Controls::MARGINS;
 
             let Some(hwnd) = crate::ui::gui::hwnd_from_window(window) else {
                 return Self::default();
             };
             let backdrop = DWMSBT_MAINWINDOW;
-            let margins = MARGINS {
-                cxLeftWidth: -1,
-                cxRightWidth: -1,
-                cyTopHeight: -1,
-                cyBottomHeight: -1,
-            };
             hide_border(hwnd);
-            // SAFETY: `hwnd` is this window's live handle; both calls only
-            // read the pointed-to values for the duration of the call.
+            // SAFETY: `hwnd` is this window's live handle; the call only reads
+            // the pointed-to value for its duration.
             let mica = unsafe {
                 DwmSetWindowAttribute(
                     hwnd,
@@ -61,8 +49,8 @@ impl Backdrop {
                     (&raw const backdrop).cast(),
                     size_of_val(&backdrop) as u32,
                 ) >= 0
-                    && DwmExtendFrameIntoClientArea(hwnd, &margins) >= 0
             };
+            install_frame_subclass(hwnd, max);
             Self {
                 hwnd: Some(hwnd),
                 mica,
@@ -71,7 +59,7 @@ impl Backdrop {
         }
         #[cfg(not(windows))]
         {
-            let _ = window;
+            let _ = (window, max);
             Self::default()
         }
     }
@@ -91,25 +79,16 @@ impl Backdrop {
         #[cfg(windows)]
         if let Some(hwnd) = self.hwnd {
             use windows_sys::Win32::Graphics::Dwm::{
-                DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+                DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
             };
             let value: i32 = dark.into();
-            // Mica's base tone, as a COLORREF (0x00BBGGRR): keeps the caption
-            // strip neutral instead of the system accent.
-            let caption: u32 = if dark { 0x0020_2020 } else { 0x00F3_F3F3 };
-            // SAFETY: as above; the values are read during each call only.
+            // SAFETY: as above; the value is read during the call only.
             unsafe {
                 DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
                     (&raw const value).cast(),
                     size_of_val(&value) as u32,
-                );
-                DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_CAPTION_COLOR as u32,
-                    (&raw const caption).cast(),
-                    size_of_val(&caption) as u32,
                 );
             }
         }
@@ -133,4 +112,113 @@ fn hide_border(hwnd: windows_sys::Win32::Foundation::HWND) {
             size_of_val(&none) as u32,
         );
     }
+}
+
+/// Drop `WS_MAXIMIZEBOX` and cap `ptMaxTrackSize` in `WM_GETMINMAXINFO`.
+#[cfg(windows)]
+fn install_frame_subclass(hwnd: windows_sys::Win32::Foundation::HWND, max: (f32, f32)) {
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_MAXIMIZEBOX,
+    };
+
+    // SAFETY: `hwnd` belongs to the window being constructed on the UI thread.
+    unsafe {
+        let max_w = max.0.round().clamp(1.0, f32::from(u16::MAX)) as usize;
+        let max_h = max.1.round().clamp(1.0, f32::from(u16::MAX)) as usize;
+        let packed = (max_w << 16) | max_h;
+        SetWindowSubclass(hwnd, Some(frame_subclass), FRAME_SUBCLASS_ID, packed);
+
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let stripped = style & !(WS_MAXIMIZEBOX as i32);
+        if stripped != style {
+            SetWindowLongW(hwnd, GWL_STYLE, stripped);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+const FRAME_SUBCLASS_ID: usize = 0x4D42_4D58;
+
+#[cfg(windows)]
+unsafe extern "system" fn frame_subclass(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    subclass_id: usize,
+    ref_data: usize,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowRect, IsIconic, MINMAXINFO, WM_GETMINMAXINFO, WM_NCDESTROY,
+    };
+
+    if msg == WM_NCDESTROY {
+        // SAFETY: removing our own subclass during window teardown.
+        unsafe {
+            RemoveWindowSubclass(hwnd, Some(frame_subclass), subclass_id);
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+    }
+
+    // Let GPUI's window procedure populate `ptMinTrackSize` first.
+    // SAFETY: forwarding the message on the window's UI thread.
+    let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    if msg == WM_GETMINMAXINFO && lparam != 0 {
+        let max_w = ((ref_data >> 16) & 0xFFFF) as f32;
+        let max_h = (ref_data & 0xFFFF) as f32;
+        // SAFETY: `hwnd` is live and `lparam` points to Windows' `MINMAXINFO`.
+        unsafe {
+            let dpi = GetDpiForWindow(hwnd);
+            let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+            let (width_offset, height_offset) = if IsIconic(hwnd) == 0 {
+                let mut window_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                let mut client_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if GetWindowRect(hwnd, &mut window_rect) != 0
+                    && GetClientRect(hwnd, &mut client_rect) != 0
+                    && client_rect.right > client_rect.left
+                    && client_rect.bottom > client_rect.top
+                {
+                    (
+                        (window_rect.right - window_rect.left)
+                            - (client_rect.right - client_rect.left),
+                        (window_rect.bottom - window_rect.top)
+                            - (client_rect.bottom - client_rect.top),
+                    )
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            };
+            let minmax = &mut *(lparam as *mut MINMAXINFO);
+            minmax.ptMaxTrackSize.x = (max_w * scale) as i32 + width_offset;
+            minmax.ptMaxTrackSize.y = (max_h * scale) as i32 + height_offset;
+        }
+        return 0;
+    }
+    result
 }

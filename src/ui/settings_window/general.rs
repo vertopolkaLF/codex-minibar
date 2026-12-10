@@ -284,7 +284,7 @@ impl SettingsWindow {
                     this.hotkey_rejected = false;
                     crate::app::hotkey::set_suspended(true);
                     // Text fields would otherwise consume the keystrokes.
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                 }
                 cx.notify();
             },
@@ -479,7 +479,8 @@ impl SettingsWindow {
         if self.currency_picker.open && !open {
             self.currency_picker.open = false;
             if input.read(cx).is_focused(window) {
-                window.focus(&self.focus_handle(cx));
+                let focus = self.focus_handle(cx);
+                window.focus(&focus, cx);
             }
         }
         let query = input.read(cx).text().trim().to_uppercase();
@@ -521,7 +522,8 @@ impl SettingsWindow {
                 picker.highlighted = None;
                 picker.reveal = None;
                 input.update(cx, |input, cx| input.set_text("", cx));
-                window.focus(&input.focus_handle(cx));
+                let focus = input.focus_handle(cx);
+                window.focus(&focus, cx);
                 cx.notify();
             })
         };

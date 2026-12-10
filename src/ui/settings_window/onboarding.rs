@@ -280,9 +280,9 @@ impl OnboardingWindow {
             true
         });
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         let onboarding = Self {
-            backdrop: super::backdrop::Backdrop::install(window),
+            backdrop: super::backdrop::Backdrop::install(window, super::WINDOW_MAX_SIZE),
             original,
             settings,
             settled: false,

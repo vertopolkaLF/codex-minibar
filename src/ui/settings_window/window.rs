@@ -9,8 +9,8 @@ use std::{
 
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollEvent,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
     WindowControlArea, div, point, prelude::FluentBuilder, px,
 };
 
@@ -170,7 +170,7 @@ impl SettingsWindow {
         });
         crate::app::hotkey::set_suspended(false);
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         let updates = Arc::clone(&state.updates);
         // Update state and the log tail are polled while the window lives.
         let poll = cx.spawn(async move |this, cx| {
@@ -207,7 +207,7 @@ impl SettingsWindow {
         Self {
             update_phase: state.updates.snapshot(),
             live: LiveProviderData::from_limits(&state.current_limits()),
-            backdrop: super::backdrop::Backdrop::install(window),
+            backdrop: super::backdrop::Backdrop::install(window, super::WINDOW_MAX_SIZE),
             state,
             settings,
             kit: Kit::default(),
@@ -351,9 +351,10 @@ impl SettingsWindow {
             .unwrap_or_default()
     }
 
-    pub(super) fn focus_input(&self, id: &str, window: &mut Window, cx: &App) {
+    pub(super) fn focus_input(&self, id: &str, window: &mut Window, cx: &mut gpui::App) {
         if let Some(input) = self.inputs.get(id) {
-            window.focus(&input.focus_handle(cx));
+            let focus = input.focus_handle(cx);
+            window.focus(&focus, cx);
         }
     }
 
@@ -1196,12 +1197,7 @@ impl SettingsWindow {
     /// Turns GPUI's instant wheel jump into a glide. GPUI's own scroll
     /// listener on the same element runs first and has already moved the
     /// offset by the wheel delta; take that back and glide there instead.
-    fn on_page_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_page_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = f32::from(event.delta.pixel_delta(window.line_height()).y);
         if delta == 0.0 {
             return;
@@ -1209,7 +1205,7 @@ impl SettingsWindow {
         let offset = self.scroll.offset();
         let current = -(f32::from(offset.y) - delta);
         self.scroll.set_offset(point(offset.x, px(-current)));
-        let max = f32::from(self.scroll.max_offset().height).max(0.0);
+        let max = f32::from(self.scroll.max_offset().y).max(0.0);
         let base = match self.scroll_glide {
             Some(target) => target,
             None => {
@@ -1227,7 +1223,7 @@ impl SettingsWindow {
         let Some(target) = self.scroll_glide else {
             return;
         };
-        let target = target.min(f32::from(self.scroll.max_offset().height).max(0.0));
+        let target = target.min(f32::from(self.scroll.max_offset().y).max(0.0));
         let y =
             k.fx.value(fx::key("settings-page-scroll"), target, SCROLL_GLIDE);
         self.scroll
@@ -1260,7 +1256,7 @@ impl SettingsWindow {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .on_scroll_wheel(cx.listener(Self::on_page_wheel))
+            .on_scroll(cx.listener(Self::on_page_wheel))
             .child(
                 div()
                     .flex()

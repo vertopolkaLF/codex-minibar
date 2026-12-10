@@ -814,7 +814,8 @@ impl PopupRoot {
             limit.update(cx, |input, cx| {
                 input.set_text(limit_text(key.limit_microusd), cx)
             });
-            window.focus(&limit.read(cx).focus_handle(cx));
+            let focus = limit.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
         }
         cx.notify();
     }
@@ -1069,7 +1070,8 @@ impl PopupRoot {
             let (name, limit) = (inputs.name.clone(), inputs.new_limit.clone());
             name.update(cx, |input, cx| input.set_text("", cx));
             limit.update(cx, |input, cx| input.set_text("", cx));
-            window.focus(&name.read(cx).focus_handle(cx));
+            let focus = name.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
         }
         cx.notify();
     }
