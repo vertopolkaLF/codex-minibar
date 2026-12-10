@@ -211,7 +211,7 @@ fn activate_window(window: &gpui::Window) {
 }
 
 /// The primary display in GPUI's logical pixels, minus panel room.
-fn primary_monitor(cx: &App) -> Monitor {
+fn primary_monitor(cx: &mut App) -> Monitor {
     let bounds = cx
         .primary_display()
         .map(|display| display.bounds())
