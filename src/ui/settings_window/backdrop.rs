@@ -2,13 +2,15 @@
 //!
 //! GPUI 0.3.0 requests `DWMSBT_MAINWINDOW` and clears the DirectComposition
 //! swap chain to transparent when `WindowBackgroundAppearance::MicaBackdrop` is
-//! used. [`Backdrop::install`] also extends the frame into the client area,
-//! hides the accent-colored window border on Windows 11, removes
-//! `WS_MAXIMIZEBOX`, caps `ptMaxTrackSize` in `WM_GETMINMAXINFO`, and keeps
-//! the 1–2px non-client top strip on Windows 11 so DWM does not draw native
-//! caption buttons underneath ours. [`sync`] re-applies the app's resolved
-//! Light/Dark theme whenever the app theme or system appearance changes, so a
-//! forced theme tints Mica from the first frame.
+//! used; with `WS_EX_NOREDIRECTIONBITMAP` and GPUI 0.3.0's full-top client
+//! area, DWM paints Mica edge-to-edge without `DwmExtendFrameIntoClientArea`
+//! (extending the frame into the client area would make DWM paint a native
+//! caption bar and buttons over ours). [`Backdrop::install`] probes Mica
+//! support for Windows 10 fallback, hides the accent-colored window border on
+//! Windows 11, removes `WS_MAXIMIZEBOX`, and caps `ptMaxTrackSize` in
+//! `WM_GETMINMAXINFO`. [`sync`] re-applies the app's resolved Light/Dark theme
+//! whenever the app theme or system appearance changes, so a forced theme tints
+//! Mica from the first frame.
 //!
 //! [`sync`]: Backdrop::sync
 
@@ -23,31 +25,23 @@ pub(crate) struct Backdrop {
 }
 
 impl Backdrop {
-    /// Ask DWM for Mica and install the native size-cap / frame subclass.
+    /// Ask DWM for Mica and install the native size-cap subclass.
     /// Falls back to the opaque palette where the system backdrop is
     /// unavailable (before Windows 11 22H2).
     pub(crate) fn install(window: &Window, max: (f32, f32)) -> Self {
         #[cfg(windows)]
         {
             use windows_sys::Win32::Graphics::Dwm::{
-                DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DwmExtendFrameIntoClientArea,
-                DwmSetWindowAttribute,
+                DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute,
             };
-            use windows_sys::Win32::UI::Controls::MARGINS;
 
             let Some(hwnd) = crate::ui::gui::hwnd_from_window(window) else {
                 return Self::default();
             };
             let backdrop = DWMSBT_MAINWINDOW;
-            let margins = MARGINS {
-                cxLeftWidth: -1,
-                cxRightWidth: -1,
-                cyTopHeight: -1,
-                cyBottomHeight: -1,
-            };
             hide_border(hwnd);
-            // SAFETY: `hwnd` is this window's live handle; both calls only
-            // read the pointed-to values for the duration of the call.
+            // SAFETY: `hwnd` is this window's live handle; the call only reads
+            // the pointed-to value for its duration.
             let mica = unsafe {
                 DwmSetWindowAttribute(
                     hwnd,
@@ -55,9 +49,8 @@ impl Backdrop {
                     (&raw const backdrop).cast(),
                     size_of_val(&backdrop) as u32,
                 ) >= 0
-                    && DwmExtendFrameIntoClientArea(hwnd, &margins) >= 0
             };
-            install_frame_subclass(hwnd, max, mica);
+            install_frame_subclass(hwnd, max);
             Self {
                 hwnd: Some(hwnd),
                 mica,
@@ -86,25 +79,16 @@ impl Backdrop {
         #[cfg(windows)]
         if let Some(hwnd) = self.hwnd {
             use windows_sys::Win32::Graphics::Dwm::{
-                DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+                DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
             };
             let value: i32 = dark.into();
-            // Mica's base tone, as a COLORREF (0x00BBGGRR): keeps the caption
-            // strip neutral instead of the system accent.
-            let caption: u32 = if dark { 0x0020_2020 } else { 0x00F3_F3F3 };
-            // SAFETY: as above; the values are read during each call only.
+            // SAFETY: as above; the value is read during the call only.
             unsafe {
                 DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
                     (&raw const value).cast(),
                     size_of_val(&value) as u32,
-                );
-                DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_CAPTION_COLOR as u32,
-                    (&raw const caption).cast(),
-                    size_of_val(&caption) as u32,
                 );
             }
         }
@@ -130,10 +114,9 @@ fn hide_border(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
-/// Drop `WS_MAXIMIZEBOX`, cap `ptMaxTrackSize` in `WM_GETMINMAXINFO`, and
-/// keep the 1–2px Win11 top non-client strip when Mica extends the frame.
+/// Drop `WS_MAXIMIZEBOX` and cap `ptMaxTrackSize` in `WM_GETMINMAXINFO`.
 #[cfg(windows)]
-fn install_frame_subclass(hwnd: windows_sys::Win32::Foundation::HWND, max: (f32, f32), mica: bool) {
+fn install_frame_subclass(hwnd: windows_sys::Win32::Foundation::HWND, max: (f32, f32)) {
     use windows_sys::Win32::UI::Shell::SetWindowSubclass;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_STYLE, GetWindowLongW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -142,27 +125,25 @@ fn install_frame_subclass(hwnd: windows_sys::Win32::Foundation::HWND, max: (f32,
 
     // SAFETY: `hwnd` belongs to the window being constructed on the UI thread.
     unsafe {
-        let max_w = max.0.round().clamp(1.0, 32_767.0) as usize;
-        let max_h = max.1.round().clamp(1.0, 32_767.0) as usize;
-        let packed = (usize::from(mica) << 31) | (max_w << 16) | max_h;
+        let max_w = max.0.round().clamp(1.0, f32::from(u16::MAX)) as usize;
+        let max_h = max.1.round().clamp(1.0, f32::from(u16::MAX)) as usize;
+        let packed = (max_w << 16) | max_h;
         SetWindowSubclass(hwnd, Some(frame_subclass), FRAME_SUBCLASS_ID, packed);
 
         let style = GetWindowLongW(hwnd, GWL_STYLE);
-        let without_max = style & !(WS_MAXIMIZEBOX as i32);
-        if without_max != style {
-            SetWindowLongW(hwnd, GWL_STYLE, without_max);
+        let stripped = style & !(WS_MAXIMIZEBOX as i32);
+        if stripped != style {
+            SetWindowLongW(hwnd, GWL_STYLE, stripped);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
-        // Always trigger `WM_NCCALCSIZE` after installing the subclass so the
-        // non-client strip takes effect before the first frame.
-        SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
     }
 }
 
@@ -182,8 +163,7 @@ unsafe extern "system" fn frame_subclass(
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetWindowRect, IsIconic, IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS,
-        WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY,
+        GetClientRect, GetWindowRect, IsIconic, MINMAXINFO, WM_GETMINMAXINFO, WM_NCDESTROY,
     };
 
     if msg == WM_NCDESTROY {
@@ -194,32 +174,12 @@ unsafe extern "system" fn frame_subclass(
         }
     }
 
-    // Let GPUI's window procedure run first.
+    // Let GPUI's window procedure populate `ptMinTrackSize` first.
     // SAFETY: forwarding the message on the window's UI thread.
     let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-    if msg == WM_NCCALCSIZE && wparam != 0 && lparam != 0 && (ref_data & (1 << 31)) != 0 {
-        // GPUI 0.3.0 gives the full top edge to the client area. With
-        // `DwmExtendFrameIntoClientArea(-1)` on Windows 11, that causes DWM to
-        // paint native caption buttons underneath ours. Keeping a 1–2px top
-        // strip (painted neutral via `DWMWA_CAPTION_COLOR`) prevents it.
-        // SAFETY: `hwnd` is live and `lparam` points to `NCCALCSIZE_PARAMS`.
-        unsafe {
-            if IsZoomed(hwnd) == 0 {
-                let dpi = GetDpiForWindow(hwnd);
-                let top_inset = if dpi > 0 {
-                    (dpi as f32 / 96.0).round() as i32
-                } else {
-                    1
-                };
-                let params = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
-                params.rgrc[0].top += top_inset;
-            }
-        }
-        return result;
-    }
     if msg == WM_GETMINMAXINFO && lparam != 0 {
-        let max_w = ((ref_data >> 16) & 0x7FFF) as f32;
-        let max_h = (ref_data & 0x7FFF) as f32;
+        let max_w = ((ref_data >> 16) & 0xFFFF) as f32;
+        let max_h = (ref_data & 0xFFFF) as f32;
         // SAFETY: `hwnd` is live and `lparam` points to Windows' `MINMAXINFO`.
         unsafe {
             let dpi = GetDpiForWindow(hwnd);
