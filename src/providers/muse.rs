@@ -200,9 +200,16 @@ impl UsageProvider for MuseClient {
                 });
             }
         };
+        if released_sessions_match(&self.sessions, &files) {
+            return self.load_cached_usage_statistics(history_days);
+        }
+        // Records from the previous scan were dropped. Re-read every log so a
+        // changed file cannot be rolled up against empty siblings.
+        self.sessions.clear();
         refresh_sessions(&mut self.sessions, &files);
         let rollup = rollup(&self.sessions, now);
         store::with_store(|store| store.save_rollup(self.provider, &rollup, None))?;
+        release_session_records(&mut self.sessions);
         Ok(statistics_from_daily(&rollup.daily, history_days))
     }
 
@@ -638,6 +645,29 @@ struct UsageRecord {
     input: u64,
     cached: u64,
     output: u64,
+}
+
+/// True when `sessions` still describes `files` and no longer holds their records.
+fn released_sessions_match(sessions: &HashMap<PathBuf, SessionLog>, files: &[PathBuf]) -> bool {
+    sessions.len() == files.len()
+        && files.iter().all(|path| {
+            let Ok(metadata) = fs::metadata(path) else {
+                return false;
+            };
+            sessions.get(path).is_some_and(|log| {
+                log.records.is_empty()
+                    && log.len == metadata.len()
+                    && log.modified == metadata.modified().ok()
+            })
+        })
+}
+
+/// Drops parsed events. Stamps stay so the next refresh can skip a reread.
+fn release_session_records(sessions: &mut HashMap<PathBuf, SessionLog>) {
+    for log in sessions.values_mut() {
+        log.records.clear();
+        log.records.shrink_to_fit();
+    }
 }
 
 /// Re-reads only logs whose size or modification time changed, and forgets

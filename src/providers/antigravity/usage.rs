@@ -35,6 +35,9 @@ pub(super) struct Reader {
     provider: ProviderId,
     profile: Option<PathBuf>,
     databases: BTreeMap<PathBuf, CachedDatabase>,
+    /// Fingerprints of the history last written to the store. The decoded
+    /// calls are dropped after that write; an unchanged set skips the reread.
+    settled: BTreeMap<PathBuf, Fingerprint>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -46,15 +49,18 @@ struct CachedDatabase {
 struct Scan {
     rollup: Rollup,
     files: Vec<(String, DailyTokenUsage)>,
+    /// False when a database could not be read and this process no longer
+    /// holds an older decode of it. The caller keeps the stored rollup.
+    complete: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Fingerprint {
     db: FileStamp,
     wal: Option<FileStamp>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct FileStamp {
     len: u64,
     modified: SystemTime,
@@ -94,8 +100,23 @@ impl Reader {
             provider,
             profile,
             databases: BTreeMap::new(),
+            settled: BTreeMap::new(),
             cancelled: Arc::default(),
         }
+    }
+
+    /// True when every current database still matches the history already stored.
+    fn history_settled(&self, paths: &BTreeSet<PathBuf>) -> bool {
+        self.settled.len() == paths.len()
+            && paths.iter().all(|path| {
+                self.settled.get(path).is_some_and(|seen| {
+                    Fingerprint::read(path).is_ok_and(|current| &current == seen)
+                })
+            })
+    }
+
+    fn forget_decoded_history(&mut self) {
+        self.databases = BTreeMap::new();
     }
 
     fn scan(
@@ -156,7 +177,11 @@ impl Reader {
                 (sources[source].to_string(), DailyTokenUsage { date, usage })
             })
             .collect();
-        Ok(Scan { rollup, files })
+        Ok(Scan {
+            rollup,
+            files,
+            complete: !incomplete,
+        })
     }
 
     fn check_cancelled(&self) -> Result<()> {
@@ -217,11 +242,36 @@ impl UsageProvider for Reader {
                 .collect();
             (roots, excluded)
         };
-        let scan = self.scan(roots, &excluded, Local::now())?;
-        store::with_store(|store| {
+        let paths = conversation_databases(roots.clone(), &excluded)?;
+        if self.history_settled(&paths) {
+            return self.load_cached_usage_statistics(history_days);
+        }
+        let scan = match self.scan(roots, &excluded, Local::now()) {
+            Ok(scan) => scan,
+            Err(error) => {
+                self.forget_decoded_history();
+                return Err(error);
+            }
+        };
+        // A locked or unreadable database must not replace the stored rollup
+        // with a partial one, and its calls must not stay resident either.
+        if !scan.complete {
+            self.forget_decoded_history();
+            return self.load_cached_usage_statistics(history_days);
+        }
+        let saved = store::with_store(|store| {
             self.check_cancelled()?;
             store.replace_usage_rollup(self.provider, &scan.rollup, &scan.files)
-        })?;
+        });
+        if saved.is_ok() {
+            self.settled = self
+                .databases
+                .iter()
+                .map(|(path, cached)| (path.clone(), cached.fingerprint.clone()))
+                .collect();
+        }
+        self.forget_decoded_history();
+        saved?;
         Ok(statistics_from_daily(&scan.rollup.daily, history_days))
     }
 

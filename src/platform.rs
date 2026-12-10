@@ -4,6 +4,7 @@
 pub mod linux;
 pub mod local_time;
 pub mod logger;
+pub mod memory;
 pub mod net;
 pub mod paths;
 pub mod secrets;

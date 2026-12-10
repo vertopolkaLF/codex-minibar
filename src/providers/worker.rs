@@ -810,6 +810,9 @@ fn run_usage_task_with_rate_limit(
                     rate_limited
                 }
             };
+            // The scan graph is already dropped. Compact before the next
+            // provider's history is read, or the heap keeps the peak forever.
+            crate::platform::memory::release_unused_pages();
             let _ = events.send(WorkerEvent::RequestFinished(RequestKind::Usage));
             let completed_at = Instant::now();
             if rate_limited {
