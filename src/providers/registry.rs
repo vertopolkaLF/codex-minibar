@@ -1003,6 +1003,10 @@ pub fn credits_label(provider: ProviderKind) -> &'static str {
     })
 }
 
+pub fn history_brick_id(provider: ProviderKind) -> String {
+    format!("{}.quota-history", descriptor(provider).id)
+}
+
 pub fn usage_brick_id(provider: ProviderKind) -> String {
     format!("{}.usage", descriptor(provider).id)
 }
@@ -1033,6 +1037,9 @@ pub fn catalog_brick_ids(provider: ProviderKind) -> Vec<String> {
     if descriptor.credits != Credits::Unsupported {
         ids.push(credits_brick_id(provider));
     }
+    if crate::quota::history::supported(provider) {
+        ids.push(history_brick_id(provider));
+    }
     if descriptor.usage_stats.is_supported() {
         ids.push(usage_brick_id(provider));
     }
@@ -1053,6 +1060,9 @@ pub fn brick_label(provider: ProviderKind, brick_id: &str) -> String {
     }
     if brick_id == credits_brick_id(provider) {
         return credits_label(provider).into();
+    }
+    if brick_id == history_brick_id(provider) {
+        return crate::i18n::tr("quota-history").into();
     }
     if brick_id == usage_brick_id(provider) {
         return crate::i18n::tr("usage-stats-7b9e1a").into();

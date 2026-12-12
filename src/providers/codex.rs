@@ -247,6 +247,7 @@ impl CodexClient {
         let auth = auth_json_path(self.home.as_deref());
         let credentials = load_oauth_credentials(&auth)?;
         let mut limits = self.read_credentials(&self.oauth_agent()?, &credentials)?;
+        limits.quota_account = credentials.account_id;
         limits.account_name = local_account_name(&auth);
         Ok(limits)
     }
@@ -318,7 +319,11 @@ impl CodexClient {
             // The account name is a display-only claim from the locally
             // authenticated Codex session. Never let a missing or malformed
             // identity token make otherwise valid quota data unavailable.
-            limits.account_name = local_account_name(&auth_json_path(self.home.as_deref()));
+            let auth = auth_json_path(self.home.as_deref());
+            limits.account_name = local_account_name(&auth);
+            limits.quota_account = load_oauth_credentials(&auth)
+                .ok()
+                .and_then(|login| login.account_id);
             limits
         })
     }
@@ -544,6 +549,8 @@ pub fn parse_wham_usage(response: &Value, sampled_at: DateTime<Utc>) -> Result<R
         spending: None,
         openrouter_accounts: Default::default(),
         opencode_go_keys: Default::default(),
+        quota_account: None,
+        quota_history: Default::default(),
         legacy_accounts: Default::default(),
         usage: Default::default(),
     }
@@ -801,6 +808,8 @@ pub fn parse_rate_limits(
         spending: None,
         openrouter_accounts: Default::default(),
         opencode_go_keys: Default::default(),
+        quota_account: None,
+        quota_history: Default::default(),
         legacy_accounts: Default::default(),
         usage: Default::default(),
     }

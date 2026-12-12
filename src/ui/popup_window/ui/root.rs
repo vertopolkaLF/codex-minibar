@@ -1890,11 +1890,20 @@ impl PopupRoot {
         tooltip: Option<SharedString>,
         cx: &mut Context<Self>,
     ) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+        self.hover_content_listener(id, tooltip.map(TipContent::Text), cx)
+    }
+
+    pub(super) fn hover_content_listener(
+        &self,
+        id: u64,
+        tooltip: Option<TipContent>,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
         cx.listener(move |this, hovered: &bool, window, cx| {
             let changed = this.set_hover(id, *hovered);
-            if let Some(text) = tooltip.as_ref() {
+            if let Some(content) = tooltip.as_ref() {
                 if *hovered {
-                    this.show_tip(id, TipContent::Text(text.clone()), window, cx);
+                    this.show_tip(id, content.clone(), window, cx);
                 } else if this.tip.as_ref().is_some_and(|tip| tip.owner == id) {
                     this.tip = None;
                     cx.notify();
@@ -1913,7 +1922,7 @@ impl PopupRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let delayed = matches!(content, TipContent::Text(_));
+        let delayed = matches!(content, TipContent::Text(_) | TipContent::AboveCard { .. });
         self.tip = Some(TipRequest {
             owner,
             content,

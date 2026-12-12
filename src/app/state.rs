@@ -147,7 +147,10 @@ impl AppState {
         if let Ok(mut current) = self.limits.lock() {
             // Quota polling must not erase the independently refreshed usage
             // history between its ten-minute scans.
-            limits.usage = current.get(provider).usage.clone();
+            let previous = current.get(provider);
+            limits.usage = previous.usage.clone();
+            limits.quota_history =
+                crate::quota::history::record(provider.kind(), previous, &limits);
             *current.get_mut(provider) = limits.clone();
         } else {
             return;
@@ -157,6 +160,22 @@ impl AppState {
         // hold the store for seconds. The persister coalesces to the latest
         // snapshot per provider and writes in the background.
         limits_persister().save(provider, limits);
+    }
+
+    /// A late log scan must never replace newer quota, usage or credentials.
+    pub(crate) fn merge_quota_history(
+        &self,
+        provider: ProviderId,
+        import: crate::quota::history::backfill::Import,
+    ) {
+        let Ok(mut current) = self.limits.lock() else {
+            return;
+        };
+        let limits = current.get_mut(provider);
+        if import.merge(limits) {
+            limits_persister().save(provider, limits.clone());
+            self.mark(Changes::LIMITS);
+        }
     }
 
     /// Blocks (bounded) until queued limit snapshots reach storage.

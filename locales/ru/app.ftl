@@ -3150,3 +3150,7 @@ quota-pool = Пул квоты
 both = Оба
 provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = Автоматическая активация · { $pool }
+
+quota-history = История недельного лимита
+quota-history-summary = Средний расход { $average }% · Лимит исчерпан в { $hits } из { $total } периодов
+quota-history-summary-left = Средний остаток { $average }% · Лимит исчерпан в { $hits } из { $total } периодов

@@ -334,6 +334,7 @@ struct Bridge {
     /// on one login must not compare its reset time with another's.
     notified_revisions: HashMap<String, u64>,
     pending_auto_activation_successes: HashSet<(ProviderId, ActivationPool)>,
+    importing_quota: HashSet<ProviderId>,
     forced_reset_notified_ids: HashSet<String>,
     incident_notified_ids: HashSet<String>,
     usage_clear_generation: u64,
@@ -367,6 +368,7 @@ impl Bridge {
             limit_notifications: HashMap::new(),
             notified_revisions: HashMap::new(),
             pending_auto_activation_successes: HashSet::new(),
+            importing_quota: HashSet::new(),
             forced_reset_notified_ids: HashSet::new(),
             incident_notified_ids: HashSet::new(),
             usage_clear_generation: 0,
@@ -908,6 +910,18 @@ impl Bridge {
                 );
                 self.state.replace_provider_statuses(statuses);
             }
+            AppEvent::QuotaImported {
+                provider,
+                revision,
+                result,
+            } => {
+                self.importing_quota.remove(&provider);
+                if provider_worker_event_is_current(&self.ui, provider, revision)
+                    && let Some(import) = result
+                {
+                    self.state.merge_quota_history(provider, import);
+                }
+            }
             AppEvent::UsageClearFinished(generation, error) => {
                 let Some(pending) = self
                     .pending_usage_clear
@@ -1090,6 +1104,17 @@ impl Bridge {
         self.ui.clear_provider_error(provider);
         let limits = self.state.current_limits();
         let limits = limits.get(provider);
+        if !self.importing_quota.contains(&provider)
+            && let Some(instance) = self.ui.settings.instance(provider)
+            && crate::quota::history::backfill::start(
+                instance,
+                &self.ui.settings.instances,
+                limits,
+                self.state.worker_events_tx.clone(),
+            )
+        {
+            self.importing_quota.insert(provider);
+        }
         let defer_primary = self
             .pending_auto_activation_successes
             .remove(&(provider, ActivationPool::Primary));

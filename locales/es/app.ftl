@@ -2245,3 +2245,7 @@ quota-pool = Grupo de cuota
 both = Ambos
 provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = Activación automática · { $pool }
+
+quota-history = Historial del límite semanal
+quota-history-summary = Uso medio { $average }% · Límite alcanzado en { $hits } de { $total } períodos
+quota-history-summary-left = Saldo medio restante { $average }% · Límite alcanzado en { $hits } de { $total } períodos

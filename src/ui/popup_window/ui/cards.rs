@@ -322,6 +322,11 @@ impl PopupRoot {
                 window,
                 cx,
             ),
+            Card::QuotaHistory {
+                provider,
+                title,
+                series,
+            } => self.render_quota_history(*provider, title, series, surface, cx),
             Card::UsageStatistics {
                 provider,
                 statistics,

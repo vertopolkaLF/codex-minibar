@@ -1437,7 +1437,7 @@ pub(crate) fn parse_claude_line(line: &[u8]) -> Option<ClaudeLine> {
 /// environment is deliberately ignored: Minibar inherits whatever shell or
 /// tool launched it, and an unrelated `CLAUDE_CONFIG_DIR` there would make
 /// this instance count another account's logs.
-fn claude_projects_roots(config_folder: Option<&Path>) -> Vec<PathBuf> {
+pub(crate) fn claude_projects_roots(config_folder: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(folder) = config_folder {
         roots.push(folder.join("projects"));
@@ -1458,7 +1458,7 @@ fn under_any_root(path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| path.starts_with(root))
 }
 
-fn collect_claude_session_files(roots: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn collect_claude_session_files(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for projects in roots {
         let _ = collect_session_files(projects, &mut files);

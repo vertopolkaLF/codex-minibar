@@ -4762,3 +4762,15 @@ provider-pool-label = { "" }
 # English source:
 # automatic-activation-pool = Automatic activation · { $pool }
 automatic-activation-pool = { "" }
+
+# English source:
+# quota-history = Weekly quota history
+quota-history = { "" }
+
+# English source:
+# quota-history-summary = Average used { $average }% · Limit reached in { $hits } of { $total } periods
+quota-history-summary = { "" }
+
+# English source:
+# quota-history-summary-left = Average remaining { $average }% · Limit reached in { $hits } of { $total } periods
+quota-history-summary-left = { "" }

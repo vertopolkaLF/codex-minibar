@@ -2224,3 +2224,7 @@ quota-pool = 额度池
 both = 两者
 provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = 自动激活 · { $pool }
+
+quota-history = 每周额度历史
+quota-history-summary = 平均使用 { $average }% · { $total } 个周期中有 { $hits } 个用尽额度
+quota-history-summary-left = 平均剩余 { $average }% · { $total } 个周期中有 { $hits } 个用尽额度

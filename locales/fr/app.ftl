@@ -3151,3 +3151,7 @@ quota-pool = Pool de quota
 both = Les deux
 provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = Activation automatique · { $pool }
+
+quota-history = Historique du quota hebdomadaire
+quota-history-summary = Utilisation moyenne de { $average }% · Quota atteint sur { $hits } des { $total } périodes
+quota-history-summary-left = Solde moyen restant { $average }% · Quota atteint sur { $hits } des { $total } périodes

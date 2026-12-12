@@ -9,6 +9,7 @@ mod cards;
 pub(crate) mod components;
 pub(crate) mod controls;
 mod footer;
+mod history;
 mod home;
 mod keys;
 #[cfg(not(windows))]

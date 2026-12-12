@@ -3123,3 +3123,7 @@ quota-pool = クォータプール
 both = 両方
 provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = 自動アクティベーション · { $pool }
+
+quota-history = 週間使用枠の履歴
+quota-history-summary = 平均使用率 { $average }% · { $total } 期間中 { $hits } 回上限に到達
+quota-history-summary-left = 平均残量 { $average }% · { $total } 期間中 { $hits } 回上限に到達

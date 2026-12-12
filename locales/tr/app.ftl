@@ -3122,3 +3122,7 @@ quota-pool = Kota havuzu
 both = Her ikisi
 provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = Otomatik etkinleştirme · { $pool }
+
+quota-history = Haftalık kota geçmişi
+quota-history-summary = Ortalama kullanım %{ $average } · { $total } dönemin { $hits } tanesinde sınıra ulaşıldı
+quota-history-summary-left = Ortalama kalan%{ $average } · { $total } dönemin { $hits } tanesinde sınıra ulaşıldı

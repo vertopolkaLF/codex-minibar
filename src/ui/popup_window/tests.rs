@@ -1779,3 +1779,40 @@ fn action_bar_visibility_setting_only_controls_the_regular_popup() {
         }
     }
 }
+
+#[test]
+fn weekly_history_is_an_independent_per_instance_brick() {
+    let kind = ProviderKind::Codex;
+    let mut limits = plan_limits("plus");
+    limits.sampled_at = Utc::now();
+    limits.secondary.resets_at = Some(limits.sampled_at + chrono::Duration::days(3));
+    limits.quota_history = crate::quota::history::record(kind, &RateLimits::default(), &limits);
+    let brick = crate::providers::registry::history_brick_id(kind);
+    let shown = |visibility: &PopupVisibility, surface| {
+        test_cards(kind, true, &limits, visibility, surface, true, false, false)
+            .iter()
+            .any(|card| matches!(card, Card::QuotaHistory { .. }))
+    };
+    let mut visibility = all_visible();
+    assert!(shown(&visibility, PopupSurface::ProviderTab));
+    assert!(!shown(&visibility, PopupSurface::HomeTab));
+    assert!(
+        !test_cards(
+            kind,
+            true,
+            &limits,
+            &visibility,
+            PopupSurface::HomeTab,
+            false,
+            false,
+            false
+        )
+        .iter()
+        .any(|card| matches!(card, Card::QuotaHistory { .. }))
+    );
+    visibility.set_instance_brick("other", &brick, true, false);
+    assert!(!shown(&visibility, PopupSurface::HomeTab));
+    visibility.set_instance_brick(id(kind).id(), &brick, true, false);
+    assert!(shown(&visibility, PopupSurface::HomeTab));
+    assert!(!shown(&visibility, PopupSurface::ProviderTab));
+}

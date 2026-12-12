@@ -1085,7 +1085,7 @@ impl PopupVisibility {
             .is_some_and(|metric| !metric.visible_by_default);
         if hidden {
             PopupSurfaceVisibility::both(false)
-        } else if brick_id.ends_with(".usage") {
+        } else if brick_id.ends_with(".usage") || brick_id.ends_with(".quota-history") {
             PopupSurfaceVisibility::split(false, true)
         } else {
             PopupSurfaceVisibility::both(true)

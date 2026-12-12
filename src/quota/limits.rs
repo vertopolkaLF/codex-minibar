@@ -304,6 +304,11 @@ impl LimitWindow {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RateLimits {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_history: Vec<super::history::Series>,
+    /// Stable Codex account, independent of the optional display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_account: Option<String>,
     pub primary: LimitWindow,
     pub secondary: LimitWindow,
     /// Absolute amounts corresponding to the primary quota window, if known.

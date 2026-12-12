@@ -3122,3 +3122,7 @@ quota-pool = 할당량 풀
 both = 둘 다
 provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = 자동 활성화 · { $pool }
+
+quota-history = 주간 한도 기록
+quota-history-summary = 평균 사용률 { $average }% · { $total }개 기간 중 { $hits }회 한도 도달
+quota-history-summary-left = 평균 잔여량 { $average }% · { $total }개 기간 중 { $hits }회 한도 도달

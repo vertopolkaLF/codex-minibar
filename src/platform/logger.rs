@@ -84,7 +84,7 @@ fn prune_archived_logs(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn is_archive_name(name: &str) -> bool {
+pub(crate) fn is_archive_name(name: &str) -> bool {
     name.ends_with("-log.txt") && name.len() >= "0000-00-00_00-00-00-log.txt".len()
 }
 

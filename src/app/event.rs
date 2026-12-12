@@ -10,6 +10,11 @@ use crate::{
 #[derive(Clone, Debug)]
 pub enum AppEvent {
     Provider(ProviderEvent),
+    QuotaImported {
+        provider: ProviderId,
+        revision: u64,
+        result: Option<crate::quota::history::backfill::Import>,
+    },
     /// The bridge's single store wipe ran. Carries the clear generation and
     /// the error text on failure.
     UsageClearFinished(u64, Option<String>),

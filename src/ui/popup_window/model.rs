@@ -188,6 +188,11 @@ pub(crate) enum Card<'a> {
         limits: &'a RateLimits,
         expansion_key: String,
     },
+    QuotaHistory {
+        provider: ProviderId,
+        title: String,
+        series: &'a crate::quota::history::Series,
+    },
     UsageStatistics {
         provider: ProviderId,
         statistics: &'a crate::usage::UsageStatistics,
@@ -598,6 +603,49 @@ pub(crate) fn provider_cards<'a>(
             ),
         });
     }
+    if crate::quota::history::supported(kind)
+        // Home is opt-in even when only one provider is enabled and
+        // the popup normally merges both surfaces.
+        && options.popup_visibility.is_visible_for_instance(
+            provider.id(), &crate::providers::registry::history_brick_id(kind), options.surface, true,
+        )
+    {
+        for series in &limits.quota_history {
+            if series.cycles.is_empty() {
+                continue;
+            }
+            let title = match kind {
+                ProviderKind::Antigravity => crate::i18n::tr(
+                    if series.id == crate::providers::registry::ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID {
+                        "gemini-weekly"
+                    } else {
+                        "claude-gpt-weekly"
+                    },
+                )
+                .to_owned(),
+                ProviderKind::OpenCodeGo if multi_key => {
+                    let Some((index, key)) = limits
+                        .opencode_go_keys
+                        .iter()
+                        .enumerate()
+                        .find(|(_, key)| key.id == series.id)
+                    else {
+                        continue;
+                    };
+                    let name = key.local_name.clone().unwrap_or_else(|| {
+                        crate::i18n::format("key-39df89", &[("v0", (index + 1).to_string())])
+                    });
+                    format!("{} · {name}", crate::i18n::tr("weekly"))
+                }
+                _ => crate::i18n::tr("quota-history").to_owned(),
+            };
+            cards.push(Card::QuotaHistory {
+                provider,
+                title,
+                series,
+            });
+        }
+    }
     if has_usage_statistics {
         cards.push(Card::UsageStatistics {
             provider,
@@ -967,6 +1015,9 @@ fn push_limits_layout_key(
     } else {
         '-'
     });
+    for _ in &snapshot.quota_history {
+        key.push('q');
+    }
     key.push(if snapshot.usage.has_data() { 'u' } else { '-' });
     key.push(if snapshot.is_free_plan() { 'f' } else { 'p' });
     let windows: Vec<&LimitWindow> = if snapshot.is_free_plan() {

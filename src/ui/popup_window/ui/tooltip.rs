@@ -5,7 +5,11 @@
 //! therefore drawn inside the capsule and clamped to it, so they are never
 //! cut off by the region or the monitor edge.
 
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, IntoElement, ParentElement, Pixels, Point, SharedString,
@@ -51,6 +55,11 @@ pub(super) struct ChartTip {
 #[derive(Clone, Debug)]
 pub(super) enum TipContent {
     Text(SharedString),
+    AboveCard {
+        text: SharedString,
+        card: u64,
+        top_center: Rc<Cell<Point<Pixels>>>,
+    },
     Activity(ActivityTip),
     Chart(ChartTip),
 }
@@ -99,7 +108,7 @@ impl PopupRoot {
             )
         };
         match content {
-            TipContent::Text(text) => {
+            TipContent::Text(text) | TipContent::AboveCard { text, .. } => {
                 let widest = text
                     .lines()
                     .map(|line| measure(line, 12.0))
@@ -169,14 +178,20 @@ impl PopupRoot {
         let anchor = tip.anchor;
         let follows_cursor = !tip.delayed;
         let (width, height) = self.tip_size(&content, window);
-        let cursor = if follows_cursor {
+        let above_card = matches!(content, TipContent::AboveCard { .. });
+        let cursor = if let TipContent::AboveCard { top_center, .. } = &content {
+            top_center.get()
+        } else if follows_cursor {
             window.mouse_position()
         } else {
             anchor
         };
         let local_x = f32::from(cursor.x) - f32::from(self.capsule_origin.x);
         let local_y = f32::from(cursor.y) - f32::from(self.capsule_origin.y);
-        let (left, top) = if follows_cursor {
+        let (left, top) = if above_card {
+            // Never flip over the plot. At the capsule edge, pin to its top.
+            (local_x - width / 2.0, local_y - CURSOR_GAP - height)
+        } else if follows_cursor {
             // Charts: beside the cursor, flipping when the side is full.
             let left = if local_x + CURSOR_GAP + width <= capsule_width - EDGE_INSET {
                 local_x + CURSOR_GAP
@@ -211,7 +226,6 @@ impl PopupRoot {
         let bubble = div()
             .absolute()
             .left(self.capsule_origin.x + px(left))
-            .top(self.capsule_origin.y + px(top + (1.0 - reveal) * 4.0))
             .rounded(px(if follows_cursor {
                 6.0_f32.max(palette.control_radius)
             } else {
@@ -223,8 +237,15 @@ impl PopupRoot {
             .border_1()
             .border_color(palette.card_stroke.opacity(4.0))
             .shadow_md();
+        let slide = px((1.0 - reveal) * 4.0);
+        let bubble = if above_card && local_y - CURSOR_GAP - height >= EDGE_INSET {
+            // Anchor the actual bottom edge even if translated text wraps.
+            bubble.bottom(window.viewport_size().height - cursor.y + px(CURSOR_GAP) - slide)
+        } else {
+            bubble.top(self.capsule_origin.y + px(top) + slide)
+        };
         let element = match content {
-            TipContent::Text(text) => bubble
+            TipContent::Text(text) | TipContent::AboveCard { text, .. } => bubble
                 .max_w(px(TEXT_MAX_WIDTH + 18.0))
                 .px(px(8.0))
                 .py(px(5.0))
