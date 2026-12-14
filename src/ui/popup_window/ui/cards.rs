@@ -806,9 +806,11 @@ impl PopupRoot {
                         palette.text_primary,
                     )))
                     .children(pace.map(|pace| components::pace_status(pace, &palette)))
-                    .children(style.show_reset_date.then(|| {
-                        div().w_full().child(components::reset_date(at, &palette))
-                    })),
+                    .children(
+                        style
+                            .show_reset_date
+                            .then(|| div().w_full().child(components::reset_date(at, &palette))),
+                    ),
                 // Wraps rather than clipping longer translations in a narrow tile.
                 None => caption(
                     crate::i18n::tr("session-not-started"),
