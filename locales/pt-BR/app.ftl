@@ -2246,6 +2246,6 @@ both = Ambos
 provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = Ativação automática · { $pool }
 
-quota-history = Histórico da cota semanal
+quota-history = Histórico de cotas
 quota-history-summary = Uso médio de { $average }% · Limite atingido em { $hits } de { $total } períodos
 quota-history-summary-left = Saldo médio restante { $average }% · Limite atingido em { $hits } de { $total } períodos

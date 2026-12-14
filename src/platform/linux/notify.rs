@@ -198,36 +198,34 @@ fn body(notification: &Notification) -> String {
     let Some(alert) = notification.limits.as_deref() else {
         return notification.body.clone();
     };
-    let quotas = quota_lines(alert.provider, &alert.limits);
+    let quotas = quota_lines(alert);
     if notification.body.is_empty() {
         quotas
+    } else if quotas.is_empty() {
+        notification.body.clone()
     } else {
         format!("{}\n{quotas}", notification.body)
     }
 }
 
-/// One `label  |  left  |  reset` line per quota, as the tray tooltip lists them.
-fn quota_lines(
-    provider: crate::providers::instances::ProviderId,
-    limits: &crate::quota::limits::RateLimits,
-) -> String {
+/// One `label  |  left  |  reset` line per quota in the alert's group,
+/// as the tray tooltip lists them.
+fn quota_lines(alert: &crate::surfaces::notifications::LimitAlert) -> String {
     use crate::quota::widget_data;
-    widget_data::metric_catalog(provider.kind(), limits)
+    alert
+        .quota_group()
+        .rows
         .into_iter()
-        .filter_map(|(id, _)| widget_data::resolve_metric(provider, limits, &id))
-        .map(|metric| {
+        .map(|row| {
             format!(
                 "{}  |  {}  |  {}",
-                metric.label,
-                widget_data::percent_text(metric.window.remaining_percent()),
-                crate::format::format_reset_in(metric.window.resets_at),
+                row.full_label,
+                widget_data::percent_text(row.window.remaining_percent()),
+                crate::format::format_reset_in(row.window.resets_at),
             )
         })
         .collect::<Vec<_>>()
-        .join(
-            "
-",
-        )
+        .join("\n")
 }
 
 fn server_capabilities(bus: &zbus::blocking::Connection) -> (Option<String>, bool) {
@@ -452,5 +450,83 @@ mod tests {
     #[test]
     fn markup_is_escaped() {
         assert_eq!(escape_markup("a < b & c > d"), "a &lt; b &amp; c &gt; d");
+    }
+
+    #[test]
+    fn antigravity_limit_body_only_lists_the_focused_group() {
+        use chrono::{TimeZone, Utc};
+
+        use crate::providers::instances::ProviderId;
+        use crate::providers::registry::{
+            ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
+            ProviderKind,
+        };
+        use crate::quota::limits::{AdditionalLimit, LimitWindow, RateLimits};
+        use crate::surfaces::notifications::LimitFocus;
+
+        let five_hour = Utc.with_ymd_and_hms(2026, 7, 14, 17, 0, 0).unwrap();
+        let weekly = Utc.with_ymd_and_hms(2026, 7, 21, 12, 0, 0).unwrap();
+        let limits = RateLimits {
+            primary: LimitWindow {
+                used_percent: Some(20),
+                resets_at: Some(five_hour),
+                duration_minutes: Some(300),
+            },
+            secondary: LimitWindow {
+                used_percent: Some(40),
+                resets_at: Some(five_hour),
+                duration_minutes: Some(300),
+            },
+            additional_limits: vec![
+                AdditionalLimit {
+                    id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+                    title: "Gemini weekly".into(),
+                    window: LimitWindow {
+                        used_percent: Some(10),
+                        resets_at: Some(weekly),
+                        duration_minutes: Some(10_080),
+                    },
+                },
+                AdditionalLimit {
+                    id: ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID.into(),
+                    title: "Claude + GPT weekly".into(),
+                    window: LimitWindow {
+                        used_percent: Some(70),
+                        resets_at: Some(weekly),
+                        duration_minutes: Some(10_080),
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        let provider = ProviderId::primary(ProviderKind::Antigravity);
+
+        let gemini_card = Notification::limit(
+            NotificationKind::Reset,
+            "Gemini reset",
+            "Antigravity",
+            provider,
+            &limits,
+            LimitFocus::Primary,
+        );
+        let gemini_body = body(&gemini_card);
+        assert!(gemini_body.contains(crate::i18n::tr("gemini-5h")));
+        assert!(gemini_body.contains(crate::i18n::tr("gemini-weekly")));
+        assert!(!gemini_body.contains(crate::i18n::tr("claude-gpt-5h")));
+        assert!(!gemini_body.contains(crate::i18n::tr("claude-gpt-weekly")));
+
+        let third_party_card = Notification::limit(
+            NotificationKind::Reset,
+            "Claude + GPT reset",
+            "Antigravity",
+            provider,
+            &limits,
+            LimitFocus::Additional(ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID),
+        );
+        let third_party_body = body(&third_party_card);
+        assert!(third_party_body.contains(crate::i18n::tr("claude-gpt-5h")));
+        assert!(third_party_body.contains(crate::i18n::tr("claude-gpt-weekly")));
+        assert!(!third_party_body.contains(crate::i18n::tr("gemini-5h")));
+        assert!(!third_party_body.contains(crate::i18n::tr("gemini-weekly")));
     }
 }

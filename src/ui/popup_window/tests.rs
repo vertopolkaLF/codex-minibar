@@ -1816,3 +1816,236 @@ fn weekly_history_is_an_independent_per_instance_brick() {
     assert!(shown(&visibility, PopupSurface::HomeTab));
     assert!(!shown(&visibility, PopupSurface::ProviderTab));
 }
+
+#[test]
+fn quota_history_card_collects_session_weekly_and_additional_series_per_provider() {
+    use crate::providers::registry::{
+        ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
+        CLAUDE_CLOUD_SESSION_CREDITS_LIMIT_ID, COMMAND_CODE_MONTHLY_LIMIT_ID,
+    };
+    use crate::quota::history::{
+        ANTIGRAVITY_GEMINI_SESSION_SERIES_ID, ANTIGRAVITY_THIRD_PARTY_SESSION_SERIES_ID,
+        SESSION_SERIES_ID, WEEKLY_SERIES_ID, additional_series_id, opencode_go_key_monthly_id,
+        opencode_go_key_session_id,
+    };
+    use crate::quota::limits::{AdditionalLimit, GPT_RESERVE_LIMIT_ID, OpenCodeGoKeySnapshot};
+
+    let now = Utc::now();
+    let window_5h = LimitWindow {
+        used_percent: Some(25),
+        resets_at: Some(now + chrono::Duration::hours(3)),
+        duration_minutes: Some(300),
+    };
+    let window_7d = LimitWindow {
+        used_percent: Some(40),
+        resets_at: Some(now + chrono::Duration::days(4)),
+        duration_minutes: Some(10080),
+    };
+    let window_30d = LimitWindow {
+        used_percent: Some(55),
+        resets_at: Some(now + chrono::Duration::days(20)),
+        duration_minutes: Some(43200),
+    };
+    let history_ids = |kind: ProviderKind, limits: &RateLimits| -> Vec<String> {
+        let cards = test_cards(
+            kind,
+            true,
+            limits,
+            &all_visible(),
+            PopupSurface::ProviderTab,
+            true,
+            false,
+            false,
+        );
+        let history_cards: Vec<_> = cards
+            .iter()
+            .filter_map(|card| match card {
+                Card::QuotaHistory { series, .. } => Some(series),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(history_cards.len(), 1);
+        history_cards[0]
+            .iter()
+            .map(|entry| entry.id.to_owned())
+            .collect()
+    };
+
+    // Codex: 2 series without Luna Reserve, 3 with Luna Reserve.
+    let mut codex = RateLimits {
+        sampled_at: now,
+        primary: window_5h.clone(),
+        secondary: window_7d.clone(),
+        ..Default::default()
+    };
+    codex.quota_history =
+        crate::quota::history::record(ProviderKind::Codex, &RateLimits::default(), &codex);
+    assert_eq!(
+        history_ids(ProviderKind::Codex, &codex),
+        [SESSION_SERIES_ID, WEEKLY_SERIES_ID]
+    );
+    codex.additional_limits.push(AdditionalLimit {
+        id: GPT_RESERVE_LIMIT_ID.into(),
+        title: "Luna Reserve".into(),
+        window: window_5h.clone(),
+    });
+    codex.sampled_at = now + chrono::Duration::minutes(1);
+    codex.quota_history =
+        crate::quota::history::record(ProviderKind::Codex, &RateLimits::default(), &codex);
+    assert_eq!(
+        history_ids(ProviderKind::Codex, &codex),
+        [
+            SESSION_SERIES_ID.to_owned(),
+            WEEKLY_SERIES_ID.to_owned(),
+            additional_series_id(GPT_RESERVE_LIMIT_ID),
+        ]
+    );
+
+    // Claude: excludes promotional cloud-session credits, keeps Fable.
+    let mut claude = RateLimits {
+        sampled_at: now,
+        primary: window_5h.clone(),
+        secondary: window_7d.clone(),
+        additional_limits: vec![
+            AdditionalLimit {
+                id: "fable".into(),
+                title: "Fable only".into(),
+                window: window_7d.clone(),
+            },
+            AdditionalLimit {
+                id: CLAUDE_CLOUD_SESSION_CREDITS_LIMIT_ID.into(),
+                title: "Extra".into(),
+                window: window_30d.clone(),
+            },
+        ],
+        ..Default::default()
+    };
+    claude.quota_history =
+        crate::quota::history::record(ProviderKind::Claude, &RateLimits::default(), &claude);
+    assert_eq!(
+        history_ids(ProviderKind::Claude, &claude),
+        [
+            SESSION_SERIES_ID.to_owned(),
+            WEEKLY_SERIES_ID.to_owned(),
+            additional_series_id("fable"),
+        ]
+    );
+
+    // CommandCode: 3 series (session, weekly, monthly).
+    let mut command_code = RateLimits {
+        sampled_at: now,
+        primary: window_5h.clone(),
+        secondary: window_7d.clone(),
+        additional_limits: vec![AdditionalLimit {
+            id: COMMAND_CODE_MONTHLY_LIMIT_ID.into(),
+            title: "Monthly".into(),
+            window: window_30d.clone(),
+        }],
+        ..Default::default()
+    };
+    command_code.quota_history = crate::quota::history::record(
+        ProviderKind::CommandCode,
+        &RateLimits::default(),
+        &command_code,
+    );
+    assert_eq!(
+        history_ids(ProviderKind::CommandCode, &command_code),
+        [
+            SESSION_SERIES_ID.to_owned(),
+            WEEKLY_SERIES_ID.to_owned(),
+            additional_series_id(COMMAND_CODE_MONTHLY_LIMIT_ID),
+        ]
+    );
+
+    // Antigravity: single card with all 4 pools.
+    let mut ag = RateLimits {
+        sampled_at: now,
+        primary: window_5h.clone(),
+        secondary: window_5h.clone(),
+        additional_limits: vec![
+            AdditionalLimit {
+                id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+                title: "Gemini weekly".into(),
+                window: window_7d.clone(),
+            },
+            AdditionalLimit {
+                id: ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID.into(),
+                title: "Claude + GPT weekly".into(),
+                window: window_7d.clone(),
+            },
+        ],
+        ..Default::default()
+    };
+    ag.quota_history =
+        crate::quota::history::record(ProviderKind::Antigravity, &RateLimits::default(), &ag);
+    assert_eq!(
+        history_ids(ProviderKind::Antigravity, &ag),
+        [
+            ANTIGRAVITY_GEMINI_SESSION_SERIES_ID,
+            ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID,
+            ANTIGRAVITY_THIRD_PARTY_SESSION_SERIES_ID,
+            ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
+        ]
+    );
+
+    // OpenCode Go: single key drops key prefix, multi-key prefixes labels on one card.
+    let mut go_single = RateLimits {
+        sampled_at: now,
+        opencode_go_keys: vec![OpenCodeGoKeySnapshot {
+            id: "k1".into(),
+            local_name: Some("Primary".into()),
+            rolling: window_5h.clone(),
+            weekly: window_7d.clone(),
+            monthly: None,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    go_single.quota_history =
+        crate::quota::history::record(ProviderKind::OpenCodeGo, &RateLimits::default(), &go_single);
+    let single_entries = quota_history_series(ProviderKind::OpenCodeGo, &go_single);
+    assert_eq!(
+        single_entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [opencode_go_key_session_id("k1"), "k1".to_owned()]
+    );
+    assert!(!single_entries[0].label.contains("Primary"));
+
+    let mut go_multi = RateLimits {
+        sampled_at: now,
+        opencode_go_keys: vec![
+            OpenCodeGoKeySnapshot {
+                id: "k1".into(),
+                local_name: Some("Work".into()),
+                rolling: window_5h.clone(),
+                weekly: window_7d.clone(),
+                monthly: Some(window_30d.clone()),
+                ..Default::default()
+            },
+            OpenCodeGoKeySnapshot {
+                id: "k2".into(),
+                local_name: Some("Personal".into()),
+                rolling: window_5h,
+                weekly: window_7d,
+                monthly: None,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    go_multi.quota_history =
+        crate::quota::history::record(ProviderKind::OpenCodeGo, &RateLimits::default(), &go_multi);
+    let multi_ids = history_ids(ProviderKind::OpenCodeGo, &go_multi);
+    assert_eq!(
+        multi_ids,
+        [
+            opencode_go_key_session_id("k1"),
+            "k1".to_owned(),
+            opencode_go_key_monthly_id("k1"),
+            opencode_go_key_session_id("k2"),
+            "k2".to_owned(),
+        ]
+    );
+    let multi_entries = quota_history_series(ProviderKind::OpenCodeGo, &go_multi);
+    assert!(multi_entries[0].label.starts_with("Work · "));
+    assert!(multi_entries[3].label.starts_with("Personal · "));
+}

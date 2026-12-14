@@ -25,11 +25,10 @@ use gpui::{
 
 use crate::{
     quota::limits::LimitWindow,
-    surfaces::notifications::{LimitAlert, LimitFocus, Notification, NotificationKind, Progress},
+    surfaces::notifications::{LimitAlert, Notification, NotificationKind, Progress},
     ui::popup_window::{
         capitalize_plan_name, format_reset_in,
-        model::{interval_tick_count, limit_card_presentation, limit_labels},
-        navigation::{PopupSection, popup_sections},
+        model::{interval_tick_count, limit_card_presentation},
     },
 };
 
@@ -75,6 +74,8 @@ const BUTTON_HEIGHT: f32 = 28.0;
 const SECTION_GAP: f32 = 12.0;
 /// Popup limit card: the compact single row.
 const LIMIT_CARD: f32 = 44.0;
+/// Family header above a grouped quota pair: 2 px top padding plus 16 px caption line.
+const GROUP_HEADER: f32 = 18.0;
 const ENTER: Duration = Duration::from_millis(360);
 const EXIT: Duration = Duration::from_millis(220);
 const TICK: Duration = Duration::from_millis(100);
@@ -214,31 +215,6 @@ fn refills(kind: NotificationKind) -> bool {
     matches!(kind, NotificationKind::Reset | NotificationKind::Success)
 }
 
-/// `(title, window, focused)` of every quota card, in popup order.
-fn quota_rows(alert: &LimitAlert) -> Vec<(String, &LimitWindow, bool)> {
-    let kind = alert.provider.kind();
-    let limits = &alert.limits;
-    let (monthly, five_hour, secondary) = limit_labels(kind);
-    let secondary = limits
-        .secondary_limit_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(secondary);
-    popup_sections(kind, limits, false)
-        .into_iter()
-        .filter_map(|section| {
-            let (title, window, focus) = match section {
-                PopupSection::Monthly => (monthly, &limits.secondary, LimitFocus::Secondary),
-                PopupSection::FiveHour => (five_hour, &limits.primary, LimitFocus::Primary),
-                PopupSection::Weekly => (secondary, &limits.secondary, LimitFocus::Secondary),
-                _ => return None,
-            };
-            Some((title.to_uppercase(), window, focus == alert.focus))
-        })
-        .collect()
-}
-
 /// Wrapped line count of `body` at the card's text width, as the text
 /// element will lay it out.
 fn body_lines(window: &Window, body: &str, width: f32, family: &SharedString) -> usize {
@@ -376,8 +352,14 @@ impl ToastHost {
             height += PROGRESS_GAP + components::PROGRESS_TRACK_HEIGHT;
         }
         if let Some(alert) = alert {
-            let rows = quota_rows(alert).len() as f32;
-            height += SECTION_GAP + LINE + rows * (palette.card_gap + LIMIT_CARD);
+            let group = alert.quota_group();
+            let header = if group.header.is_some() {
+                palette.card_gap + GROUP_HEADER
+            } else {
+                0.0
+            };
+            let rows = group.rows.len() as f32;
+            height += SECTION_GAP + LINE + header + rows * (palette.card_gap + LIMIT_CARD);
         }
         (height, summary_height)
     }
@@ -1176,19 +1158,29 @@ fn quota_section(
     prefs: DisplayPrefs,
     palette: &Palette,
 ) -> Div {
+    let group = alert.quota_group();
+    let header = group.header.as_ref().map(|(family, title)| {
+        components::limit_group_header(*family, title, prefs.colored_icons, palette)
+            .h(px(GROUP_HEADER))
+    });
     div()
         .mt(px(SECTION_GAP))
         .flex()
         .flex_col()
         .gap(px(palette.card_gap))
         .child(provider_heading(alert, prefs, palette))
-        .children(
-            quota_rows(alert)
-                .into_iter()
-                .map(|(title, window, focused)| {
-                    limit_card(title, window, focused, kind, age, prefs, palette)
-                }),
-        )
+        .children(header)
+        .children(group.rows.into_iter().map(|row| {
+            limit_card(
+                row.title.to_uppercase(),
+                row.window,
+                row.focused,
+                kind,
+                age,
+                prefs,
+                palette,
+            )
+        }))
 }
 
 /// Driver mark, name and plan, with the account on the right.

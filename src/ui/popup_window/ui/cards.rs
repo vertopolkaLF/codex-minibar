@@ -326,7 +326,7 @@ impl PopupRoot {
                 provider,
                 title,
                 series,
-            } => self.render_quota_history(*provider, title, series, surface, cx),
+            } => self.render_quota_history(*provider, title, series, surface, window, cx),
             Card::UsageStatistics {
                 provider,
                 statistics,
@@ -519,52 +519,12 @@ impl PopupRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let palette = self.palette.clone();
-        let colored = self.ui.settings.use_colored_provider_icons;
-        let marks: AnyElement = match kind {
-            LimitGroupKind::Gemini => {
-                let color = if colored {
-                    crate::ui::gui::color::rgb8(if palette.dark {
-                        (138, 180, 248)
-                    } else {
-                        (26, 115, 232)
-                    })
-                } else {
-                    palette.mono_provider_icon
-                };
-                icon("gemini", 13.0, color).into_any_element()
-            }
-            LimitGroupKind::ClaudeAndGpt => div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .flex_none()
-                .child(icon(
-                    "claude",
-                    12.5,
-                    palette.provider_icon(ProviderKind::Claude, colored),
-                ))
-                .child(icon(
-                    "codex",
-                    12.5,
-                    palette.provider_icon(ProviderKind::Codex, colored),
-                ))
-                .into_any_element(),
-        };
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(6.0))
-            .pt(px(2.0))
-            .child(marks)
-            .child(nowrap(components::caption_strong(
-                title.to_owned(),
-                palette.text_primary,
-            )))
-            .child(div().flex_1().h(px(1.0)).bg(palette.divider).ml(px(2.0)));
+        let header = components::limit_group_header(
+            kind,
+            title,
+            self.ui.settings.use_colored_provider_icons,
+            &self.palette,
+        );
         let children = match layout {
             Some(layout) => {
                 self.render_home_cards_with_width(cards, layout, style, inner_width, window, cx)

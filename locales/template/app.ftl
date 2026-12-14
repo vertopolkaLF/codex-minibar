@@ -4764,7 +4764,7 @@ provider-pool-label = { "" }
 automatic-activation-pool = { "" }
 
 # English source:
-# quota-history = Weekly quota history
+# quota-history = Quota history
 quota-history = { "" }
 
 # English source:

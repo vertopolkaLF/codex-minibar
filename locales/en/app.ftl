@@ -3144,6 +3144,6 @@ both = Both
 provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = Automatic activation · { $pool }
 
-quota-history = Weekly quota history
+quota-history = Quota history
 quota-history-summary = Average used { $average }% · Limit reached in { $hits } of { $total } periods
 quota-history-summary-left = Average remaining { $average }% · Limit reached in { $hits } of { $total } periods

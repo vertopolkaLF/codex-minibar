@@ -390,6 +390,7 @@ pub(crate) struct PopupRoot {
     pub(super) usage_chart_cache: Option<super::usage::UsageChartCache>,
     pub(super) usage_plot: Option<Entity<super::usage::UsagePlot>>,
     pub(super) charts: HashMap<String, super::activity::ChartState>,
+    pub(super) history_series: HashMap<(ProviderId, PopupSurface), String>,
     pub(super) tip: Option<TipRequest>,
     language: crate::i18n::Language,
     pub(super) pages: HashMap<PopupView, PageMetrics>,
@@ -548,6 +549,7 @@ impl PopupRoot {
             usage_chart_cache: None,
             usage_plot: None,
             charts: HashMap::new(),
+            history_series: HashMap::new(),
             tip: None,
             language: crate::i18n::current_language(),
             pages: HashMap::new(),
@@ -599,6 +601,8 @@ impl PopupRoot {
         };
         self.reset_status
             .retain(|provider, _| same_account(*provider));
+        self.history_series
+            .retain(|(provider, _), _| same_account(*provider));
         if self
             .reset_confirm
             .as_ref()
@@ -909,6 +913,7 @@ impl PopupRoot {
         self.fx.snap(fx::key(("scroll", view_key(view))), 0.0);
         self.fx
             .snap(fx::key(("scroll-shade-top", view_key(view))), 0.0);
+        self.kit.menus.close_silently();
         self.chart_hover = None;
     }
 
@@ -2138,6 +2143,7 @@ impl PopupRoot {
         let next = (metrics.scroll_target - delta * 2.0).clamp(0.0, max);
         if (next - metrics.scroll_target).abs() > 0.1 {
             metrics.scroll_target = next;
+            self.kit.menus.close_silently();
             self.reveal_scrollbar(view, SCROLLBAR_LINGER, cx);
             cx.notify();
         }
@@ -2293,6 +2299,10 @@ impl Render for PopupRoot {
             self.capsule_position((viewport_w, viewport_h), (capsule_w, capsule_h), offset);
         self.capsule_origin = point(px(capsule_x), px(capsule_y));
         self.capsule_size = (capsule_w, capsule_h);
+        self.kit.viewport = Some(Bounds::new(
+            self.capsule_origin,
+            gpui::size(px(capsule_w), px(capsule_h)),
+        ));
         let clip = self.region_bounds(
             (capsule_x, capsule_y, capsule_w, capsule_h),
             (viewport_w, viewport_h),

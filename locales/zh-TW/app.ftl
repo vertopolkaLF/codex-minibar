@@ -2225,6 +2225,6 @@ both = 兩者
 provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = 自動啟用 · { $pool }
 
-quota-history = 每週額度歷史
+quota-history = 額度歷史
 quota-history-summary = 平均使用 { $average }% · { $total } 個週期中有 { $hits } 個用盡額度
 quota-history-summary-left = 平均剩餘 { $average }% · { $total } 個週期中有 { $hits } 個用盡額度

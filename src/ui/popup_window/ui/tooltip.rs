@@ -166,6 +166,9 @@ impl PopupRoot {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if self.kit.menus.any_open() {
+            return None;
+        }
         let tip = self.tip.as_ref()?;
         let ready = !tip.delayed || tip.since.elapsed() >= TOOLTIP_DELAY;
         let reveal = self

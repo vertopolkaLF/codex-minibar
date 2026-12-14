@@ -3145,6 +3145,6 @@ both = Beide
 provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = Automatische Aktivierung · { $pool }
 
-quota-history = Verlauf des Wochenlimits
+quota-history = Limitverlauf
 quota-history-summary = Ø Verbrauch { $average }% · Limit in { $hits } von { $total } Zeiträumen erreicht
 quota-history-summary-left = Ø Rest { $average }% · Limit in { $hits } von { $total } Zeiträumen erreicht

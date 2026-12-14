@@ -78,11 +78,96 @@ pub const CLAUDE_CLOUD_SESSION_CREDITS_LIMIT_ID: &str = "iguana_necktie";
 
 /// Provider-independent identity for a quota window exposed to popup, tray,
 /// settings, and future provider surfaces.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MetricSource {
     Primary,
     Secondary,
     Additional(&'static str),
+}
+
+impl MetricSource {
+    pub fn window(self, limits: &RateLimits) -> Option<&LimitWindow> {
+        match self {
+            Self::Primary => Some(&limits.primary),
+            Self::Secondary => Some(&limits.secondary),
+            Self::Additional(id) => limits.additional_window(id),
+        }
+    }
+}
+
+/// Model family behind a provider's grouped quota lanes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LimitGroupKind {
+    Gemini,
+    ClaudeAndGpt,
+}
+
+/// Pairs a session quota window with the weekly allowance that backs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitGroupDescriptor {
+    pub id: &'static str,
+    pub family: Option<LimitGroupKind>,
+    pub session: Option<MetricSource>,
+    pub weekly: Option<MetricSource>,
+    pub activation_pool: Option<crate::settings::ActivationPool>,
+}
+
+impl LimitGroupDescriptor {
+    const fn standard(activation_pool: Option<crate::settings::ActivationPool>) -> Self {
+        Self {
+            id: "default",
+            family: None,
+            session: Some(MetricSource::Primary),
+            weekly: Some(MetricSource::Secondary),
+            activation_pool,
+        }
+    }
+
+    const fn session_only() -> Self {
+        Self {
+            id: "default",
+            family: None,
+            session: Some(MetricSource::Primary),
+            weekly: None,
+            activation_pool: None,
+        }
+    }
+
+    const fn weekly_only() -> Self {
+        Self {
+            id: "default",
+            family: None,
+            session: None,
+            weekly: Some(MetricSource::Secondary),
+            activation_pool: None,
+        }
+    }
+
+    pub fn contains(self, source: MetricSource) -> bool {
+        self.session == Some(source) || self.weekly == Some(source)
+    }
+
+    pub fn default_title(&self) -> Option<&'static str> {
+        match self.family {
+            Some(LimitGroupKind::Gemini) => Some("Gemini"),
+            Some(LimitGroupKind::ClaudeAndGpt) => Some("Claude + GPT"),
+            None => None,
+        }
+    }
+
+    pub fn title<'a>(&self, limits: &'a RateLimits) -> Option<&'a str> {
+        let fallback = self.default_title()?;
+        let reported = match self.family? {
+            LimitGroupKind::Gemini => limits.limit_name.as_deref(),
+            LimitGroupKind::ClaudeAndGpt => limits.secondary_limit_name.as_deref(),
+        };
+        Some(
+            reported
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(fallback),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,6 +382,8 @@ pub struct ProviderDescriptor {
     pub metrics: &'static [MetricDescriptor],
     /// Ordered metrics used by onboarding and the provider preset.
     pub default_tray_metrics: &'static [&'static str],
+    /// Quota groups pairing each session window with its backing weekly allowance.
+    pub limit_groups: &'static [LimitGroupDescriptor],
 }
 
 const CODEX_METRICS: &[MetricDescriptor] = &[
@@ -464,6 +551,25 @@ const MUSE_METRICS: &[MetricDescriptor] = &[
     MetricDescriptor::new("muse.weekly", "Weekly", "weekly", MetricSource::Secondary),
 ];
 
+const ANTIGRAVITY_LIMIT_GROUPS: &[LimitGroupDescriptor] = &[
+    LimitGroupDescriptor {
+        id: "gemini",
+        family: Some(LimitGroupKind::Gemini),
+        session: Some(MetricSource::Primary),
+        weekly: Some(MetricSource::Additional(ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID)),
+        activation_pool: Some(crate::settings::ActivationPool::Primary),
+    },
+    LimitGroupDescriptor {
+        id: "third-party",
+        family: Some(LimitGroupKind::ClaudeAndGpt),
+        session: Some(MetricSource::Secondary),
+        weekly: Some(MetricSource::Additional(
+            ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
+        )),
+        activation_pool: Some(crate::settings::ActivationPool::Secondary),
+    },
+];
+
 const WHITE: Rgb = (255, 255, 255);
 
 /// Indexed by `ProviderKind as usize`.
@@ -505,6 +611,9 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         }),
         metrics: CODEX_METRICS,
         default_tray_metrics: &["codex.session", "codex.weekly"],
+        limit_groups: &[LimitGroupDescriptor::standard(Some(
+            crate::settings::ActivationPool::Primary,
+        ))],
     },
     ProviderDescriptor {
         kind: ProviderKind::Claude,
@@ -539,6 +648,9 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         }),
         metrics: CLAUDE_METRICS,
         default_tray_metrics: &["claude.session", "claude.weekly"],
+        limit_groups: &[LimitGroupDescriptor::standard(Some(
+            crate::settings::ActivationPool::Primary,
+        ))],
     },
     ProviderDescriptor {
         kind: ProviderKind::Cursor,
@@ -581,6 +693,7 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         }),
         metrics: CURSOR_METRICS,
         default_tray_metrics: &["cursor.auto", "cursor.api"],
+        limit_groups: &[LimitGroupDescriptor::weekly_only()],
     },
     ProviderDescriptor {
         kind: ProviderKind::OpenCodeZen,
@@ -619,6 +732,7 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         status_page: None,
         metrics: OPENCODE_ZEN_METRICS,
         default_tray_metrics: &[],
+        limit_groups: &[],
     },
     ProviderDescriptor {
         kind: ProviderKind::OpenCodeGo,
@@ -661,6 +775,7 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
             "opencode-go.weekly",
             "opencode-go.monthly",
         ],
+        limit_groups: &[LimitGroupDescriptor::standard(None)],
     },
     ProviderDescriptor {
         kind: ProviderKind::OpenRouter,
@@ -694,6 +809,7 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         status_page: None,
         metrics: OPENROUTER_METRICS,
         default_tray_metrics: &["openrouter.limit"],
+        limit_groups: &[LimitGroupDescriptor::session_only()],
     },
     ProviderDescriptor {
         kind: ProviderKind::Antigravity,
@@ -726,6 +842,7 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         status_page: None,
         metrics: ANTIGRAVITY_METRICS,
         default_tray_metrics: &["antigravity.gemini", "antigravity.thirdParty"],
+        limit_groups: ANTIGRAVITY_LIMIT_GROUPS,
     },
     ProviderDescriptor {
         kind: ProviderKind::Grok,
@@ -761,6 +878,7 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         status_page: None,
         metrics: GROK_METRICS,
         default_tray_metrics: &["grok.credits"],
+        limit_groups: &[LimitGroupDescriptor::session_only()],
     },
     ProviderDescriptor {
         kind: ProviderKind::Kiro,
@@ -793,6 +911,7 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         status_page: None,
         metrics: KIRO_METRICS,
         default_tray_metrics: &["kiro.additional.credits"],
+        limit_groups: &[LimitGroupDescriptor::weekly_only()],
     },
     ProviderDescriptor {
         kind: ProviderKind::CommandCode,
@@ -828,6 +947,7 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         status_page: None,
         metrics: COMMAND_CODE_METRICS,
         default_tray_metrics: &["command-code.session", "command-code.weekly"],
+        limit_groups: &[LimitGroupDescriptor::standard(None)],
     },
     ProviderDescriptor {
         kind: ProviderKind::WorkBuddy,
@@ -866,6 +986,7 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         status_page: None,
         metrics: &[],
         default_tray_metrics: &[],
+        limit_groups: &[],
     },
     ProviderDescriptor {
         kind: ProviderKind::Freebuff,
@@ -903,6 +1024,7 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
             MetricSource::Primary,
         )],
         default_tray_metrics: &["freebuff.daily"],
+        limit_groups: &[LimitGroupDescriptor::session_only()],
     },
     ProviderDescriptor {
         kind: ProviderKind::Muse,
@@ -936,6 +1058,7 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         status_page: None,
         metrics: MUSE_METRICS,
         default_tray_metrics: &["muse.session", "muse.weekly"],
+        limit_groups: &[LimitGroupDescriptor::standard(None)],
     },
 ];
 
@@ -967,6 +1090,38 @@ pub fn metric(provider: ProviderKind, id: &str) -> Option<&'static MetricDescrip
         .metrics
         .iter()
         .find(|metric| metric.id == id)
+}
+
+pub fn limit_groups(provider: ProviderKind) -> &'static [LimitGroupDescriptor] {
+    descriptor(provider).limit_groups
+}
+
+pub fn limit_group_for_source(
+    provider: ProviderKind,
+    source: MetricSource,
+) -> Option<&'static LimitGroupDescriptor> {
+    limit_groups(provider)
+        .iter()
+        .find(|group| group.contains(source))
+}
+
+pub fn limit_group_for_pool(
+    provider: ProviderKind,
+    pool: crate::settings::ActivationPool,
+) -> Option<&'static LimitGroupDescriptor> {
+    limit_groups(provider)
+        .iter()
+        .find(|group| group.activation_pool == Some(pool))
+}
+
+pub fn metric_for_source(
+    provider: ProviderKind,
+    source: MetricSource,
+) -> Option<&'static MetricDescriptor> {
+    descriptor(provider)
+        .metrics
+        .iter()
+        .find(|metric| metric.source == source)
 }
 
 pub fn provider_for_metric(id: &str) -> Option<ProviderKind> {
@@ -1209,6 +1364,8 @@ pub fn metric_label(provider: ProviderKind, limits: &RateLimits, id: &str) -> St
 pub fn additional_label(limit: &AdditionalLimit) -> String {
     if limit.id == crate::quota::limits::GPT_RESERVE_LIMIT_ID {
         crate::i18n::tr("luna-reserve").into()
+    } else if limit.id == OPENCODE_GO_MONTHLY_LIMIT_ID {
+        crate::i18n::tr("monthly").into()
     } else if limit.id == ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID {
         crate::i18n::tr("gemini-weekly").into()
     } else if limit.id == ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID {
@@ -1552,5 +1709,60 @@ mod tests {
         assert!(
             resolve_metric(ProviderKind::Claude, &RateLimits::default(), &configured).is_none()
         );
+    }
+
+    #[test]
+    fn limit_groups_reference_declared_metrics_and_unique_sources() {
+        use crate::settings::ActivationPool;
+        use std::collections::HashSet;
+
+        for provider in PROVIDERS {
+            let mut sources = HashSet::new();
+            let mut pools = HashSet::new();
+            for group in provider.limit_groups {
+                for source in [group.session, group.weekly].into_iter().flatten() {
+                    assert!(
+                        metric_for_source(provider.kind, source).is_some(),
+                        "{:?} group {} references undeclared metric {source:?}",
+                        provider.kind,
+                        group.id
+                    );
+                    assert!(
+                        sources.insert(source),
+                        "{:?} group {} duplicates metric {source:?}",
+                        provider.kind,
+                        group.id
+                    );
+                }
+                if let Some(pool) = group.activation_pool {
+                    assert!(
+                        group.session.is_some(),
+                        "{:?} group {} has activation pool {pool:?} without a session metric",
+                        provider.kind,
+                        group.id
+                    );
+                    assert!(
+                        pools.insert(pool),
+                        "{:?} group {} duplicates activation pool {pool:?}",
+                        provider.kind,
+                        group.id
+                    );
+                }
+            }
+            if provider.supports_activation {
+                assert!(
+                    limit_group_for_pool(provider.kind, ActivationPool::Primary).is_some(),
+                    "{:?} supports activation without a primary pool group",
+                    provider.kind
+                );
+            }
+            if provider.supports_secondary_activation {
+                assert!(
+                    limit_group_for_pool(provider.kind, ActivationPool::Secondary).is_some(),
+                    "{:?} supports secondary activation without a secondary pool group",
+                    provider.kind
+                );
+            }
+        }
     }
 }

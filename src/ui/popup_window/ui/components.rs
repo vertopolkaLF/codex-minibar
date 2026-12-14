@@ -777,6 +777,61 @@ pub(crate) fn info_bar_with_action(
         )
 }
 
+/// Family icon row and hairline divider above grouped model-family quotas.
+pub(super) fn limit_group_header(
+    kind: crate::providers::registry::LimitGroupKind,
+    title: &str,
+    colored: bool,
+    palette: &Palette,
+) -> Div {
+    use crate::providers::registry::{LimitGroupKind, ProviderKind};
+
+    let marks: AnyElement = match kind {
+        LimitGroupKind::Gemini => {
+            let color = if colored {
+                crate::ui::gui::color::rgb8(if palette.dark {
+                    (138, 180, 248)
+                } else {
+                    (26, 115, 232)
+                })
+            } else {
+                palette.mono_provider_icon
+            };
+            icon("gemini", 13.0, color).into_any_element()
+        }
+        LimitGroupKind::ClaudeAndGpt => div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .flex_none()
+            .child(icon(
+                "claude",
+                12.5,
+                palette.provider_icon(ProviderKind::Claude, colored),
+            ))
+            .child(icon(
+                "codex",
+                12.5,
+                palette.provider_icon(ProviderKind::Codex, colored),
+            ))
+            .into_any_element(),
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(6.0))
+        .pt(px(2.0))
+        .child(marks)
+        .child(nowrap(caption_strong(
+            title.to_owned(),
+            palette.text_primary,
+        )))
+        .child(div().flex_1().h(px(1.0)).bg(palette.divider).ml(px(2.0)))
+}
+
 /// The compact error glyph used in headings and footer tabs.
 pub(crate) fn error_badge(size: f32, palette: &Palette) -> gpui::Svg {
     icon("fluent-error-circle", size, palette.critical)

@@ -109,11 +109,14 @@ pub(crate) struct HeadingCard {
     pub(crate) closed_incident: Option<crate::providers::status::IncidentImpact>,
 }
 
-/// Model family behind a [`Card::LimitGroup`], used to pick its header marks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LimitGroupKind {
-    Gemini,
-    ClaudeAndGpt,
+pub(crate) use crate::providers::registry::LimitGroupKind;
+
+#[derive(Clone, Debug)]
+pub(crate) struct QuotaHistorySeries<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) label: String,
+    pub(crate) short_label: String,
+    pub(crate) series: &'a crate::quota::history::Series,
 }
 
 #[derive(Clone, Debug)]
@@ -191,7 +194,7 @@ pub(crate) enum Card<'a> {
     QuotaHistory {
         provider: ProviderId,
         title: String,
-        series: &'a crate::quota::history::Series,
+        series: Vec<QuotaHistorySeries<'a>>,
     },
     UsageStatistics {
         provider: ProviderId,
@@ -528,9 +531,7 @@ pub(crate) fn provider_cards<'a>(
             overlay: None,
         });
     }
-    if kind == ProviderKind::Antigravity {
-        group_antigravity_limits(provider, limits, &mut cards, limits_start);
-    }
+    group_provider_limits(provider, limits, &mut cards, limits_start);
     // With the key list off, every key keeps its ordinary lanes under its own
     // name instead of one aggregate set for the whole instance.
     if key_lanes {
@@ -610,39 +611,12 @@ pub(crate) fn provider_cards<'a>(
             provider.id(), &crate::providers::registry::history_brick_id(kind), options.surface, true,
         )
     {
-        for series in &limits.quota_history {
-            if series.cycles.is_empty() {
-                continue;
-            }
-            let title = match kind {
-                ProviderKind::Antigravity => crate::i18n::tr(
-                    if series.id == crate::providers::registry::ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID {
-                        "gemini-weekly"
-                    } else {
-                        "claude-gpt-weekly"
-                    },
-                )
-                .to_owned(),
-                ProviderKind::OpenCodeGo if multi_key => {
-                    let Some((index, key)) = limits
-                        .opencode_go_keys
-                        .iter()
-                        .enumerate()
-                        .find(|(_, key)| key.id == series.id)
-                    else {
-                        continue;
-                    };
-                    let name = key.local_name.clone().unwrap_or_else(|| {
-                        crate::i18n::format("key-39df89", &[("v0", (index + 1).to_string())])
-                    });
-                    format!("{} · {name}", crate::i18n::tr("weekly"))
-                }
-                _ => crate::i18n::tr("quota-history").to_owned(),
-            };
+        let entries = quota_history_series(kind, limits);
+        if !entries.is_empty() {
             cards.push(Card::QuotaHistory {
                 provider,
-                title,
-                series,
+                title: crate::i18n::tr("quota-history").to_owned(),
+                series: entries,
             });
         }
     }
@@ -680,43 +654,61 @@ pub(crate) fn provider_cards<'a>(
     cards
 }
 
-/// Antigravity reports a 5h session and a weekly window for each model
-/// family. Regroup the limit cards built from `start` under a small family
-/// heading so every card keeps a short cadence title. Card keys stay the
-/// same, so progress animations survive the regrouping.
-fn group_antigravity_limits<'a>(
+fn key_matches_source(
+    provider: ProviderId,
+    key: &str,
+    source: crate::providers::registry::MetricSource,
+) -> bool {
+    use crate::providers::registry::MetricSource;
+    match source {
+        MetricSource::Primary => key == card_key(provider, PopupSection::FiveHour.key()),
+        MetricSource::Secondary => {
+            key == card_key(provider, PopupSection::Weekly.key())
+                || key == card_key(provider, PopupSection::Monthly.key())
+        }
+        MetricSource::Additional(id) => key == card_key(provider, &format!("additional-{id}")),
+    }
+}
+
+/// Providers whose quota lanes belong to distinct model families (such as
+/// Antigravity's Gemini and Claude + GPT pools) regroup the limit cards built
+/// from `start` under family headings so every card keeps a short cadence title.
+/// Card keys stay the same, so progress animations survive the regrouping.
+fn group_provider_limits<'a>(
     provider: ProviderId,
     limits: &RateLimits,
     cards: &mut Vec<Card<'a>>,
     start: usize,
 ) {
-    use crate::providers::registry::{
-        ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
-    };
+    let groups = crate::providers::registry::limit_groups(provider.kind());
+    if !groups.iter().any(|group| group.family.is_some()) {
+        return;
+    }
     const SESSION: usize = 0;
     const WEEKLY: usize = 1;
     let slot_of = |key: &str| {
-        let additional = |id: &str| card_key(provider, &format!("additional-{id}"));
-        if key == card_key(provider, PopupSection::FiveHour.key()) {
-            Some((0, SESSION))
-        } else if key == additional(ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID) {
-            Some((0, WEEKLY))
-        } else if key == card_key(provider, PopupSection::Weekly.key())
-            || key == card_key(provider, PopupSection::Monthly.key())
-        {
-            // The secondary window is the Claude + GPT 5h session.
-            Some((1, SESSION))
-        } else if key == additional(ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID) {
-            Some((1, WEEKLY))
-        } else {
-            None
-        }
+        groups.iter().enumerate().find_map(|(index, group)| {
+            group.family?;
+            if group
+                .session
+                .is_some_and(|source| key_matches_source(provider, key, source))
+            {
+                Some((index, SESSION))
+            } else if group
+                .weekly
+                .is_some_and(|source| key_matches_source(provider, key, source))
+            {
+                Some((index, WEEKLY))
+            } else {
+                None
+            }
+        })
     };
     let titles = [
         crate::i18n::tr("msg-5h-session").to_uppercase(),
         crate::i18n::tr("weekly").to_uppercase(),
     ];
-    let mut groups: [[Option<Card<'a>>; 2]; 2] = Default::default();
+    let mut grouped: Vec<[Option<Card<'a>>; 2]> = vec![Default::default(); groups.len()];
     let mut rest = Vec::new();
     for card in cards.drain(start..) {
         let slot = match &card {
@@ -733,9 +725,9 @@ fn group_antigravity_limits<'a>(
                     overlay,
                     ..
                 },
-                Some((family, cadence)),
+                Some((family_index, cadence)),
             ) => {
-                groups[family][cadence] = Some(Card::Limit {
+                grouped[family_index][cadence] = Some(Card::Limit {
                     key,
                     title: titles[cadence].clone(),
                     window,
@@ -747,27 +739,17 @@ fn group_antigravity_limits<'a>(
             (other, _) => rest.push(other),
         }
     }
-    let families = [
-        (
-            LimitGroupKind::Gemini,
-            limits.limit_name.as_deref().unwrap_or("Gemini"),
-        ),
-        (
-            LimitGroupKind::ClaudeAndGpt,
-            limits
-                .secondary_limit_name
-                .as_deref()
-                .unwrap_or("Claude + GPT"),
-        ),
-    ];
-    for ((kind, name), group) in families.into_iter().zip(groups) {
+    for (descriptor, group) in groups.iter().zip(grouped) {
+        let Some(kind) = descriptor.family else {
+            continue;
+        };
         let group_cards = group.into_iter().flatten().collect::<Vec<_>>();
         if group_cards.is_empty() {
             continue;
         }
         cards.push(Card::LimitGroup {
             kind,
-            title: name.to_owned(),
+            title: descriptor.title(limits).unwrap_or_default().to_owned(),
             cards: group_cards,
         });
     }
@@ -991,6 +973,157 @@ pub(crate) fn interval_tick_count(window: &LimitWindow) -> u32 {
     }
 }
 
+pub(crate) fn quota_history_series<'a>(
+    kind: ProviderKind,
+    limits: &'a RateLimits,
+) -> Vec<QuotaHistorySeries<'a>> {
+    use crate::providers::registry::{
+        ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
+        COMMAND_CODE_MONTHLY_LIMIT_ID,
+    };
+    use crate::quota::history::{
+        ADDITIONAL_SERIES_PREFIX, ANTIGRAVITY_GEMINI_SESSION_SERIES_ID,
+        ANTIGRAVITY_THIRD_PARTY_SESSION_SERIES_ID, SESSION_SERIES_ID, Series, WEEKLY_SERIES_ID,
+        additional_series_id, is_trackable_additional, opencode_go_key_monthly_id,
+        opencode_go_key_session_id,
+    };
+
+    let find = |id: &str| {
+        limits
+            .quota_history
+            .iter()
+            .find(|series| series.id == id && !series.cycles.is_empty())
+    };
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_named = |series: &'a Series, label: String, short_label: String| {
+        if seen.insert(series.id.as_str()) {
+            entries.push(QuotaHistorySeries {
+                id: series.id.as_str(),
+                label,
+                short_label,
+                series,
+            });
+        }
+    };
+
+    match kind {
+        ProviderKind::Antigravity => {
+            for (id, key) in [
+                (ANTIGRAVITY_GEMINI_SESSION_SERIES_ID, "gemini-5h"),
+                (ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, "gemini-weekly"),
+                (ANTIGRAVITY_THIRD_PARTY_SESSION_SERIES_ID, "claude-gpt-5h"),
+                (ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID, "claude-gpt-weekly"),
+            ] {
+                if let Some(series) = find(id) {
+                    let label = crate::i18n::tr(key).to_owned();
+                    push_named(series, label.clone(), label);
+                }
+            }
+        }
+        ProviderKind::OpenCodeGo if !limits.opencode_go_keys.is_empty() => {
+            let multi = limits.opencode_go_keys.len() > 1;
+            for (index, key) in limits.opencode_go_keys.iter().enumerate() {
+                let key_name = key.local_name.clone().unwrap_or_else(|| {
+                    crate::i18n::format("key-39df89", &[("v0", (index + 1).to_string())])
+                });
+                let session_id = opencode_go_key_session_id(&key.id);
+                let monthly_id = opencode_go_key_monthly_id(&key.id);
+                for (series_id, long_key, short_key) in [
+                    (session_id.as_str(), "msg-5h-session", "short-5h"),
+                    (key.id.as_str(), "weekly", "short-7d"),
+                    (monthly_id.as_str(), "monthly", "monthly"),
+                ] {
+                    if let Some(series) = find(series_id) {
+                        let long = crate::i18n::tr(long_key);
+                        let short = crate::i18n::tr(short_key);
+                        let (label, short_label) = if multi {
+                            (
+                                format!("{key_name} · {long}"),
+                                format!("{key_name} · {short}"),
+                            )
+                        } else {
+                            (long.to_owned(), short.to_owned())
+                        };
+                        push_named(series, label, short_label);
+                    }
+                }
+            }
+        }
+        _ => {
+            if let Some(series) = find(SESSION_SERIES_ID) {
+                push_named(
+                    series,
+                    crate::i18n::tr("msg-5h-session").to_owned(),
+                    crate::i18n::tr("short-5h").to_owned(),
+                );
+            }
+            if let Some(series) = find(WEEKLY_SERIES_ID) {
+                push_named(
+                    series,
+                    crate::i18n::tr("weekly").to_owned(),
+                    crate::i18n::tr("short-7d").to_owned(),
+                );
+            }
+        }
+    }
+
+    let resolve_additional_label = |limit_id: &str, series: &Series| -> String {
+        if let Some(limit) = limits
+            .additional_limits
+            .iter()
+            .find(|limit| limit.id == limit_id)
+        {
+            return crate::providers::registry::additional_label(limit);
+        }
+        if kind == ProviderKind::Codex
+            && limit_id.eq_ignore_ascii_case(crate::quota::limits::GPT_RESERVE_LIMIT_ID)
+        {
+            return crate::i18n::tr("luna-reserve").to_owned();
+        }
+        if limit_id == COMMAND_CODE_MONTHLY_LIMIT_ID {
+            return crate::i18n::tr("monthly").to_owned();
+        }
+        series
+            .title
+            .clone()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| limit_id.replace(['-', '_'], " "))
+    };
+
+    for limit in &limits.additional_limits {
+        if kind == ProviderKind::Antigravity
+            && (limit.id == ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID
+                || limit.id == ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID)
+        {
+            continue;
+        }
+        if !is_trackable_additional(kind, &limit.id) {
+            continue;
+        }
+        let series_id = additional_series_id(&limit.id);
+        if let Some(series) = find(&series_id) {
+            let label = resolve_additional_label(&limit.id, series);
+            push_named(series, label.clone(), label);
+        }
+    }
+    for series in &limits.quota_history {
+        if series.cycles.is_empty() {
+            continue;
+        }
+        let Some(limit_id) = series.id.strip_prefix(ADDITIONAL_SERIES_PREFIX) else {
+            continue;
+        };
+        if !is_trackable_additional(kind, limit_id) {
+            continue;
+        }
+        let label = resolve_additional_label(limit_id, series);
+        push_named(series, label.clone(), label);
+    }
+
+    entries
+}
+
 pub(crate) fn latest_sampled_at(limits: &ProviderLimits) -> DateTime<Utc> {
     limits
         .iter()
@@ -1015,8 +1148,16 @@ fn push_limits_layout_key(
     } else {
         '-'
     });
-    for _ in &snapshot.quota_history {
-        key.push('q');
+    match snapshot
+        .quota_history
+        .iter()
+        .filter(|series| !series.cycles.is_empty())
+        .count()
+    {
+        0 => key.push('-'),
+        1 => key.push('q'),
+        2 => key.push('Q'),
+        _ => key.push('M'),
     }
     key.push(if snapshot.usage.has_data() { 'u' } else { '-' });
     key.push(if snapshot.is_free_plan() { 'f' } else { 'p' });

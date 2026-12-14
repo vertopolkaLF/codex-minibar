@@ -262,6 +262,19 @@ impl PopupRoot {
         self.quiet_segments(key, segments, selected, false, on_select, window, cx)
     }
 
+    /// Stretched [`Self::segmented_control_quiet_ext`].
+    pub(super) fn segmented_control_quiet_wide_ext(
+        &mut self,
+        key: u64,
+        segments: Vec<QuietSegment>,
+        selected: usize,
+        on_select: impl Fn(&mut Self, usize, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.quiet_segments(key, segments, selected, true, on_select, window, cx)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn quiet_segments(
         &mut self,

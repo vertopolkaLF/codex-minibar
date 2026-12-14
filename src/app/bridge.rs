@@ -38,11 +38,13 @@ use crate::{
 };
 
 fn activation_provider_label(provider: ProviderId, pool: ActivationPool) -> String {
-    if crate::providers::registry::descriptor(provider.kind()).supports_secondary_activation {
-        let pool_label = match pool {
-            ActivationPool::Primary => crate::i18n::tr("gemini-5h"),
-            ActivationPool::Secondary => crate::i18n::tr("claude-gpt-5h"),
-        };
+    let kind = provider.kind();
+    if crate::providers::registry::descriptor(kind).supports_secondary_activation
+        && let Some(pool_label) = crate::providers::registry::limit_group_for_pool(kind, pool)
+            .and_then(|group| group.session)
+            .and_then(|source| crate::providers::registry::metric_for_source(kind, source))
+            .map(|metric| metric.localized_label())
+    {
         crate::i18n::format(
             "provider-pool-label",
             &[
