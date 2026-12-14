@@ -3057,6 +3057,7 @@ impl PopupRoot {
             show_used_percentage: self.ui.settings.show_used_percentage,
             show_usage_values: self.ui.settings.show_usage_values,
             show_usage_pace: self.ui.settings.show_usage_pace,
+            show_reset_date: self.ui.settings.show_reset_date,
             compact: true,
         }
     }

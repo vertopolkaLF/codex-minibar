@@ -682,9 +682,14 @@ impl PopupRoot {
             .child(self.usage_label(label, usage_amount, style.show_usage_values));
         if show_reset {
             row = row.child(match limit.resets_at {
-                Some(at) => components::caption_icon_status(
-                    components::RESET_ICON,
-                    format_reset_in(Some(at)),
+                Some(at) => components::with_reset_date(
+                    components::caption_icon_status(
+                        components::RESET_ICON,
+                        format_reset_in(Some(at)),
+                        &palette,
+                    ),
+                    at,
+                    style.show_reset_date,
                     &palette,
                 ),
                 None => card_metadata(crate::i18n::tr("session-not-started"), &palette),
@@ -800,7 +805,12 @@ impl PopupRoot {
                         format_reset_in(Some(at)),
                         palette.text_primary,
                     )))
-                    .children(pace.map(|pace| components::pace_status(pace, &palette))),
+                    .children(pace.map(|pace| components::pace_status(pace, &palette)))
+                    .children(
+                        style
+                            .show_reset_date
+                            .then(|| div().w_full().child(components::reset_date(at, &palette))),
+                    ),
                 // Wraps rather than clipping longer translations in a narrow tile.
                 None => caption(
                     crate::i18n::tr("session-not-started"),
@@ -901,9 +911,14 @@ impl PopupRoot {
             });
         if show_reset {
             footer = footer.child(match limit.resets_at {
-                Some(at) => components::caption_icon_status(
-                    components::RESET_ICON,
-                    format_reset_in(Some(at)),
+                Some(at) => components::with_reset_date(
+                    components::caption_icon_status(
+                        components::RESET_ICON,
+                        format_reset_in(Some(at)),
+                        &palette,
+                    ),
+                    at,
+                    style.show_reset_date,
                     &palette,
                 ),
                 None => card_metadata(crate::i18n::tr("session-not-started"), &palette),
@@ -1140,11 +1155,16 @@ impl PopupRoot {
             .into_any_element()
     }
 
-    fn reset_status(&self, limit: &LimitWindow) -> Div {
+    fn reset_status(&self, limit: &LimitWindow, show_date: bool) -> Div {
         match limit.resets_at {
-            Some(at) => components::icon_status(
-                components::RESET_ICON,
-                format_reset_in(Some(at)),
+            Some(at) => components::with_reset_date(
+                components::icon_status(
+                    components::RESET_ICON,
+                    format_reset_in(Some(at)),
+                    &self.palette,
+                ),
+                at,
+                show_date,
                 &self.palette,
             ),
             None => card_metadata(crate::i18n::tr("session-not-started"), &self.palette),
@@ -1221,6 +1241,9 @@ impl PopupRoot {
             None => this.usage_label(label.clone(), usage_amount, style.show_usage_values),
         };
         let reset_width = match limit.resets_at {
+            Some(at) if style.show_reset_date => metrics
+                .icon_status(&format_reset_in(Some(at)))
+                .max(metrics.reset_date(&crate::format::reset_date(at))),
             Some(at) => metrics.icon_status(&format_reset_in(Some(at))),
             None => metrics.caption(crate::i18n::tr("session-not-started")),
         };
@@ -1242,7 +1265,7 @@ impl PopupRoot {
                 .gap(px(10.0))
                 .child(div().flex_1().min_w_0().child(title_el()))
                 .child(usage_el(this))
-                .child(this.reset_status(limit))
+                .child(this.reset_status(limit, style.show_reset_date))
         };
         let title_block =
             components::fit_text(title_alone_fits, caption(title.to_owned(), secondary));
@@ -1266,7 +1289,7 @@ impl PopupRoot {
             components::adaptive_split(
                 TextMetrics::fits_split(available_width, usage_width, reset_width),
                 usage_el(self),
-                self.reset_status(limit),
+                self.reset_status(limit, style.show_reset_date),
             )
         } else {
             usage_el(self)
@@ -1501,27 +1524,41 @@ impl PopupRoot {
             ]
             .into_iter()
             .flatten()
-            .map(|(label, at)| (crate::i18n::tr(label), format_reset_in(Some(at))))
+            .map(|(label, at)| (crate::i18n::tr(label), format_reset_in(Some(at)), at))
             .collect::<Vec<_>>();
             if !statuses.is_empty() {
+                let show_date = style.show_reset_date;
                 let widths = statuses
                     .iter()
-                    .map(|(label, value)| metrics.status_row(label, value))
+                    .map(|(label, value, at)| {
+                        let width = metrics.status_row(label, value);
+                        if show_date {
+                            width.max(metrics.reset_date(&crate::format::reset_date(*at)))
+                        } else {
+                            width
+                        }
+                    })
                     .collect::<Vec<_>>();
                 let bullet = 12.0 + metrics.caption("•");
                 let inline_width = widths.iter().sum::<f32>() + bullet * (widths.len() - 1) as f32;
-                // Reset and expiry share a row only while it fits the card.
-                let inline = inline_width <= available_width;
+                // Reset and expiry share a row only while it fits the card;
+                // dates under them always stack.
+                let inline = !show_date && inline_width <= available_width;
                 let mut meta = if inline {
                     div().flex().flex_row().items_center().gap(px(6.0))
                 } else {
                     div().flex().flex_col().items_end().gap(px(2.0))
                 };
-                for (index, (label, value)) in statuses.into_iter().enumerate() {
+                for (index, (label, value, at)) in statuses.into_iter().enumerate() {
                     if inline && index > 0 {
                         meta = meta.child(card_metadata("•", &palette));
                     }
-                    meta = meta.child(status_row(label, value, &palette));
+                    meta = meta.child(components::with_reset_date(
+                        status_row(label, value, &palette),
+                        at,
+                        show_date,
+                        &palette,
+                    ));
                 }
                 right = right.child(meta);
                 right_width = right_width.max(if inline {

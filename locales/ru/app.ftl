@@ -931,6 +931,8 @@ show-usage-pace = Показывать темп использования
 
 # src/ui/settings_window/onboarding.rs
 marks-whether-you-re-burning-quota-faster-or-slower-than-an-even = Показывает, расходуется ли лимит быстрее или медленнее равномерного темпа.
+show-reset-date = Показывать дату сброса
+show-reset-date-description = Показывает под обратным отсчётом дату и время сброса каждого лимита.
 
 # src/ui/settings_window/onboarding.rs
 show-account-name = Показывать имя аккаунта

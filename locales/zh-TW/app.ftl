@@ -628,6 +628,8 @@ adds-exact-used-limit-amounts-next-to-percentages-when-a-provider = 服務供應
 show-usage-pace = 顯示額度消耗進度
 
 marks-whether-you-re-burning-quota-faster-or-slower-than-an-even = 標記額度消耗速度是否快於或慢於均勻進度。
+show-reset-date = 顯示重設日期
+show-reset-date-description = 在倒數計時下方顯示每項額度重設的日期與時間。
 
 
 

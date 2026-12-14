@@ -396,6 +396,11 @@ impl<'a> TextMetrics<'a> {
         ICON_STATUS_GLYPH + ICON_STATUS_GAP + self.body(value)
     }
 
+    /// [`reset_date`].
+    pub(crate) fn reset_date(&self, value: &str) -> f32 {
+        self.measure(value, RESET_DATE_SIZE, FontWeight::NORMAL)
+    }
+
     /// [`pace_status`].
     pub(crate) fn pace_status(&self, pace: crate::quota::limits::PaceTip) -> f32 {
         self.caption(&pace_status_label(pace)) + PACE_GAP + PACE_GLYPH
@@ -467,6 +472,37 @@ pub(crate) fn icon_status(
         .child(icon(icon_name, ICON_STATUS_GLYPH, palette.text_tertiary))
         .child(body(value, palette.text_primary))
 }
+
+/// Local date of a reset, set small under its countdown.
+pub(crate) fn reset_date(at: chrono::DateTime<chrono::Utc>, palette: &Palette) -> Div {
+    nowrap(text(
+        crate::format::reset_date(at),
+        RESET_DATE_SIZE,
+        14.0,
+        palette.text_tertiary,
+    ))
+}
+
+/// Stacks the reset date under a right-aligned countdown when `show` is on.
+pub(crate) fn with_reset_date(
+    status: Div,
+    at: chrono::DateTime<chrono::Utc>,
+    show: bool,
+    palette: &Palette,
+) -> Div {
+    if !show {
+        return status;
+    }
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .items_end()
+        .child(status)
+        .child(reset_date(at, palette))
+}
+
+const RESET_DATE_SIZE: f32 = 11.0;
 
 /// [`icon_status`] at caption size, for single-row compact cards.
 pub(crate) fn caption_icon_status(

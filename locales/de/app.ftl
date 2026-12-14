@@ -913,6 +913,8 @@ show-usage-pace = Nutzungstempo anzeigen
 
 # src/ui/settings_window/onboarding.rs
 marks-whether-you-re-burning-quota-faster-or-slower-than-an-even = Markiert, ob Sie Ihr Kontingent schneller oder langsamer als bei einem gleichmäßigen Tempo verbrennen.
+show-reset-date = Rücksetzdatum anzeigen
+show-reset-date-description = Zeigt unter dem Countdown Datum und Uhrzeit, zu denen jedes Limit zurückgesetzt wird.
 
 # src/ui/settings_window/onboarding.rs
 show-account-name = Kontonamen anzeigen

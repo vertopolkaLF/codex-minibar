@@ -2237,6 +2237,8 @@ pub struct Settings {
     #[serde(default = "default_show_usage_values")]
     pub show_usage_values: bool,
     pub show_usage_pace: bool,
+    /// Shows the local date and time of each limit reset under its countdown.
+    pub show_reset_date: bool,
     /// Per-card visibility for popup Home and provider tabs.
     pub popup_visibility: PopupVisibility,
     /// Shows the Usage Stats widget on the popup's Home tab.
@@ -2339,6 +2341,7 @@ impl Default for Settings {
             show_used_percentage: false,
             show_usage_values: true,
             show_usage_pace: true,
+            show_reset_date: false,
             popup_visibility: PopupVisibility::build_defaults(),
             show_total_spend_on_all_tab: true,
             total_spend_presentation: TotalSpendPresentation::default(),

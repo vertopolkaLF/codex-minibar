@@ -930,6 +930,8 @@ show-usage-pace = Show usage pace
 
 # src/ui/settings_window/onboarding.rs
 marks-whether-you-re-burning-quota-faster-or-slower-than-an-even = Marks whether you're burning quota faster or slower than an even pace.
+show-reset-date = Show reset date
+show-reset-date-description = Adds the date and time each limit resets under its countdown.
 
 # src/ui/settings_window/onboarding.rs
 show-account-name = Show account name

@@ -43,6 +43,7 @@ Static consumer trace of every field in `Settings` (`src/settings.rs`). â€œYesâ€
 | `show_used_percentage` | Popup renderer/layout; Settings controls (onboarding exposes a subset) | Yes | Yes |
 | `show_usage_values` | Popup renderer/layout; Settings controls (onboarding exposes a subset) | Yes | Yes |
 | `show_usage_pace` | Popup renderer/layout; Settings controls (onboarding exposes a subset) | Yes | Yes |
+| `show_reset_date` | Popup renderer/layout; Settings controls | Yes | Yes |
 | `popup_visibility` | Popup renderer/layout; Settings controls (onboarding exposes a subset) | Yes | Yes |
 | `show_total_spend_on_all_tab` | Popup renderer/layout; Settings controls (onboarding exposes a subset) | Yes | Yes |
 | `total_spend_presentation` | Popup renderer/layout; Settings controls (onboarding exposes a subset) | Yes | Yes |

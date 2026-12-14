@@ -1418,6 +1418,14 @@ show-usage-pace = { "" }
 marks-whether-you-re-burning-quota-faster-or-slower-than-an-even = { "" }
 
 # English source:
+# show-reset-date = Show reset date
+show-reset-date = { "" }
+
+# English source:
+# show-reset-date-description = Adds the date and time each limit resets under its countdown.
+show-reset-date-description = { "" }
+
+# English source:
 # show-account-name = Show account name
 show-account-name = { "" }
 

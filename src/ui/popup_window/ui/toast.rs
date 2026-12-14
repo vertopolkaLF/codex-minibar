@@ -149,6 +149,8 @@ struct DisplayPrefs {
     /// Percentages show the used share instead of what is left.
     used: bool,
     colored_icons: bool,
+    /// Reset date under each countdown; fits the fixed card height.
+    reset_date: bool,
 }
 
 pub(crate) struct ToastHost {
@@ -296,10 +298,12 @@ impl ToastHost {
             .map(|root| DisplayPrefs {
                 used: root.ui.settings.show_used_percentage,
                 colored_icons: root.ui.settings.use_colored_provider_icons,
+                reset_date: root.ui.settings.show_reset_date,
             })
             .unwrap_or(DisplayPrefs {
                 used: false,
                 colored_icons: true,
+                reset_date: false,
             })
     }
 
@@ -1290,9 +1294,12 @@ fn limit_card(
     };
     let usage = nowrap(components::body_strong(label, color));
     let reset = show_reset.then(|| match window.resets_at {
-        Some(at) => {
-            components::icon_status(components::RESET_ICON, format_reset_in(Some(at)), palette)
-        }
+        Some(at) => components::with_reset_date(
+            components::icon_status(components::RESET_ICON, format_reset_in(Some(at)), palette),
+            at,
+            prefs.reset_date,
+            palette,
+        ),
         None => components::card_metadata(crate::i18n::tr("session-not-started"), palette),
     });
     let title = nowrap(caption(title, palette.text_secondary));
