@@ -157,6 +157,18 @@ pub fn reset_clock(reset: DateTime<Utc>) -> String {
     }
 }
 
+/// Local date and time of a reset: `Tue Dec 16 · 14:30`.
+pub fn reset_date(reset: DateTime<Utc>) -> String {
+    use chrono::Datelike;
+    let local = reset.with_timezone(&chrono::Local);
+    format!(
+        "{} {} · {}",
+        crate::i18n::weekday(local.weekday()),
+        crate::i18n::month_day(local),
+        crate::settings::TimeFormat::current().format_hm(local)
+    )
+}
+
 pub fn format_reset_in(reset: Option<DateTime<Utc>>) -> String {
     match reset {
         Some(reset) => countdown(reset, Utc::now()),

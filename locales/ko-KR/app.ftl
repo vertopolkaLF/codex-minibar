@@ -927,6 +927,8 @@ show-usage-pace = 사용 속도 표시
 
 # src/ui/settings_window/onboarding.rs
 marks-whether-you-re-burning-quota-faster-or-slower-than-an-even = 할당량을 균등한 속도보다 빠르게 또는 느리게 소모하는지 여부를 표시합니다.
+show-reset-date = 초기화 날짜 표시
+show-reset-date-description = 카운트다운 아래에 각 한도가 초기화되는 날짜와 시간을 표시합니다.
 
 # src/ui/settings_window/onboarding.rs
 show-account-name = 계정 이름 표시

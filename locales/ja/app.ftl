@@ -910,6 +910,8 @@ show-usage-pace = 使用ペースを表示する
 
 # src/ui/settings_window/onboarding.rs
 marks-whether-you-re-burning-quota-faster-or-slower-than-an-even = 均等なペースよりも早くクォータを消費しているか、それとも遅く消費しているかをマークします。
+show-reset-date = リセット日時を表示する
+show-reset-date-description = カウントダウンの下に、各上限がリセットされる日時を表示します。
 
 # src/ui/settings_window/onboarding.rs
 show-account-name = アカウント名を表示

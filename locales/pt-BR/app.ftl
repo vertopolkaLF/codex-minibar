@@ -631,6 +631,8 @@ adds-exact-used-limit-amounts-next-to-percentages-when-a-provider = Adiciona val
 show-usage-pace = Mostrar ritmo de uso
 
 marks-whether-you-re-burning-quota-faster-or-slower-than-an-even = Indica se você está consumindo a cota mais rápido ou mais devagar que um ritmo uniforme.
+show-reset-date = Mostrar data de renovação
+show-reset-date-description = Mostra abaixo da contagem regressiva a data e a hora em que cada limite é renovado.
 
 
 

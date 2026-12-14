@@ -12,6 +12,7 @@ pub(crate) struct CardStyle {
     pub(crate) show_used_percentage: bool,
     pub(crate) show_usage_values: bool,
     pub(crate) show_usage_pace: bool,
+    pub(crate) show_reset_date: bool,
     pub(crate) compact: bool,
 }
 

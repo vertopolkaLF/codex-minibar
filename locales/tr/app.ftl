@@ -927,6 +927,8 @@ show-usage-pace = Kullanım hızını göster
 
 # src/ui/settings_window/onboarding.rs
 marks-whether-you-re-burning-quota-faster-or-slower-than-an-even = Kotayı dengeli bir hızdan daha hızlı mı yoksa daha yavaş mı tükettiğinizi gösterir.
+show-reset-date = Sıfırlanma tarihini göster
+show-reset-date-description = Her limitin sıfırlanacağı tarih ve saati geri sayımın altında gösterir.
 
 # src/ui/settings_window/onboarding.rs
 show-account-name = Hesap adını göster

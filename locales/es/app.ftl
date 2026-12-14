@@ -631,6 +631,8 @@ adds-exact-used-limit-amounts-next-to-percentages-when-a-provider = Añade los v
 show-usage-pace = Mostrar el ritmo de uso
 
 marks-whether-you-re-burning-quota-faster-or-slower-than-an-even = Indica si consumes la cuota más rápido o más despacio que un ritmo uniforme.
+show-reset-date = Mostrar fecha de reinicio
+show-reset-date-description = Muestra bajo la cuenta atrás la fecha y hora en que se reinicia cada límite.
 
 
 

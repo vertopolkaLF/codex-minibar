@@ -2905,11 +2905,18 @@ impl PopupRoot {
             .child(nowrap(components::caption(value, palette.text_secondary)));
         // Same reset presentation as the ordinary quota cards.
         if let Some(at) = window.resets_at {
-            column = column.child(components::caption_icon_status(
-                components::RESET_ICON,
-                format_reset_in(Some(at)),
-                palette,
-            ));
+            column = column
+                .child(components::caption_icon_status(
+                    components::RESET_ICON,
+                    format_reset_in(Some(at)),
+                    palette,
+                ))
+                .children(
+                    self.ui
+                        .settings
+                        .show_reset_date
+                        .then(|| components::reset_date(at, palette)),
+                );
         }
         column.into_any_element()
     }

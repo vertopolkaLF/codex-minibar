@@ -914,6 +914,8 @@ show-usage-pace = Afficher le rythme d'utilisation
 
 # src/ui/settings_window/onboarding.rs
 marks-whether-you-re-burning-quota-faster-or-slower-than-an-even = Indique si vous brûlez votre quota plus rapidement ou plus lentement qu'un rythme régulier.
+show-reset-date = Afficher la date de réinitialisation
+show-reset-date-description = Affiche sous le compte à rebours la date et l'heure de réinitialisation de chaque limite.
 
 # src/ui/settings_window/onboarding.rs
 show-account-name = Afficher le nom du compte
