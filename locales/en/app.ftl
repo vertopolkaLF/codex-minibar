@@ -3147,3 +3147,6 @@ automatic-activation-pool = Automatic activation · { $pool }
 quota-history = Quota history
 quota-history-summary = Average used { $average }% · Limit reached in { $hits } of { $total } periods
 quota-history-summary-left = Average remaining { $average }% · Limit reached in { $hits } of { $total } periods
+
+taskbar-hover = Widget
+taskbar-hover-description = Choose cards for Home, the provider tab and the preview when hovering over a taskbar widget.

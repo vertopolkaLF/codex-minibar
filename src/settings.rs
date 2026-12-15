@@ -1950,6 +1950,9 @@ impl TaskbarWidget {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskbarSettings {
+    /// Per-instance overrides for the hover flyout only.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub hover_cards: BTreeMap<String, BTreeMap<String, bool>>,
     pub enabled: bool,
     pub alignment: TaskbarAlignment,
     /// Shows one widget at a time; the scroll wheel over it switches.
@@ -1960,6 +1963,14 @@ pub struct TaskbarSettings {
 }
 
 impl TaskbarSettings {
+    pub fn shows_card(&self, provider: ProviderId, brick: &str) -> bool {
+        use crate::providers::registry as registry;
+        self.hover_cards.get(provider.id()).and_then(|cards| cards.get(brick)).copied()
+            .unwrap_or_else(|| registry::metric(provider.kind(), brick).is_some()
+                || brick.contains(".additional.")
+                || brick == registry::usage_brick_id(provider.kind()))
+    }
+
     pub fn normalize(&mut self) -> bool {
         let mut changed = false;
         let mut ids = std::collections::HashSet::new();
@@ -2769,7 +2780,9 @@ impl Settings {
     fn normalize_popup_visibility(&mut self) -> bool {
         let ids: Vec<&str> = self.instances.iter().map(|i| i.id.as_str()).collect();
         let retained = self.popup_visibility.retain_instances(&ids);
-        self.popup_visibility.normalize() | retained
+        let before = self.taskbar.hover_cards.len();
+        self.taskbar.hover_cards.retain(|id, _| ids.contains(&id.as_str()));
+        self.popup_visibility.normalize() | retained | (before != self.taskbar.hover_cards.len())
     }
 
     /// Restores every cross-reference invariant after an edit: unique ids,

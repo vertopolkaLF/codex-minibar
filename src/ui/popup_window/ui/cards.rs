@@ -19,6 +19,9 @@ use crate::ui::popup_window::{model::*, *};
 /// to estimate the reveal cap of expanded banked-reset rows.
 const BODY_LINE: f32 = 20.0;
 const CAPTION_LINE: f32 = 16.0;
+/// Bottom lift that aligns a `caption` (12/16) baseline with `body` (14/20)
+/// inside an `items_end` row (GPUI does not compute text baselines for Taffy).
+const CAPTION_BASELINE_LIFT: f32 = 1.0;
 /// Vertical gap around the dividers between expanded banked-reset rows.
 const RESET_ROW_GAP: f32 = 9.0;
 /// Ring gauge diameter and stroke of the Rings layout.
@@ -593,16 +596,16 @@ impl PopupRoot {
             div()
                 .flex()
                 .flex_row()
-                .items_center()
+                .items_end()
                 .gap(px(MERGED_USAGE_GAP))
-                .child(caption(name, palette.text_tertiary))
+                .child(caption(name, palette.text_tertiary).pb(px(CAPTION_BASELINE_LIFT)))
                 .child(components::body_strong(value, color))
         };
         div()
             .flex()
             .flex_row()
             .flex_wrap()
-            .items_center()
+            .items_end()
             .gap_x(px(MERGED_USAGE_PAIR_GAP))
             .whitespace_nowrap()
             .child(pair(
@@ -616,7 +619,7 @@ impl PopupRoot {
                     merged.percent.clone(),
                     merged.color,
                 )
-                .child(caption(merged.mode, palette.text_tertiary)),
+                .child(caption(merged.mode, palette.text_tertiary).pb(px(CAPTION_BASELINE_LIFT))),
             )
     }
 
@@ -794,13 +797,15 @@ impl PopupRoot {
                     .flex()
                     .flex_row()
                     .flex_wrap()
-                    .items_center()
+                    .items_end()
                     .gap_x(px(RING_PACE_GAP))
                     .child(nowrap(components::body_strong(
                         format_reset_in(Some(at)),
                         palette.text_primary,
                     )))
-                    .children(pace.map(|pace| components::pace_status(pace, &palette))),
+                    .children(pace.map(|pace| {
+                        components::pace_status(pace, &palette).pb(px(CAPTION_BASELINE_LIFT))
+                    })),
                 // Wraps rather than clipping longer translations in a narrow tile.
                 None => caption(
                     crate::i18n::tr("session-not-started"),
@@ -892,7 +897,7 @@ impl PopupRoot {
             .flex()
             .flex_row()
             .flex_wrap()
-            .items_center()
+            .items_end()
             .justify_between()
             .gap_x(px(8.0))
             .child(match merged.as_ref() {
@@ -905,11 +910,16 @@ impl PopupRoot {
                     components::RESET_ICON,
                     format_reset_in(Some(at)),
                     &palette,
-                ),
-                None => card_metadata(crate::i18n::tr("session-not-started"), &palette),
+                )
+                .pb(px(CAPTION_BASELINE_LIFT)),
+                None => card_metadata(crate::i18n::tr("session-not-started"), &palette)
+                    .pb(px(CAPTION_BASELINE_LIFT)),
             });
         } else if disabled {
-            footer = footer.child(nowrap(card_metadata(crate::i18n::tr("disabled"), &palette)));
+            footer = footer.child(
+                nowrap(card_metadata(crate::i18n::tr("disabled"), &palette))
+                    .pb(px(CAPTION_BASELINE_LIFT)),
+            );
         }
         let mut element = card(&palette)
             .id(eid(format!("limit-tile-{key}")))
@@ -1161,12 +1171,12 @@ impl PopupRoot {
         let mut row = div()
             .flex()
             .flex_row()
-            .items_center()
+            .items_end()
             .gap(px(5.0))
             .whitespace_nowrap()
             .child(components::body_strong(label, palette.accent_text));
         if let Some(value) = usage_amount_label(usage_amount, show_values) {
-            row = row.child(caption(value, palette.text_tertiary));
+            row = row.child(caption(value, palette.text_tertiary).pb(px(CAPTION_BASELINE_LIFT)));
         }
         row
     }

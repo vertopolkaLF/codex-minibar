@@ -749,7 +749,7 @@ impl Host {
         };
         let views = match (&self.config, self.geometry) {
             (Some(config), Some(_)) if config.taskbar.enabled => model::resolve_visible(
-                &config.taskbar.widgets,
+                &config.taskbar,
                 &crate::providers::instances::published_enabled_providers(),
                 &self.limits,
                 self.appearance,
@@ -1420,7 +1420,7 @@ impl Host {
         let Some(slot) = self
             .slots
             .iter()
-            .find(|slot| slot.view.id == card.id && !slot.leaving)
+            .find(|slot| slot.view.id == card.id && !slot.leaving && !slot.view.card.is_empty())
         else {
             self.card = None;
             return;

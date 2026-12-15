@@ -43,7 +43,7 @@ pub(crate) fn format_last_activation(
         .unwrap_or_else(|| crate::i18n::tr("never").into())
 }
 
-pub(super) fn credits_display_value(provider: ProviderKind, limits: &RateLimits) -> Option<String> {
+pub(crate) fn credits_display_value(provider: ProviderKind, limits: &RateLimits) -> Option<String> {
     if limits.credits.unlimited {
         return Some(crate::i18n::tr("unlimited").into());
     }

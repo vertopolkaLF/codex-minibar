@@ -3154,3 +3154,6 @@ automatic-activation-pool = Автоматическая активация · {
 quota-history = История расхода
 quota-history-summary = Средний расход { $average }% · Лимит исчерпан в { $hits } из { $total } периодов
 quota-history-summary-left = Средний остаток { $average }% · Лимит исчерпан в { $hits } из { $total } периодов
+
+taskbar-hover = Виджет
+taskbar-hover-description = Выберите карточки для главной, вкладки провайдера и окна при наведении на виджет панели задач.
