@@ -17,6 +17,7 @@ use crate::settings::{
     TrayIndicator,
 };
 use crate::ui::gui::color::rgb8;
+use crate::ui::gui::fx;
 use crate::ui::gui::kit::{self, Button, Kit, Row};
 
 /// Height of the previewed taskbar, in DIPs: the Windows 11 default.
@@ -64,11 +65,14 @@ struct WidgetToggle {
     set: fn(&mut TaskbarWidget, bool),
 }
 
-/// One line of the editor's Content card.
+/// A row or group of rows in the editor's Content card.
 enum WidgetOption {
     Toggle(WidgetToggle),
-    PacePercentage,
-    PaceOptions,
+    PacePercentage(WidgetToggle),
+    PaceOptions {
+        color: WidgetToggle,
+        reserve_positive: bool,
+    },
     Reset(TaskbarResetDisplay),
 }
 
@@ -102,9 +106,24 @@ fn widget_options(widget: &TaskbarWidget, accounts: usize) -> Vec<WidgetOption> 
         value: widget.show_values,
         set: |widget, value| widget.show_values = value,
     }));
-    // Keep both transitions mounted when a parent setting hides the group.
-    options.push(WidgetOption::PacePercentage);
-    options.push(WidgetOption::PaceOptions);
+    // Keep both groups in the list so they can animate out when the style changes.
+    options.push(WidgetOption::PacePercentage(WidgetToggle {
+        id: "pace-percentage",
+        title: "taskbar-show-pace-percentage",
+        description: "taskbar-show-pace-percentage-description",
+        value: widget.show_pace_percentage,
+        set: |widget, value| widget.show_pace_percentage = value,
+    }));
+    options.push(WidgetOption::PaceOptions {
+        color: WidgetToggle {
+            id: "color-pace",
+            title: "taskbar-color-pace",
+            description: "taskbar-color-pace-description",
+            value: widget.color_pace,
+            set: |widget, value| widget.color_pace = value,
+        },
+        reserve_positive: widget.pace_reserve_positive,
+    });
     if style.has_labels() {
         options.push(WidgetOption::Toggle(WidgetToggle {
             id: "labels",
@@ -521,79 +540,65 @@ impl SettingsWindow {
             .iter()
             .filter(|instance| instance.enabled && Some(instance.driver) == kind)
             .count();
-        let options = widget_options(&widget, accounts);
+        let widget_id = &widget.id;
         let supports_pace = widget.supports_pace_percentage();
-        let widget_id = widget.id.clone();
+        let toggle_row = |k: &mut Kit, toggle: WidgetToggle| {
+            kit::toggle_row(
+                k,
+                format!("taskbar-{widget_id}-{}", toggle.id),
+                crate::i18n::tr(toggle.title),
+                Some(crate::i18n::tr(toggle.description).into()),
+                toggle.value,
+                Self::widget_option_handler(cx, index, toggle.set),
+            )
+        };
+
+        let pace_options = |k: &mut Kit, color: WidgetToggle, reserve_positive: bool| {
+            let color = toggle_row(k, color);
+            let sign = kit::dropdown_row(
+                k,
+                &format!("taskbar-{widget_id}-pace-sign"),
+                crate::i18n::tr("taskbar-pace-sign"),
+                None,
+                kit::options(&[
+                    crate::i18n::tr("taskbar-pace-sign-deficit"),
+                    crate::i18n::tr("taskbar-pace-sign-reserve"),
+                ]),
+                usize::from(reserve_positive),
+                false,
+                Self::widget_option_handler(cx, index, |widget, choice| {
+                    widget.pace_reserve_positive = choice == 1;
+                }),
+            );
+            div()
+                .flex()
+                .flex_col()
+                .child(color)
+                .child(div().px(px(kit::ROW_PADDING_X)).child(kit::divider(k)))
+                .child(sign)
+                .into_any_element()
+        };
+
+        let options = widget_options(&widget, accounts);
         body.push(kit::card_of(k, |k| {
             options
                 .into_iter()
                 .filter_map(|option| match option {
-                    WidgetOption::Toggle(toggle) => Some(kit::toggle_row(
+                    WidgetOption::Toggle(toggle) => Some(toggle_row(k, toggle)),
+                    WidgetOption::PacePercentage(toggle) => kit::collapsible(
                         k,
-                        format!("taskbar-{widget_id}-{}", toggle.id),
-                        crate::i18n::tr(toggle.title),
-                        Some(crate::i18n::tr(toggle.description).into()),
-                        toggle.value,
-                        Self::widget_option_handler(cx, index, toggle.set),
-                    )),
-                    WidgetOption::PacePercentage => kit::collapsible(
-                        k,
-                        crate::ui::gui::fx::key(("taskbar-pace-percentage", &widget_id)),
+                        fx::key(("taskbar-pace-percentage", widget_id)),
                         supports_pace,
-                        |k| {
-                            kit::toggle_row(
-                                k,
-                                format!("taskbar-{widget_id}-pace-percentage"),
-                                crate::i18n::tr("taskbar-show-pace-percentage"),
-                                Some(
-                                    crate::i18n::tr("taskbar-show-pace-percentage-description")
-                                        .into(),
-                                ),
-                                widget.show_pace_percentage,
-                                Self::widget_option_handler(cx, index, |widget, value| {
-                                    widget.show_pace_percentage = value;
-                                }),
-                            )
-                        },
+                        |k| toggle_row(k, toggle),
                     ),
-                    WidgetOption::PaceOptions => kit::collapsible(
+                    WidgetOption::PaceOptions {
+                        color,
+                        reserve_positive,
+                    } => kit::collapsible(
                         k,
-                        crate::ui::gui::fx::key(("taskbar-pace-options", &widget_id)),
+                        fx::key(("taskbar-pace-options", widget_id)),
                         supports_pace && widget.show_pace_percentage,
-                        |k| {
-                            let color = kit::toggle_row(
-                                k,
-                                format!("taskbar-{widget_id}-color-pace"),
-                                crate::i18n::tr("taskbar-color-pace"),
-                                Some(crate::i18n::tr("taskbar-color-pace-description").into()),
-                                widget.color_pace,
-                                Self::widget_option_handler(cx, index, |widget, value| {
-                                    widget.color_pace = value;
-                                }),
-                            );
-                            let sign = kit::dropdown_row(
-                                k,
-                                &format!("taskbar-{widget_id}-pace-sign"),
-                                crate::i18n::tr("taskbar-pace-sign"),
-                                None,
-                                kit::options(&[
-                                    crate::i18n::tr("taskbar-pace-sign-deficit"),
-                                    crate::i18n::tr("taskbar-pace-sign-reserve"),
-                                ]),
-                                usize::from(widget.pace_reserve_positive),
-                                false,
-                                Self::widget_option_handler(cx, index, |widget, choice| {
-                                    widget.pace_reserve_positive = choice == 1;
-                                }),
-                            );
-                            div()
-                                .flex()
-                                .flex_col()
-                                .child(color)
-                                .child(div().px(px(kit::ROW_PADDING_X)).child(kit::divider(k)))
-                                .child(sign)
-                                .into_any_element()
-                        },
+                        |k| pace_options(k, color, reserve_positive),
                     ),
                     WidgetOption::Reset(reset) => Some(kit::dropdown_row(
                         k,

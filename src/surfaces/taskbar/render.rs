@@ -1905,54 +1905,33 @@ impl Renderer {
         inner: f32,
         label_width: f32,
     ) -> windows::core::Result<(Runs, Vec<Line>)> {
-        let value_text = if row.progress.is_some() {
-            let key = match row.limit_value {
-                crate::settings::LimitValue::Remaining => "taskbar-card-left",
-                crate::settings::LimitValue::Used => "taskbar-card-used",
-            };
-            crate::i18n::format(key, &[("value", row.value.clone())])
-        } else {
-            row.value.clone()
-        };
-        let value = self.line(&value_text, 12.0, Weight::Semibold)?;
+        let value = self.line(&row.card_value(), 12.0, Weight::Semibold)?;
         let mut values = vec![(value, Self::value_tone(row))];
         let mut details = Vec::new();
 
-        // Combined accounts have their own notes in place of the reset.
-        if row.accounts.is_none() {
-            let detail = match row.resets_at.filter(|reset| *reset > now) {
-                Some(reset) if row.progress.is_some() => crate::i18n::format(
-                    "taskbar-card-resets",
-                    &[
-                        ("time", crate::format::countdown(reset, now)),
-                        ("clock", crate::format::reset_clock(reset)),
-                    ],
-                ),
-                _ if row.progress.is_none() => crate::i18n::tr("taskbar-card-no-data").to_owned(),
-                _ => String::new(),
-            };
-            if !detail.is_empty() {
-                if let ([pace], Some(tip)) = (row.notes.as_slice(), row.pace) {
-                    let joined = self.line(&format!("{detail} · {pace}"), 12.0, Weight::Regular)?;
-                    if joined.width <= inner {
-                        return Ok((values, vec![joined]));
-                    }
-                    // The card retains pace even when the taskbar has compacted it away.
-                    let pace =
-                        self.pace_run(view, PacePercentage::from_tip(tip), 12.0, Weight::Semibold)?;
-                    values.push(pace);
-                    if label_width + 6.0 + runs_width(&values) <= inner {
-                        let reset = self.wrapped(&detail, 12.0, Weight::Regular, inner)?;
-                        return Ok((values, vec![reset]));
-                    }
-                    values.pop();
-                }
-                details.push(if row.notes.is_empty() {
-                    self.line(&detail, 12.0, Weight::Regular)?
-                } else {
-                    self.wrapped(&detail, 12.0, Weight::Regular, inner)?
-                });
+        if let Some(detail) = row.card_detail(now) {
+            if row.notes.is_empty() {
+                let line = self.line(&detail, 12.0, Weight::Regular)?;
+                return Ok((values, vec![line]));
             }
+
+            // Prefer the explanation beside the reset. If it would wrap, try
+            // the signed percentage beside the quota before adding a line.
+            if let ([pace], Some(tip)) = (row.notes.as_slice(), row.pace) {
+                let joined = self.line(&format!("{detail} · {pace}"), 12.0, Weight::Regular)?;
+                if joined.width <= inner {
+                    return Ok((values, vec![joined]));
+                }
+
+                let percentage = PacePercentage::from_tip(tip);
+                values.push(self.pace_run(view, percentage, 12.0, Weight::Semibold)?);
+                if label_width + 6.0 + runs_width(&values) <= inner {
+                    let reset = self.wrapped(&detail, 12.0, Weight::Regular, inner)?;
+                    return Ok((values, vec![reset]));
+                }
+                values.pop();
+            }
+            details.push(self.wrapped(&detail, 12.0, Weight::Regular, inner)?);
         }
         for note in row.notes.iter().filter(|note| !note.is_empty()) {
             details.push(self.wrapped(note, 12.0, Weight::Regular, inner)?);
@@ -2379,7 +2358,6 @@ mod tests {
         };
         let mut view = resolve(&widget, &ProviderLimits::default(), appearance);
         view.show_labels = true;
-        view.show_pace_percentage = true;
         let mut row = view.rows[0].clone();
         row.label = "5h".into();
         row.reset = None;
@@ -2390,10 +2368,12 @@ mod tests {
             percent: 95.0,
             delta_percent: 23.0,
         });
-        let runs = renderer
+        // Give the row just enough room for its original label and value.
+        let plain = renderer
             .row_runs(&view, &row, 12.0, Weight::Semibold)
             .unwrap();
-        let room = runs[0].0.width + runs[1].0.width + LABEL_GAP + 0.5;
+        let room = runs_width(&plain) + 0.5;
+        view.show_pace_percentage = true;
         let mut prims = Vec::new();
         renderer
             .centered(&view, &row, 12.0, room / 2.0, room, 0.0, &mut prims)

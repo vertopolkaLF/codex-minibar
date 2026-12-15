@@ -112,6 +112,38 @@ impl Row {
     pub(crate) fn pace_marker(&self) -> Option<f32> {
         self.pace.map(|tip| (tip.percent / 100.0) as f32)
     }
+
+    pub(super) fn card_value(&self) -> String {
+        if self.progress.is_none() {
+            return self.value.clone();
+        }
+        let key = match self.limit_value {
+            LimitValue::Remaining => "taskbar-card-left",
+            LimitValue::Used => "taskbar-card-used",
+        };
+        crate::i18n::format(key, &[("value", self.value.clone())])
+    }
+
+    /// The card shows the full reset time even when the widget hides it.
+    pub(super) fn card_detail(&self, now: DateTime<Utc>) -> Option<String> {
+        if self.accounts.is_some() {
+            // Combined accounts explain their availability in the notes.
+            return None;
+        }
+        let detail = if self.progress.is_none() {
+            crate::i18n::tr("taskbar-card-no-data").to_owned()
+        } else {
+            let reset = self.resets_at.filter(|reset| *reset > now)?;
+            crate::i18n::format(
+                "taskbar-card-resets",
+                &[
+                    ("time", crate::format::countdown(reset, now)),
+                    ("clock", crate::format::reset_clock(reset)),
+                ],
+            )
+        };
+        (!detail.is_empty()).then_some(detail)
+    }
 }
 
 /// Round once so the sign and the marker agree even near zero.
@@ -1105,11 +1137,38 @@ mod tests {
         assert!(view.show_pace);
     }
 
+    fn codex_with_pace() -> TaskbarWidget {
+        TaskbarWidget {
+            show_pace_percentage: true,
+            ..TaskbarWidget::for_provider(ProviderId::primary(ProviderKind::Codex))
+        }
+    }
+
+    #[test]
+    fn pace_settings_are_opt_in_and_round_trip() {
+        let widget = TaskbarWidget::for_provider(ProviderId::primary(ProviderKind::Codex));
+        let saved = serde_json::to_string(&widget).unwrap();
+        assert!(!saved.contains("show_pace_percentage"));
+        assert!(!saved.contains("color_pace"));
+
+        let mut widget: TaskbarWidget = serde_json::from_str(&saved).unwrap();
+        let view = resolve(&widget, &limits(79, 46), appearance(false));
+        assert!(!view.show_pace_percentage);
+        assert!(view.color_pace);
+        assert!(view.card[0].rows.iter().all(|row| row.notes.is_empty()));
+
+        widget.show_pace_percentage = true;
+        widget.color_pace = false;
+        widget.pace_reserve_positive = true;
+        let saved = toml::to_string(&widget).unwrap();
+        let restored: TaskbarWidget = toml::from_str(&saved).unwrap();
+        assert_eq!(restored, widget);
+    }
+
     #[test]
     fn signed_pace_uses_the_same_window_regardless_of_value_mode_or_marker() {
-        let mut widget = TaskbarWidget::for_provider(ProviderId::primary(ProviderKind::Codex));
+        let mut widget = codex_with_pace();
         widget.show_pace = false;
-        widget.show_pace_percentage = true;
         // Expected usage is 55.67% for the session and 57.14% for the week.
         for light in [false, true] {
             let theme = appearance(light);
@@ -1134,15 +1193,12 @@ mod tests {
     }
 
     #[test]
-    fn pace_sign_only_changes_text_and_hover_survives_compaction() {
-        let mut widget = TaskbarWidget::for_provider(ProviderId::primary(ProviderKind::Codex));
-        widget.show_pace_percentage = true;
+    fn reversing_the_pace_sign_preserves_colors_and_hover_text() {
+        let mut widget = codex_with_pace();
         let data = limits(79, 46);
         let theme = appearance(false);
         let normal = resolve(&widget, &data, theme);
-        assert!(normal.color_pace);
         widget.pace_reserve_positive = true;
-        let widget = toml::from_str(&toml::to_string(&widget).unwrap()).unwrap();
         let flipped = resolve(&widget, &data, theme);
         for (row, label, color) in [
             (0, "-23%", theme.palette().critical),
@@ -1156,7 +1212,7 @@ mod tests {
                 flipped.card[0].rows[row].notes
             );
         }
-        assert_eq!(flipped.card, flipped.compacted(3).card);
+
         let rows = &normal.card[0].rows;
         let message = |key, delta: &str| crate::i18n::format(key, &[("delta", delta.to_owned())]);
         assert_eq!(rows[0].notes, [message("delta-in-deficit", "23")]);
@@ -1237,11 +1293,8 @@ mod tests {
 
     #[test]
     fn exhausted_quota_still_shows_the_fraction_of_time_left() {
-        let mut widget = TaskbarWidget::for_provider(ProviderId::primary(ProviderKind::Codex));
-        widget.show_pace_percentage = true;
+        let mut widget = codex_with_pace();
         widget.color_pace = false;
-        let saved = toml::to_string(&widget).unwrap();
-        let widget = toml::from_str(&saved).unwrap();
         let view = resolve(&widget, &limits(100, 100), appearance(false));
         assert!(!view.color_pace);
         let row = &view.rows[0];
@@ -1252,28 +1305,20 @@ mod tests {
     }
 
     #[test]
-    fn pace_percentage_is_opt_in_and_requires_a_visible_value_and_a_pace() {
-        let mut widget = TaskbarWidget::for_provider(ProviderId::primary(ProviderKind::Codex));
-        let saved = serde_json::to_string(&widget).unwrap();
-        assert!(!saved.contains("show_pace_percentage"));
-        assert!(!saved.contains("color_pace"));
-        widget = serde_json::from_str(&saved).unwrap();
-        let data = limits(79, 46);
-        let with_data = |widget: &TaskbarWidget| resolve(widget, &data, appearance(false));
-        assert!(!with_data(&widget).show_pace_percentage);
-        assert!(
-            with_data(&widget).card[0]
-                .rows
-                .iter()
-                .all(|row| row.notes.is_empty())
-        );
-        widget.show_pace_percentage = true;
+    fn pace_percentage_requires_a_visible_value_and_a_pace() {
+        let mut widget = codex_with_pace();
         let missing = resolve(&widget, &ProviderLimits::default(), appearance(false));
         assert_eq!(missing.pace_percentage(&missing.rows[0]), None);
-        assert!(with_data(&widget).compacted(2).show_pace_percentage);
-        let compact = with_data(&widget).compacted(3);
+
+        let data = limits(79, 46);
+        let with_data = |widget: &TaskbarWidget| resolve(widget, &data, appearance(false));
+        let view = with_data(&widget);
+        assert!(view.compacted(2).show_pace_percentage);
+        let compact = view.compacted(3);
         assert!(compact.show_values);
         assert!(!compact.show_pace_percentage);
+        assert_eq!(compact.card, view.card);
+
         widget.style = TaskbarWidgetStyle::Dials;
         assert!(!with_data(&widget).show_pace_percentage);
         widget.style = TaskbarWidgetStyle::Rings;

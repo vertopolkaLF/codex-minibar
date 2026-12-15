@@ -251,30 +251,32 @@ mod tests {
             thickness: 48.0,
             vertical: false,
         };
+        let mut width = |widget: &TaskbarWidget| {
+            let view = model::resolve(widget, &limits, appearance);
+            renderer.measure(&view, metrics).unwrap()
+        };
         for mut widget in widgets {
+            // Keep the caption on bars to exceed their minimum width.
+            if widget.style != TaskbarWidgetStyle::Bars {
+                widget.show_labels = false;
+                widget.reset = crate::settings::TaskbarResetDisplay::Off;
+            }
             for count in [2, 1] {
                 widget.indicators.truncate(count);
-                // Keep the caption on bars to exceed their minimum width.
-                if widget.style != TaskbarWidgetStyle::Bars {
-                    widget.show_labels = false;
-                    widget.reset = crate::settings::TaskbarResetDisplay::Off;
-                }
                 widget.show_pace_percentage = false;
-                let plain = model::resolve(&widget, &limits, appearance);
+                let plain = width(&widget);
                 widget.show_pace_percentage = true;
-                widget.color_pace = true;
-                let signed = model::resolve(&widget, &limits, appearance);
                 widget.color_pace = false;
-                let uncolored = model::resolve(&widget, &limits, appearance);
-                let before = renderer.measure(&plain, metrics).unwrap();
-                let after = renderer.measure(&signed, metrics).unwrap();
-                let text = renderer.measure(&uncolored, metrics).unwrap();
+                let uncolored = width(&widget);
+                widget.color_pace = true;
+                let colored = width(&widget);
+
                 if widget.style == TaskbarWidgetStyle::Dials {
-                    assert_eq!(before, after);
-                    assert_eq!(before, text);
+                    assert_eq!(plain, uncolored);
+                    assert_eq!(plain, colored);
                 } else {
                     assert!(
-                        after > text && text > before,
+                        plain < uncolored && uncolored < colored,
                         "{:?}, {count} rows",
                         widget.style
                     );
