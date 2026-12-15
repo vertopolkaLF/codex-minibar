@@ -654,6 +654,8 @@ mod tests {
             show_values: values,
             show_pace: false,
             show_pace_percentage: false,
+            color_pace: true,
+            pace_reserve_positive: false,
             card: Vec::new(),
         }
     }

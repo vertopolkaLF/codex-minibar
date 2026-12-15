@@ -1810,6 +1810,12 @@ pub struct TaskbarWidget {
     /// Shows the signed deviation from an even burn beside the quota.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_pace_percentage: bool,
+    /// Draw a status-colored separator before the signed pace percentage.
+    #[serde(default = "default_true")]
+    pub color_pace: bool,
+    /// Use a plus sign for reserve instead of deficit. Only affects the text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pace_reserve_positive: bool,
     /// Combines every enabled account of the first indicator's provider:
     /// each quota shows the average left and how many accounts have some.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1836,6 +1842,8 @@ impl TaskbarWidget {
             reset: TaskbarResetDisplay::Countdown,
             show_pace: true,
             show_pace_percentage: false,
+            color_pace: true,
+            pace_reserve_positive: false,
             all_accounts: false,
         }
     }

@@ -117,7 +117,9 @@ See spending per key and manage OpenRouter API keys from the popup's OpenRouter 
   meters, with a pace mark on the graphics. Hover one for a flyout with every quota and its reset
   time. Click it to open the popup on Home or that provider's tab, at that end of the taskbar.
   Enable **Show pace percentage** under **Content** to add a signed number beside each quota.
-  For example, `72% +23%` means 72% remains and usage is 23 percentage points above an even pace.
+  By default, `72% +23%` means 72% remains and usage is 23 percentage points above an even pace.
+  **Pace sign** lets you use + for a reserve instead. **Color pace indicator** adds a red mark for
+  a deficit or green for a reserve. Hover over the widget to see each quota's pace and reset time.
   This option appears when **Show percentages** is on, except for dials and combined accounts.
   With several accounts of one provider, **Combine all accounts** turns a widget into their
   total: each quota shows the average left and how many accounts still have some, and the

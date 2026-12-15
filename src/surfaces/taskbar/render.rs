@@ -124,7 +124,7 @@ enum Tone {
     Secondary,
     Tint(Rgb),
     Pace {
-        percentage: PacePercentage,
+        marker: Option<PacePercentage>,
         height: f32,
     },
 }
@@ -623,10 +623,14 @@ impl Renderer {
     ) -> windows::core::Result<Runs> {
         let mut runs = vec![(self.line(&row.value, font, weight)?, Self::value_tone(row))];
         if let Some(percentage) = view.pace_percentage(row) {
-            let mut line = self.line(&percentage.label(), font, weight)?;
-            line.width += PACE_PREFIX;
+            let mut line =
+                self.line(&percentage.label(view.pace_reserve_positive), font, weight)?;
+            let marker = view.color_pace.then_some(percentage);
+            if marker.is_some() {
+                line.width += PACE_PREFIX;
+            }
             let height = line.height;
-            runs.push((line, Tone::Pace { percentage, height }));
+            runs.push((line, Tone::Pace { marker, height }));
         }
         Ok(runs)
     }
@@ -1593,7 +1597,11 @@ impl Renderer {
             } => {
                 let (rgb, alpha) = Self::tone_color(tone, appearance);
                 unsafe {
-                    if let Tone::Pace { percentage, height } = tone {
+                    if let Tone::Pace {
+                        marker: Some(percentage),
+                        height,
+                    } = tone
+                    {
                         self.brush
                             .SetColor(&color(percentage.color(appearance), opacity));
                         self.target.FillRectangle(
@@ -1987,7 +1995,8 @@ impl Renderer {
                 y += BAR_THICKNESS + 6.0;
                 // A combined quota explains itself (accounts with quota, the
                 // next one back) where others write their reset time.
-                let details = if row.notes.is_empty() {
+                let mut details = row.notes.clone();
+                if row.accounts.is_none() {
                     let detail = match row.resets_at.filter(|reset| *reset > now) {
                         Some(reset) if row.progress.is_some() => crate::i18n::format(
                             "taskbar-card-resets",
@@ -2001,10 +2010,17 @@ impl Renderer {
                         }
                         _ => String::new(),
                     };
-                    vec![detail]
-                } else {
-                    row.notes.clone()
-                };
+                    if !detail.is_empty() {
+                        details.insert(0, detail);
+                    }
+                    // Keep short cards compact, and longer translations on whole lines.
+                    if let [reset, pace] = details.as_slice() {
+                        let joined = format!("{reset} · {pace}");
+                        if self.line(&joined, 12.0, Weight::Regular)?.width <= inner {
+                            details = vec![joined];
+                        }
+                    }
+                }
                 for detail in details.iter().filter(|detail| !detail.is_empty()) {
                     let detail = if row.notes.is_empty() {
                         self.line(detail, 12.0, Weight::Regular)?

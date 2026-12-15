@@ -262,13 +262,22 @@ mod tests {
                 widget.show_pace_percentage = false;
                 let plain = model::resolve(&widget, &limits, appearance);
                 widget.show_pace_percentage = true;
+                widget.color_pace = true;
                 let signed = model::resolve(&widget, &limits, appearance);
+                widget.color_pace = false;
+                let uncolored = model::resolve(&widget, &limits, appearance);
                 let before = renderer.measure(&plain, metrics).unwrap();
                 let after = renderer.measure(&signed, metrics).unwrap();
+                let text = renderer.measure(&uncolored, metrics).unwrap();
                 if widget.style == TaskbarWidgetStyle::Dials {
                     assert_eq!(before, after);
+                    assert_eq!(before, text);
                 } else {
-                    assert!(after > before, "{:?}, {count} rows", widget.style);
+                    assert!(
+                        after > text && text > before,
+                        "{:?}, {count} rows",
+                        widget.style
+                    );
                 }
             }
         }

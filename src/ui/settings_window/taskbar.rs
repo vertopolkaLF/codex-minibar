@@ -67,6 +67,7 @@ struct WidgetToggle {
 /// One line of the editor's Content card.
 enum WidgetOption {
     Toggle(WidgetToggle),
+    PaceOptions,
     Reset(TaskbarResetDisplay),
 }
 
@@ -108,6 +109,7 @@ fn widget_options(widget: &TaskbarWidget, accounts: usize) -> Vec<WidgetOption> 
             value: widget.show_pace_percentage,
             set: |widget, value| widget.show_pace_percentage = value,
         }));
+        options.push(WidgetOption::PaceOptions);
     }
     if style.has_labels() {
         options.push(WidgetOption::Toggle(WidgetToggle {
@@ -460,6 +462,20 @@ impl SettingsWindow {
         rows
     }
 
+    fn widget_option_handler<T: 'static>(
+        cx: &Context<Self>,
+        index: usize,
+        set: fn(&mut TaskbarWidget, T),
+    ) -> kit::Handler<T> {
+        Self::h(cx, move |this, value, _, cx| {
+            this.update_widgets::<Taskbar>(cx, |widgets| {
+                if let Some(widget) = widgets.get_mut(index) {
+                    set(widget, value);
+                }
+            })
+        })
+    }
+
     /// The widget editor: preview, style, provider mark and indicators.
     /// Every choice applies to the taskbar immediately.
     pub(super) fn taskbar_dialog_overlay(
@@ -516,25 +532,55 @@ impl SettingsWindow {
         body.push(kit::card_of(k, |k| {
             options
                 .into_iter()
-                .map(|option| match option {
-                    WidgetOption::Toggle(toggle) => {
-                        let set = toggle.set;
-                        kit::toggle_row(
-                            k,
-                            format!("taskbar-{widget_id}-{}", toggle.id),
-                            crate::i18n::tr(toggle.title),
-                            Some(crate::i18n::tr(toggle.description).into()),
-                            toggle.value,
-                            Self::h(cx, move |this, value: bool, _, cx| {
-                                this.update_widgets::<Taskbar>(cx, |widgets| {
-                                    if let Some(widget) = widgets.get_mut(index) {
-                                        set(widget, value);
-                                    }
-                                })
-                            }),
-                        )
-                    }
-                    WidgetOption::Reset(reset) => kit::dropdown_row(
+                .filter_map(|option| match option {
+                    WidgetOption::Toggle(toggle) => Some(kit::toggle_row(
+                        k,
+                        format!("taskbar-{widget_id}-{}", toggle.id),
+                        crate::i18n::tr(toggle.title),
+                        Some(crate::i18n::tr(toggle.description).into()),
+                        toggle.value,
+                        Self::widget_option_handler(cx, index, toggle.set),
+                    )),
+                    WidgetOption::PaceOptions => kit::collapsible(
+                        k,
+                        crate::ui::gui::fx::key(("taskbar-pace-options", &widget_id)),
+                        widget.show_pace_percentage,
+                        |k| {
+                            let color = kit::toggle_row(
+                                k,
+                                format!("taskbar-{widget_id}-color-pace"),
+                                crate::i18n::tr("taskbar-color-pace"),
+                                Some(crate::i18n::tr("taskbar-color-pace-description").into()),
+                                widget.color_pace,
+                                Self::widget_option_handler(cx, index, |widget, value| {
+                                    widget.color_pace = value;
+                                }),
+                            );
+                            let sign = kit::dropdown_row(
+                                k,
+                                &format!("taskbar-{widget_id}-pace-sign"),
+                                crate::i18n::tr("taskbar-pace-sign"),
+                                None,
+                                kit::options(&[
+                                    crate::i18n::tr("taskbar-pace-sign-deficit"),
+                                    crate::i18n::tr("taskbar-pace-sign-reserve"),
+                                ]),
+                                usize::from(widget.pace_reserve_positive),
+                                false,
+                                Self::widget_option_handler(cx, index, |widget, choice| {
+                                    widget.pace_reserve_positive = choice == 1;
+                                }),
+                            );
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(color)
+                                .child(div().px(px(kit::ROW_PADDING_X)).child(kit::divider(k)))
+                                .child(sign)
+                                .into_any_element()
+                        },
+                    ),
+                    WidgetOption::Reset(reset) => Some(kit::dropdown_row(
                         k,
                         &format!("taskbar-{widget_id}-reset"),
                         crate::i18n::tr("taskbar-reset-time"),
@@ -546,18 +592,13 @@ impl SettingsWindow {
                         ]),
                         reset.index(),
                         false,
-                        Self::h(cx, move |this, choice: usize, _, cx| {
-                            let reset = TaskbarResetDisplay::ALL
+                        Self::widget_option_handler(cx, index, |widget, choice| {
+                            widget.reset = TaskbarResetDisplay::ALL
                                 .get(choice)
                                 .copied()
                                 .unwrap_or_default();
-                            this.update_widgets::<Taskbar>(cx, |widgets| {
-                                if let Some(widget) = widgets.get_mut(index) {
-                                    widget.reset = reset;
-                                }
-                            })
                         }),
-                    ),
+                    )),
                 })
                 .collect()
         }));

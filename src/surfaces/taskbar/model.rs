@@ -104,7 +104,7 @@ pub(crate) struct Row {
     pub(crate) reset: Option<String>,
     /// How many of a combined widget's accounts still have this quota.
     pub(crate) accounts: Option<AccountCount>,
-    /// Lines the hover card writes under the bar instead of the reset time.
+    /// Lines below the hover bar, alongside the reset time for individual quotas.
     pub(crate) notes: Vec<String>,
 }
 
@@ -119,11 +119,26 @@ impl Row {
 pub(crate) struct PacePercentage(i16);
 
 impl PacePercentage {
-    pub(crate) fn label(self) -> String {
-        match self.0 {
+    fn from_tip(tip: PaceTip) -> Self {
+        Self(tip.delta_percent.round() as i16)
+    }
+
+    pub(crate) fn label(self, reserve_positive: bool) -> String {
+        let signed = if reserve_positive { -self.0 } else { self.0 };
+        match signed {
             0 => "0%".into(),
             n => format!("{n:+}%"),
         }
+    }
+
+    /// Explain even a one-point gap when the widget actually shows it.
+    fn summary(self) -> String {
+        let key = match self.0 {
+            1.. => "delta-in-deficit",
+            0 => return crate::i18n::tr("on-pace").into(),
+            _ => "delta-in-reserve",
+        };
+        crate::i18n::format(key, &[("delta", self.0.unsigned_abs().to_string())])
     }
 
     pub(crate) fn color(self, appearance: Appearance) -> Rgb {
@@ -162,6 +177,8 @@ pub(crate) struct WidgetView {
     /// Marks the pace on the widget's graphics; the hover card always does.
     pub(crate) show_pace: bool,
     pub(crate) show_pace_percentage: bool,
+    pub(crate) color_pace: bool,
+    pub(crate) pace_reserve_positive: bool,
     /// The hover card: each provider the widget reads, in full.
     pub(crate) card: Vec<CardSection>,
 }
@@ -191,7 +208,7 @@ impl WidgetView {
         if !self.show_pace_percentage || !self.show_values {
             return None;
         }
-        Some(PacePercentage(row.pace?.delta_percent.round() as i16))
+        row.pace.map(PacePercentage::from_tip)
     }
 
     /// Mixed instances need their own mark beside each indicator.
@@ -576,10 +593,19 @@ fn resolve_for(
             })
         })
         .flatten();
-    let card = match accounts {
+    let show_pace_percentage = widget.show_pace_percentage && widget.supports_pace_percentage();
+    let mut card = match accounts {
         Some(accounts) => combined_card(widget, accounts, limits, appearance, now),
         None => card_sections(widget, limits, appearance, now),
     };
+    // Keep the explanation available even when the taskbar compacts the text away.
+    if show_pace_percentage {
+        for row in card.iter_mut().flat_map(|section| &mut section.rows) {
+            if let Some(tip) = row.pace {
+                row.notes.push(PacePercentage::from_tip(tip).summary());
+            }
+        }
+    }
     WidgetView {
         id: widget.id.clone(),
         style,
@@ -592,7 +618,9 @@ fn resolve_for(
         show_values: widget.show_values
             || (!style.has_graphic() && reset == TaskbarResetDisplay::Off),
         show_pace: widget.show_pace,
-        show_pace_percentage: widget.show_pace_percentage && widget.supports_pace_percentage(),
+        show_pace_percentage,
+        color_pace: widget.color_pace,
+        pace_reserve_positive: widget.pace_reserve_positive,
         card,
     }
 }
@@ -1024,18 +1052,71 @@ mod tests {
                 assert!(!view.show_pace);
                 let over = view.pace_percentage(&view.rows[0]).unwrap();
                 let under = view.pace_percentage(&view.rows[1]).unwrap();
-                assert_eq!(over.label(), "+23%");
+                assert_eq!(over.label(view.pace_reserve_positive), "+23%");
                 assert_eq!(over.color(theme), theme.palette().critical);
-                assert_eq!(under.label(), "-11%");
+                assert_eq!(under.label(view.pace_reserve_positive), "-11%");
                 assert_eq!(under.color(theme), theme.palette().healthy);
             }
             let view = resolve(&widget, &limits(56, 57), theme);
             for row in &view.rows {
                 let even = view.pace_percentage(row).unwrap();
-                assert_eq!(even.label(), "0%");
+                assert_eq!(even.label(view.pace_reserve_positive), "0%");
                 assert_eq!(even.color(theme), theme.text());
             }
         }
+    }
+
+    #[test]
+    fn pace_sign_only_changes_text_and_hover_survives_compaction() {
+        let mut widget = TaskbarWidget::for_provider(ProviderId::primary(ProviderKind::Codex));
+        widget.show_pace_percentage = true;
+        let data = limits(79, 46);
+        let theme = appearance(false);
+        let normal = resolve(&widget, &data, theme);
+        assert!(normal.color_pace);
+        widget.pace_reserve_positive = true;
+        let widget = toml::from_str(&toml::to_string(&widget).unwrap()).unwrap();
+        let flipped = resolve(&widget, &data, theme);
+        for (row, label, color) in [
+            (0, "-23%", theme.palette().critical),
+            (1, "+11%", theme.palette().healthy),
+        ] {
+            let pace = flipped.pace_percentage(&flipped.rows[row]).unwrap();
+            assert_eq!(pace.label(flipped.pace_reserve_positive), label);
+            assert_eq!(pace.color(theme), color);
+            assert_eq!(
+                normal.card[0].rows[row].notes,
+                flipped.card[0].rows[row].notes
+            );
+        }
+        assert_eq!(flipped.card, flipped.compacted(3).card);
+        let rows = &normal.card[0].rows;
+        let message = |key, delta: &str| crate::i18n::format(key, &[("delta", delta.to_owned())]);
+        assert_eq!(rows[0].notes, [message("delta-in-deficit", "23")]);
+        assert_eq!(rows[1].notes, [message("delta-in-reserve", "11")]);
+        assert!(rows[0].resets_at.is_some());
+        assert_eq!(PacePercentage(0).label(true), "0%");
+        assert_eq!(PacePercentage(0).summary(), crate::i18n::tr("on-pace"));
+        assert_eq!(
+            PacePercentage(1).summary(),
+            message("delta-in-deficit", "1")
+        );
+    }
+
+    #[test]
+    fn exhausted_quota_still_shows_the_fraction_of_time_left() {
+        let mut widget = TaskbarWidget::for_provider(ProviderId::primary(ProviderKind::Codex));
+        widget.show_pace_percentage = true;
+        widget.color_pace = false;
+        let saved = toml::to_string(&widget).unwrap();
+        let widget = toml::from_str(&saved).unwrap();
+        let view = resolve(&widget, &limits(100, 100), appearance(false));
+        assert!(!view.color_pace);
+        let row = &view.rows[0];
+        assert_eq!(row.value, "0%");
+        // 133 of 300 minutes remain.
+        let pace = view.pace_percentage(row).unwrap();
+        assert_eq!(pace.label(view.pace_reserve_positive), "+44%");
     }
 
     #[test]
@@ -1047,6 +1128,12 @@ mod tests {
         let data = limits(79, 46);
         let with_data = |widget: &TaskbarWidget| resolve(widget, &data, appearance(false));
         assert!(!with_data(&widget).show_pace_percentage);
+        assert!(
+            with_data(&widget).card[0]
+                .rows
+                .iter()
+                .all(|row| row.notes.is_empty())
+        );
         widget.show_pace_percentage = true;
         let missing = resolve(&widget, &ProviderLimits::default(), appearance(false));
         assert_eq!(missing.pace_percentage(&missing.rows[0]), None);
