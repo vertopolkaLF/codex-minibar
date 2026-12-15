@@ -29,7 +29,7 @@ use windows::{
 };
 use windows_numerics::Vector2;
 
-use super::model::{Appearance, Icon, Rgb, Row, WidgetView};
+use super::model::{Appearance, Icon, PacePercentage, Rgb, Row, WidgetView};
 use crate::settings::TaskbarWidgetStyle;
 
 /// Inset of the hover plate from the taskbar's long edges.
@@ -56,6 +56,8 @@ const BAR_THICKNESS: f32 = 3.0;
 const PACE_WIDTH: f32 = 1.5;
 /// How far the pace mark reaches past a bar or ring stroke.
 const PACE_OVERHANG: f32 = 2.5;
+/// Width of the colored separator before a signed pace value, including its gap.
+const PACE_PREFIX: f32 = 5.0;
 /// Padding at both ends of a widget on a vertical taskbar.
 const PAD_VERTICAL: f32 = 6.0;
 const MAX_LABEL_CHARS: usize = 18;
@@ -121,6 +123,10 @@ enum Tone {
     Primary,
     Secondary,
     Tint(Rgb),
+    Pace {
+        percentage: PacePercentage,
+        height: f32,
+    },
 }
 
 enum Prim {
@@ -184,7 +190,7 @@ struct Line {
 type Runs = Vec<(Line, Tone)>;
 
 /// A bar row's label, value and reset time.
-type Cells = (Option<Line>, Option<Line>, Option<Line>);
+type Cells = (Option<Line>, Runs, Option<Line>);
 
 fn runs_width(runs: &Runs) -> f32 {
     runs.iter().map(|(line, _)| line.width).sum::<f32>()
@@ -494,7 +500,7 @@ impl Renderer {
     }
 
     fn pace(view: &WidgetView, row: &Row) -> Option<f32> {
-        row.pace.filter(|_| view.show_pace)
+        row.pace_marker().filter(|_| view.show_pace)
     }
 
     /// Leading provider mark; returns the x where content continues.
@@ -606,6 +612,25 @@ impl Renderer {
         }
     }
 
+    /// Keep the quota tint independent of the pace separator. All text
+    /// layouts measure the same pair, including the right-aligned bars.
+    fn value_runs(
+        &mut self,
+        view: &WidgetView,
+        row: &Row,
+        font: f32,
+        weight: Weight,
+    ) -> windows::core::Result<Runs> {
+        let mut runs = vec![(self.line(&row.value, font, weight)?, Self::value_tone(row))];
+        if let Some(percentage) = view.pace_percentage(row) {
+            let mut line = self.line(&percentage.label(), font, weight)?;
+            line.width += PACE_PREFIX;
+            let height = line.height;
+            runs.push((line, Tone::Pace { percentage, height }));
+        }
+        Ok(runs)
+    }
+
     /// A row's pieces in reading order, as far as the widget shows them:
     /// `5h 45% 2h 13m`. Text-only designs fall back to the value rather than
     /// say nothing.
@@ -625,10 +650,7 @@ impl Renderer {
         }
         if view.show_values || (runs.is_empty() && row.reset.is_none() && !view.style.has_graphic())
         {
-            runs.push((
-                self.line(&row.value, font, value_weight)?,
-                Self::value_tone(row),
-            ));
+            runs.extend(self.value_runs(view, row, font, value_weight)?);
         }
         if let Some(reset) = &row.reset {
             runs.push((self.line(reset, font, Weight::Regular)?, Tone::Secondary));
@@ -652,19 +674,21 @@ impl Renderer {
         let headline = if view.show_values {
             caption.extend(label);
             caption.extend(row.reset.clone());
-            Some((self.line(&row.value, font, weight)?, Self::value_tone(row)))
+            self.value_runs(view, row, font, weight)?
         } else if let Some(reset) = &row.reset {
             caption.extend(label);
-            Some((self.line(reset, font, weight)?, Tone::Primary))
+            vec![(self.line(reset, font, weight)?, Tone::Primary)]
         } else if let Some(label) = label {
-            Some((self.line(&label, font, weight)?, Tone::Primary))
+            vec![(self.line(&label, font, weight)?, Tone::Primary)]
         } else if !view.style.has_graphic() {
-            Some((self.line(&row.value, font, weight)?, Self::value_tone(row)))
+            self.value_runs(view, row, font, weight)?
         } else {
-            None
+            Vec::new()
         };
         let mut lines = Vec::with_capacity(2);
-        lines.extend(headline.map(|run| vec![run]));
+        if !headline.is_empty() {
+            lines.push(headline);
+        }
         if !caption.is_empty() {
             lines.push(vec![(
                 self.line(&caption.join(" \u{00b7} "), caption_font, Weight::Regular)?,
@@ -773,18 +797,15 @@ impl Renderer {
                 Some(self.line(&caption.join(" \u{00b7} "), font - 1.0, Weight::Regular)?)
             };
             let value = if view.show_values {
-                Some(self.line(&row.value, font, Weight::Semibold)?)
+                self.value_runs(view, row, font, Weight::Semibold)?
             } else {
-                None
+                Vec::new()
             };
             let caption_width = caption.as_ref().map_or(0.0, |line| line.width + 12.0);
-            let value_width = value.as_ref().map_or(0.0, |line| line.width);
+            let value_width = runs_width(&value);
             let width = BAR_SINGLE.max(caption_width + value_width);
-            let text_height = caption
-                .iter()
-                .chain(&value)
-                .map(|line| line.height)
-                .fold(0.0, f32::max);
+            let text_height =
+                runs_height(&value).max(caption.as_ref().map_or(0.0, |line| line.height));
             let gap = 5.0;
             let top = (metrics.thickness - text_height - gap - BAR_THICKNESS) / 2.0;
             if let Some(caption) = caption {
@@ -795,14 +816,7 @@ impl Renderer {
                     tone: Tone::Secondary,
                 });
             }
-            if let Some(value) = value {
-                prims.push(Prim::Text {
-                    x: x + width - value.width,
-                    y: top + text_height - value.height,
-                    layout: value.layout,
-                    tone: Self::value_tone(row),
-                });
-            }
+            Self::place_runs(value, x + width - value_width, top, text_height, &mut prims);
             prims.push(Prim::Bar {
                 x,
                 y: top + text_height + gap + BAR_THICKNESS / 2.0,
@@ -827,9 +841,9 @@ impl Renderer {
                 None
             };
             let value = if view.show_values {
-                Some(self.line(&row.value, font, Weight::Semibold)?)
+                self.value_runs(view, row, font, Weight::Semibold)?
             } else {
-                None
+                Vec::new()
             };
             let reset = match &row.reset {
                 Some(reset) => Some(self.line(reset, font, Weight::Regular)?),
@@ -845,13 +859,20 @@ impl Renderer {
                 .fold(0.0, f32::max)
         };
         let label_width = widest(|cell| cell.0.as_ref());
-        let value_width = widest(|cell| cell.1.as_ref());
+        let value_width = cells
+            .iter()
+            .map(|cell| runs_width(&cell.1))
+            .fold(0.0, f32::max);
         let reset_width = widest(|cell| cell.2.as_ref());
         let pitch = cells
             .iter()
-            .flat_map(|(label, value, reset)| [label, value, reset])
-            .flatten()
-            .map(|line| line.height)
+            .map(|(label, value, reset)| {
+                label
+                    .iter()
+                    .chain(reset)
+                    .map(|line| line.height)
+                    .fold(runs_height(value), f32::max)
+            })
             .fold(0.0, f32::max)
             .min((metrics.inner() - 2.0) / count);
         let top = (metrics.thickness - pitch * count) / 2.0;
@@ -892,14 +913,9 @@ impl Renderer {
                 color: row.color,
                 pace: Self::pace(view, row),
             });
-            if let Some(value) = value {
-                prims.push(Prim::Text {
-                    x: value_x + value_width - value.width,
-                    y: center - value.height / 2.0,
-                    layout: value.layout,
-                    tone: Self::value_tone(row),
-                });
-            }
+            let left = value_x + value_width - runs_width(&value);
+            let height = runs_height(&value);
+            Self::place_runs(value, left, center - height / 2.0, height, &mut prims);
             if let Some(reset) = reset {
                 prims.push(Prim::Text {
                     x: reset_x,
@@ -1339,6 +1355,9 @@ impl Renderer {
         if runs.len() > 1 && row.reset.is_some() && runs_width(&runs) > room {
             runs.pop();
         }
+        if runs_width(&runs) > room {
+            runs.retain(|(_, tone)| !matches!(tone, Tone::Pace { .. }));
+        }
         let width = runs_width(&runs) + icon_width;
         let height = runs_height(&runs).max(if show_icon { ROW_ICON } else { 0.0 });
         let x = middle - width / 2.0;
@@ -1536,7 +1555,7 @@ impl Renderer {
 
     fn tone_color(tone: Tone, appearance: Appearance) -> (Rgb, f32) {
         match tone {
-            Tone::Primary => (appearance.text(), appearance.text_alpha()),
+            Tone::Primary | Tone::Pace { .. } => (appearance.text(), appearance.text_alpha()),
             Tone::Secondary => (appearance.text(), appearance.secondary_alpha()),
             Tone::Tint(rgb) => (rgb, 1.0),
         }
@@ -1566,9 +1585,28 @@ impl Renderer {
     ) {
         let fill_of = |row: usize| progress.get(row).copied().flatten();
         match prim {
-            Prim::Text { layout, x, y, tone } => {
+            Prim::Text {
+                layout,
+                mut x,
+                y,
+                tone,
+            } => {
                 let (rgb, alpha) = Self::tone_color(tone, appearance);
                 unsafe {
+                    if let Tone::Pace { percentage, height } = tone {
+                        self.brush
+                            .SetColor(&color(percentage.color(appearance), opacity));
+                        self.target.FillRectangle(
+                            &rect(
+                                metrics.snap(x),
+                                metrics.snap(y + height * 0.2),
+                                metrics.snap(x + 2.5),
+                                metrics.snap(y + height * 0.8),
+                            ),
+                            &self.brush,
+                        );
+                        x += PACE_PREFIX;
+                    }
                     self.brush.SetColor(&color(rgb, alpha * opacity));
                     self.target.DrawTextLayout(
                         Vector2 {
@@ -1943,7 +1981,7 @@ impl Renderer {
                     width: inner,
                     row: bar,
                     color: row.color,
-                    pace: row.pace,
+                    pace: row.pace_marker(),
                 });
                 bar += 1;
                 y += BAR_THICKNESS + 6.0;

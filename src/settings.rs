@@ -1807,6 +1807,9 @@ pub struct TaskbarWidget {
     /// Marks where an even burn would be on rings, bars and meters.
     #[serde(default = "default_true")]
     pub show_pace: bool,
+    /// Shows the signed deviation from an even burn beside the quota.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_pace_percentage: bool,
     /// Combines every enabled account of the first indicator's provider:
     /// each quota shows the average left and how many accounts have some.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1832,6 +1835,7 @@ impl TaskbarWidget {
             show_values: true,
             reset: TaskbarResetDisplay::Countdown,
             show_pace: true,
+            show_pace_percentage: false,
             all_accounts: false,
         }
     }
@@ -1860,6 +1864,11 @@ impl TaskbarWidget {
     /// `all_accounts` on, so no row reads another provider's accounts.
     pub fn combines_accounts(&self) -> bool {
         self.all_accounts && self.single_provider()
+    }
+
+    /// Dials have no space beside the value and combined accounts reset separately.
+    pub(crate) fn supports_pace_percentage(&self) -> bool {
+        self.show_values && self.style != TaskbarWidgetStyle::Dials && !self.combines_accounts()
     }
 
     /// The instance a click opens: the first indicator's.

@@ -653,6 +653,7 @@ mod tests {
             show_labels: labels,
             show_values: values,
             show_pace: false,
+            show_pace_percentage: false,
             card: Vec::new(),
         }
     }

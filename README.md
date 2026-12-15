@@ -115,7 +115,10 @@ See spending per key and manage OpenRouter API keys from the popup's OpenRouter 
 - Taskbar widgets drawn inside the Windows taskbar beside the clock, in the taskbar's own style:
   a weather-button glance, progress rings, nested rings, dials, bars or level
   meters, with a pace mark on the graphics. Hover one for a flyout with every quota and its reset
-  time; click it to open the popup on Home or that provider's tab, at that end of the taskbar.
+  time. Click it to open the popup on Home or that provider's tab, at that end of the taskbar.
+  Enable **Show pace percentage** under **Content** to add a signed number beside each quota.
+  For example, `72% +23%` means 72% remains and usage is 23 percentage points above an even pace.
+  This option appears when **Show percentages** is on, except for dials and combined accounts.
   With several accounts of one provider, **Combine all accounts** turns a widget into their
   total: each quota shows the average left and how many accounts still have some, and the
   flyout says when the next spent account comes back.

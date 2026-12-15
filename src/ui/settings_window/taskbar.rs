@@ -100,6 +100,15 @@ fn widget_options(widget: &TaskbarWidget, accounts: usize) -> Vec<WidgetOption> 
         value: widget.show_values,
         set: |widget, value| widget.show_values = value,
     }));
+    if widget.supports_pace_percentage() {
+        options.push(WidgetOption::Toggle(WidgetToggle {
+            id: "pace-percentage",
+            title: "taskbar-show-pace-percentage",
+            description: "taskbar-show-pace-percentage-description",
+            value: widget.show_pace_percentage,
+            set: |widget, value| widget.show_pace_percentage = value,
+        }));
+    }
     if style.has_labels() {
         options.push(WidgetOption::Toggle(WidgetToggle {
             id: "labels",

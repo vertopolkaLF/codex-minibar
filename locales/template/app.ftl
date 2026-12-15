@@ -4052,6 +4052,14 @@ taskbar-show-pace = { "" }
 taskbar-show-pace-description = { "" }
 
 # English source:
+# taskbar-show-pace-percentage = Show pace percentage
+taskbar-show-pace-percentage = { "" }
+
+# English source:
+# taskbar-show-pace-percentage-description = Next to the quota, + means faster than an even pace and − means slower.
+taskbar-show-pace-percentage-description = { "" }
+
+# English source:
 # taskbar-all-accounts = Combine all accounts
 taskbar-all-accounts = { "" }
 
