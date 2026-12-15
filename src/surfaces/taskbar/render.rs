@@ -1352,15 +1352,20 @@ impl Renderer {
             0.0
         };
         let room = room - icon_width;
+        // Preserve the original layout when even the bare value and pace
+        // cannot fit together. The pace run always follows its quota.
+        if let Some(i) = runs.windows(2).position(|pair| {
+            matches!(pair[1].1, Tone::Pace { .. })
+                && pair[0].0.width + LABEL_GAP + pair[1].0.width > room
+        }) {
+            runs.remove(i + 1);
+        }
         // Too wide for the taskbar: drop the label, then the reset time.
         if runs.len() > 1 && view.show_labels && runs_width(&runs) > room {
             runs.remove(0);
         }
         if runs.len() > 1 && row.reset.is_some() && runs_width(&runs) > room {
             runs.pop();
-        }
-        if runs_width(&runs) > room {
-            runs.retain(|(_, tone)| !matches!(tone, Tone::Pace { .. }));
         }
         let width = runs_width(&runs) + icon_width;
         let height = runs_height(&runs).max(if show_icon { ROW_ICON } else { 0.0 });
@@ -2326,6 +2331,46 @@ mod tests {
         settings::TaskbarWidget,
         surfaces::taskbar::model::resolve,
     };
+
+    #[test]
+    fn narrow_vertical_row_keeps_its_label_if_pace_cannot_fit() {
+        let mut renderer = Renderer::new().unwrap();
+        let widget = TaskbarWidget::for_provider(ProviderId::primary(ProviderKind::Codex));
+        let appearance = Appearance {
+            light: false,
+            colored_icons: true,
+            accent: [0, 120, 212],
+        };
+        let mut view = resolve(&widget, &ProviderLimits::default(), appearance);
+        view.show_labels = true;
+        view.show_pace_percentage = true;
+        let mut row = view.rows[0].clone();
+        row.label = "5h".into();
+        row.reset = None;
+        row.value = "72%".into();
+        row.progress = Some(0.72);
+        row.tinted = false;
+        row.pace = Some(crate::quota::limits::PaceTip {
+            percent: 95.0,
+            delta_percent: 23.0,
+        });
+        let runs = renderer
+            .row_runs(&view, &row, 12.0, Weight::Semibold)
+            .unwrap();
+        let room = runs[0].0.width + runs[1].0.width + LABEL_GAP + 0.5;
+        let mut prims = Vec::new();
+        renderer
+            .centered(&view, &row, 12.0, room / 2.0, room, 0.0, &mut prims)
+            .unwrap();
+        assert_eq!(prims.len(), 2);
+        assert!(matches!(
+            prims[0],
+            Prim::Text {
+                tone: Tone::Secondary,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn mixed_widget_marks_follow_rows_in_every_layout() {

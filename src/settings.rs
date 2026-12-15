@@ -1876,7 +1876,15 @@ impl TaskbarWidget {
 
     /// Dials have no space beside the value and combined accounts reset separately.
     pub(crate) fn supports_pace_percentage(&self) -> bool {
-        self.show_values && self.style != TaskbarWidgetStyle::Dials && !self.combines_accounts()
+        self.show_values
+            && self.style != TaskbarWidgetStyle::Dials
+            && !self.combines_accounts()
+            && self
+                .indicators
+                .iter()
+                .take(self.style.max_indicators())
+                .filter_map(TrayIndicator::provider)
+                .any(|provider| provider.kind() != ProviderKind::OpenCodeGo)
     }
 
     /// The instance a click opens: the first indicator's.

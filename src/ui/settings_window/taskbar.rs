@@ -67,6 +67,7 @@ struct WidgetToggle {
 /// One line of the editor's Content card.
 enum WidgetOption {
     Toggle(WidgetToggle),
+    PacePercentage,
     PaceOptions,
     Reset(TaskbarResetDisplay),
 }
@@ -101,16 +102,9 @@ fn widget_options(widget: &TaskbarWidget, accounts: usize) -> Vec<WidgetOption> 
         value: widget.show_values,
         set: |widget, value| widget.show_values = value,
     }));
-    if widget.supports_pace_percentage() {
-        options.push(WidgetOption::Toggle(WidgetToggle {
-            id: "pace-percentage",
-            title: "taskbar-show-pace-percentage",
-            description: "taskbar-show-pace-percentage-description",
-            value: widget.show_pace_percentage,
-            set: |widget, value| widget.show_pace_percentage = value,
-        }));
-        options.push(WidgetOption::PaceOptions);
-    }
+    // Keep both transitions mounted when a parent setting hides the group.
+    options.push(WidgetOption::PacePercentage);
+    options.push(WidgetOption::PaceOptions);
     if style.has_labels() {
         options.push(WidgetOption::Toggle(WidgetToggle {
             id: "labels",
@@ -528,6 +522,7 @@ impl SettingsWindow {
             .filter(|instance| instance.enabled && Some(instance.driver) == kind)
             .count();
         let options = widget_options(&widget, accounts);
+        let supports_pace = widget.supports_pace_percentage();
         let widget_id = widget.id.clone();
         body.push(kit::card_of(k, |k| {
             options
@@ -541,10 +536,30 @@ impl SettingsWindow {
                         toggle.value,
                         Self::widget_option_handler(cx, index, toggle.set),
                     )),
+                    WidgetOption::PacePercentage => kit::collapsible(
+                        k,
+                        crate::ui::gui::fx::key(("taskbar-pace-percentage", &widget_id)),
+                        supports_pace,
+                        |k| {
+                            kit::toggle_row(
+                                k,
+                                format!("taskbar-{widget_id}-pace-percentage"),
+                                crate::i18n::tr("taskbar-show-pace-percentage"),
+                                Some(
+                                    crate::i18n::tr("taskbar-show-pace-percentage-description")
+                                        .into(),
+                                ),
+                                widget.show_pace_percentage,
+                                Self::widget_option_handler(cx, index, |widget, value| {
+                                    widget.show_pace_percentage = value;
+                                }),
+                            )
+                        },
+                    ),
                     WidgetOption::PaceOptions => kit::collapsible(
                         k,
                         crate::ui::gui::fx::key(("taskbar-pace-options", &widget_id)),
-                        widget.show_pace_percentage,
+                        supports_pace && widget.show_pace_percentage,
                         |k| {
                             let color = kit::toggle_row(
                                 k,

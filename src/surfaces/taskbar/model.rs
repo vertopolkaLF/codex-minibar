@@ -596,7 +596,7 @@ fn resolve_for(
     let show_pace_percentage = widget.show_pace_percentage && widget.supports_pace_percentage();
     let mut card = match accounts {
         Some(accounts) => combined_card(widget, accounts, limits, appearance, now),
-        None => card_sections(widget, limits, appearance, now),
+        None => card_sections(widget, limits, appearance, now, show_pace_percentage),
     };
     // Keep the explanation available even when the taskbar compacts the text away.
     if show_pace_percentage {
@@ -687,6 +687,7 @@ fn card_sections(
     limits: &ProviderLimits,
     appearance: Appearance,
     now: DateTime<Utc>,
+    show_pace_percentage: bool,
 ) -> Vec<CardSection> {
     // One section per instance, split per key when a widget reads single keys.
     let mut targets: Vec<(ProviderId, Option<String>)> = Vec::new();
@@ -716,7 +717,14 @@ fn card_sections(
                 .collect::<Vec<_>>();
             let rows = match key_id.as_deref() {
                 Some(key_id) => key_rows(provider, key_id, &configured, limits, appearance, now),
-                None => aggregate_rows(provider, &configured, limits, appearance, now),
+                None => aggregate_rows(
+                    provider,
+                    &configured,
+                    limits,
+                    appearance,
+                    now,
+                    show_pace_percentage,
+                ),
             };
             let provider_limits = limits.get(provider);
             let key = key_id.as_deref().and_then(|key_id| {
@@ -810,41 +818,65 @@ fn aggregate_rows(
     limits: &ProviderLimits,
     appearance: Appearance,
     now: DateTime<Utc>,
+    show_pace_percentage: bool,
 ) -> Vec<Row> {
+    use crate::quota::widget_data::{WidgetMetric, metric_catalog, resolve_metric};
+
     let limit_value = configured
         .first()
         .map_or(LimitValue::Remaining, |indicator| indicator.limit_value);
-    // A metric without data of its own can resolve to another one (a reserve
-    // falling back to the session); list each quota once.
-    let mut seen = Vec::new();
-    crate::quota::widget_data::snapshot(provider, limits)
-        .metrics
+    let limits = limits.get(provider);
+    let mut unique: Vec<(WidgetMetric, Option<&TrayIndicator>)> = Vec::new();
+    let mut seen = std::collections::HashMap::new();
+    for (id, _) in metric_catalog(provider.kind(), limits) {
+        let Some(metric) = resolve_metric(provider, limits, &id) else {
+            continue;
+        };
+        let indicator = configured.iter().copied().find(|i| i.metric_id == id);
+        let alias = seen
+            .get(&metric.resolved_id)
+            .or_else(|| seen.get(&metric.label))
+            .copied();
+        let index = alias.unwrap_or(unique.len());
+        seen.insert(metric.resolved_id.clone(), index);
+        seen.insert(metric.label.clone(), index);
+        if let Some(index) = alias {
+            // A session and a weekly reserve can share the Luna Reserve label.
+            // Prefer the selected window, keeping both if both are selected.
+            if !show_pace_percentage || indicator.is_none() {
+                continue;
+            }
+            let (other, selected) = &mut unique[index];
+            if selected.is_none() {
+                *other = metric;
+                *selected = indicator;
+                continue;
+            }
+            if other.window == metric.window {
+                continue;
+            }
+        }
+        unique.push((metric, indicator));
+    }
+    unique
         .into_iter()
-        .filter(|metric| {
-            let resolved = crate::quota::widget_data::resolve_metric(
+        .map(|(metric, indicator)| {
+            let indicator = indicator.cloned().unwrap_or_else(|| TrayIndicator {
+                limit_value,
+                ..TrayIndicator::new(provider, metric.id)
+            });
+            row_for(
+                &indicator,
                 provider,
-                limits.get(provider),
-                &metric.id,
+                Some(metric.label),
+                metric.window,
+                appearance,
+                now,
             )
-            .map_or_else(|| metric.id.clone(), |resolved| resolved.resolved_id);
-            let fresh = !seen.contains(&resolved) && !seen.contains(&metric.label);
-            seen.push(resolved);
-            seen.push(metric.label.clone());
-            fresh
-        })
-        .filter_map(|metric| {
-            let indicator = configured
-                .iter()
-                .find(|indicator| indicator.metric_id == metric.id)
-                .map(|indicator| (*indicator).clone())
-                .unwrap_or_else(|| TrayIndicator {
-                    limit_value,
-                    ..TrayIndicator::new(provider, metric.id)
-                });
-            resolve_row(&indicator, limits, appearance, now)
         })
         .collect()
 }
+
 /// `1.2M tokens · ≈ $3.40`, or `$1.23 · 45 requests` for providers billed
 /// per request.
 fn today_usage(provider: ProviderId, usage: &crate::usage::UsageStatistics) -> Option<String> {
@@ -1101,6 +1133,49 @@ mod tests {
             PacePercentage(1).summary(),
             message("delta-in-deficit", "1")
         );
+    }
+
+    #[test]
+    fn reserve_hover_uses_the_selected_window_even_when_a_session_has_the_same_label() {
+        use crate::quota::limits::{AdditionalLimit, GPT_RESERVE_LIMIT_ID, LUNA_RESERVE_TITLE};
+
+        let codex = ProviderId::primary(ProviderKind::Codex);
+        let mut widget = TaskbarWidget::for_provider(codex);
+        widget.show_pace_percentage = true;
+        widget.indicators = vec![TrayIndicator::new(codex, "codex.lunaReserve")];
+        let mut data = limits(100, 20);
+        let now = Utc::now();
+        let session = now + chrono::Duration::minutes(60);
+        let weekly = now + chrono::Duration::days(6);
+        data.get_mut(codex).primary.resets_at = Some(session);
+        data.get_mut(codex).secondary.resets_at = Some(weekly);
+
+        // Without a reserve the selected metric falls back to the session.
+        let fallback = resolve(&widget, &data, appearance(false));
+        assert_eq!(fallback.rows[0].resets_at, Some(session));
+        data.get_mut(codex).additional_limits.push(AdditionalLimit {
+            id: GPT_RESERVE_LIMIT_ID.into(),
+            title: LUNA_RESERVE_TITLE.into(),
+            window: LimitWindow {
+                used_percent: Some(40),
+                ..Default::default()
+            },
+        });
+        // The same 40% used is a deficit for the week and a reserve for the session.
+        let view = resolve(&widget, &data, appearance(false));
+        let reserve = &view.card[0].rows[0];
+        assert_eq!(reserve.resets_at, Some(weekly));
+        assert_eq!(reserve.notes, [PacePercentage(26).summary()]);
+
+        widget
+            .indicators
+            .push(TrayIndicator::new(codex, "codex.session"));
+        let view = resolve(&widget, &data, appearance(false));
+        for (reset, delta) in [(session, -40), (weekly, 26)] {
+            assert!(view.card[0].rows.iter().any(
+                |r| r.resets_at == Some(reset) && r.notes == [PacePercentage(delta).summary()]
+            ));
+        }
     }
 
     #[test]
