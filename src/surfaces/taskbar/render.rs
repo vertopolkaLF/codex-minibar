@@ -623,16 +623,25 @@ impl Renderer {
     ) -> windows::core::Result<Runs> {
         let mut runs = vec![(self.line(&row.value, font, weight)?, Self::value_tone(row))];
         if let Some(percentage) = view.pace_percentage(row) {
-            let mut line =
-                self.line(&percentage.label(view.pace_reserve_positive), font, weight)?;
-            let marker = view.color_pace.then_some(percentage);
-            if marker.is_some() {
-                line.width += PACE_PREFIX;
-            }
-            let height = line.height;
-            runs.push((line, Tone::Pace { marker, height }));
+            runs.push(self.pace_run(view, percentage, font, weight)?);
         }
         Ok(runs)
+    }
+
+    fn pace_run(
+        &mut self,
+        view: &WidgetView,
+        percentage: PacePercentage,
+        font: f32,
+        weight: Weight,
+    ) -> windows::core::Result<(Line, Tone)> {
+        let mut line = self.line(&percentage.label(view.pace_reserve_positive), font, weight)?;
+        let marker = view.color_pace.then_some(percentage);
+        if marker.is_some() {
+            line.width += PACE_PREFIX;
+        }
+        let height = line.height;
+        Ok((line, Tone::Pace { marker, height }))
     }
 
     /// A row's pieces in reading order, as far as the widget shows them:
@@ -1887,6 +1896,70 @@ const CARD_PAD: f32 = 14.0;
 const CARD_RADIUS: f32 = 8.0;
 
 impl Renderer {
+    /// The right-aligned quota and the detail lines below its bar.
+    fn card_row_text(
+        &mut self,
+        view: &WidgetView,
+        row: &Row,
+        now: DateTime<Utc>,
+        inner: f32,
+        label_width: f32,
+    ) -> windows::core::Result<(Runs, Vec<Line>)> {
+        let value_text = if row.progress.is_some() {
+            let key = match row.limit_value {
+                crate::settings::LimitValue::Remaining => "taskbar-card-left",
+                crate::settings::LimitValue::Used => "taskbar-card-used",
+            };
+            crate::i18n::format(key, &[("value", row.value.clone())])
+        } else {
+            row.value.clone()
+        };
+        let value = self.line(&value_text, 12.0, Weight::Semibold)?;
+        let mut values = vec![(value, Self::value_tone(row))];
+        let mut details = Vec::new();
+
+        // Combined accounts have their own notes in place of the reset.
+        if row.accounts.is_none() {
+            let detail = match row.resets_at.filter(|reset| *reset > now) {
+                Some(reset) if row.progress.is_some() => crate::i18n::format(
+                    "taskbar-card-resets",
+                    &[
+                        ("time", crate::format::countdown(reset, now)),
+                        ("clock", crate::format::reset_clock(reset)),
+                    ],
+                ),
+                _ if row.progress.is_none() => crate::i18n::tr("taskbar-card-no-data").to_owned(),
+                _ => String::new(),
+            };
+            if !detail.is_empty() {
+                if let ([pace], Some(tip)) = (row.notes.as_slice(), row.pace) {
+                    let joined = self.line(&format!("{detail} · {pace}"), 12.0, Weight::Regular)?;
+                    if joined.width <= inner {
+                        return Ok((values, vec![joined]));
+                    }
+                    // The card retains pace even when the taskbar has compacted it away.
+                    let pace =
+                        self.pace_run(view, PacePercentage::from_tip(tip), 12.0, Weight::Semibold)?;
+                    values.push(pace);
+                    if label_width + 6.0 + runs_width(&values) <= inner {
+                        let reset = self.wrapped(&detail, 12.0, Weight::Regular, inner)?;
+                        return Ok((values, vec![reset]));
+                    }
+                    values.pop();
+                }
+                details.push(if row.notes.is_empty() {
+                    self.line(&detail, 12.0, Weight::Regular)?
+                } else {
+                    self.wrapped(&detail, 12.0, Weight::Regular, inner)?
+                });
+            }
+        }
+        for note in row.notes.iter().filter(|note| !note.is_empty()) {
+            details.push(self.wrapped(note, 12.0, Weight::Regular, inner)?);
+        }
+        Ok((values, details))
+    }
+
     /// Hover card content, laid out from the card's top-left corner: one
     /// section per provider with every quota and today's usage. A bar's `row`
     /// indexes the card's rows flattened across sections.
@@ -1964,29 +2037,16 @@ impl Renderer {
                     y += 12.0;
                 }
                 let label = self.line(&row.full_label, 12.0, Weight::Regular)?;
-                let value_text = if row.progress.is_some() {
-                    let key = match row.limit_value {
-                        crate::settings::LimitValue::Remaining => "taskbar-card-left",
-                        crate::settings::LimitValue::Used => "taskbar-card-used",
-                    };
-                    crate::i18n::format(key, &[("value", row.value.clone())])
-                } else {
-                    row.value.clone()
-                };
-                let value = self.line(&value_text, 12.0, Weight::Semibold)?;
-                let line_height = label.height.max(value.height);
+                let (values, details) = self.card_row_text(view, row, now, inner, label.width)?;
+                let line_height = label.height.max(runs_height(&values));
                 prims.push(Prim::Text {
                     layout: label.layout,
                     x: CARD_PAD,
                     y,
                     tone: Tone::Primary,
                 });
-                prims.push(Prim::Text {
-                    x: CARD_PAD + inner - value.width,
-                    y,
-                    layout: value.layout,
-                    tone: Self::value_tone(row),
-                });
+                let x = CARD_PAD + inner - runs_width(&values);
+                Self::place_runs(values, x, y, line_height, &mut prims);
                 y += line_height + 6.0;
                 prims.push(Prim::Bar {
                     x: CARD_PAD,
@@ -1998,40 +2058,7 @@ impl Renderer {
                 });
                 bar += 1;
                 y += BAR_THICKNESS + 6.0;
-                // A combined quota explains itself (accounts with quota, the
-                // next one back) where others write their reset time.
-                let mut details = row.notes.clone();
-                if row.accounts.is_none() {
-                    let detail = match row.resets_at.filter(|reset| *reset > now) {
-                        Some(reset) if row.progress.is_some() => crate::i18n::format(
-                            "taskbar-card-resets",
-                            &[
-                                ("time", crate::format::countdown(reset, now)),
-                                ("clock", crate::format::reset_clock(reset)),
-                            ],
-                        ),
-                        _ if row.progress.is_none() => {
-                            crate::i18n::tr("taskbar-card-no-data").to_owned()
-                        }
-                        _ => String::new(),
-                    };
-                    if !detail.is_empty() {
-                        details.insert(0, detail);
-                    }
-                    // Keep short cards compact, and longer translations on whole lines.
-                    if let [reset, pace] = details.as_slice() {
-                        let joined = format!("{reset} · {pace}");
-                        if self.line(&joined, 12.0, Weight::Regular)?.width <= inner {
-                            details = vec![joined];
-                        }
-                    }
-                }
-                for detail in details.iter().filter(|detail| !detail.is_empty()) {
-                    let detail = if row.notes.is_empty() {
-                        self.line(detail, 12.0, Weight::Regular)?
-                    } else {
-                        self.wrapped(detail, 12.0, Weight::Regular, inner)?
-                    };
+                for detail in details {
                     let height = detail.height;
                     prims.push(Prim::Text {
                         layout: detail.layout,

@@ -119,7 +119,7 @@ impl Row {
 pub(crate) struct PacePercentage(i16);
 
 impl PacePercentage {
-    fn from_tip(tip: PaceTip) -> Self {
+    pub(super) fn from_tip(tip: PaceTip) -> Self {
         Self(tip.delta_percent.round() as i16)
     }
 
