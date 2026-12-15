@@ -12,8 +12,8 @@ use chrono::{DateTime, Utc};
 
 use crate::{
     providers::instances::ProviderId,
-    quota::limits::{LimitWindow, PaceTip, ProviderLimits},
-    quota::widget_data::IndicatorPalette,
+    quota::limits::{LimitWindow, PaceTip, ProviderLimits, RateLimits},
+    quota::widget_data::{IndicatorPalette, WidgetMetric},
     settings::{LimitValue, TaskbarResetDisplay, TaskbarWidget, TaskbarWidgetStyle, TrayIndicator},
 };
 
@@ -283,17 +283,40 @@ fn icon_for(provider: ProviderId, appearance: Appearance) -> Icon {
     }
 }
 
+/// Use the reporting window for signed pace on both the widget and card.
+fn use_pace_window(metric: &mut WidgetMetric, provider: ProviderId, limits: &RateLimits) {
+    use crate::providers::registry::ProviderKind;
+
+    if provider.kind() == ProviderKind::OpenCodeGo {
+        // Settings samples give every quota a duration. Go reports only the reset.
+        metric.window.duration_minutes = None;
+    } else if provider.kind() == ProviderKind::Codex
+        && metric.id != metric.resolved_id
+        && let Some(live) =
+            crate::quota::widget_data::resolve_metric(provider, limits, &metric.resolved_id)
+    {
+        // A missing Luna Reserve can fall back to the session. Use its own deadline.
+        metric.window = live.window;
+    }
+}
+
 fn resolve_row(
     indicator: &TrayIndicator,
     limits: &ProviderLimits,
     appearance: Appearance,
     now: DateTime<Utc>,
+    show_pace_percentage: bool,
 ) -> Option<Row> {
     let provider = indicator.provider()?;
-    let (label, window) =
-        crate::quota::widget_data::resolve_indicator(provider, limits.get(provider), indicator)
-            .map(|metric| (Some(metric.label), metric.window))
-            .unwrap_or_default();
+    let limits = limits.get(provider);
+    let (label, window) = crate::quota::widget_data::resolve_indicator(provider, limits, indicator)
+        .map(|mut metric| {
+            if show_pace_percentage {
+                use_pace_window(&mut metric, provider, limits);
+            }
+            (Some(metric.label), metric.window)
+        })
+        .unwrap_or_default();
     Some(row_for(indicator, provider, label, window, appearance, now))
 }
 
@@ -554,10 +577,13 @@ fn resolve_for(
         TaskbarResetDisplay::Off
     };
     let indicators = widget.indicators.iter().take(style.max_indicators());
+    let show_pace_percentage = widget.show_pace_percentage && widget.supports_pace_percentage();
     let mut rows = match accounts {
         Some(accounts) => combined_rows(widget, indicators, accounts, limits, appearance, now),
         None => indicators
-            .filter_map(|indicator| resolve_row(indicator, limits, appearance, now))
+            .filter_map(|indicator| {
+                resolve_row(indicator, limits, appearance, now, show_pace_percentage)
+            })
             .collect(),
     };
     for row in &mut rows {
@@ -593,7 +619,6 @@ fn resolve_for(
             })
         })
         .flatten();
-    let show_pace_percentage = widget.show_pace_percentage && widget.supports_pace_percentage();
     let mut card = match accounts {
         Some(accounts) => combined_card(widget, accounts, limits, appearance, now),
         None => card_sections(widget, limits, appearance, now, show_pace_percentage),
@@ -806,7 +831,14 @@ fn key_rows(
             if metric.window.is_empty() {
                 return None;
             }
-            resolve_row(&indicator, limits, appearance, now)
+            Some(row_for(
+                &indicator,
+                provider,
+                Some(metric.label),
+                metric.window,
+                appearance,
+                now,
+            ))
         })
         .collect()
 }
@@ -820,7 +852,7 @@ fn aggregate_rows(
     now: DateTime<Utc>,
     show_pace_percentage: bool,
 ) -> Vec<Row> {
-    use crate::quota::widget_data::{WidgetMetric, metric_catalog, resolve_metric};
+    use crate::quota::widget_data::{metric_catalog, resolve_metric};
 
     let limit_value = configured
         .first()
@@ -829,9 +861,12 @@ fn aggregate_rows(
     let mut unique: Vec<(WidgetMetric, Option<&TrayIndicator>)> = Vec::new();
     let mut seen = std::collections::HashMap::new();
     for (id, _) in metric_catalog(provider.kind(), limits) {
-        let Some(metric) = resolve_metric(provider, limits, &id) else {
+        let Some(mut metric) = resolve_metric(provider, limits, &id) else {
             continue;
         };
+        if show_pace_percentage {
+            use_pace_window(&mut metric, provider, limits);
+        }
         let indicator = configured.iter().copied().find(|i| i.metric_id == id);
         let alias = seen
             .get(&metric.resolved_id)
@@ -1141,7 +1176,6 @@ mod tests {
 
         let codex = ProviderId::primary(ProviderKind::Codex);
         let mut widget = TaskbarWidget::for_provider(codex);
-        widget.show_pace_percentage = true;
         widget.indicators = vec![TrayIndicator::new(codex, "codex.lunaReserve")];
         let mut data = limits(100, 20);
         let now = Utc::now();
@@ -1150,9 +1184,13 @@ mod tests {
         data.get_mut(codex).primary.resets_at = Some(session);
         data.get_mut(codex).secondary.resets_at = Some(weekly);
 
-        // Without a reserve the selected metric falls back to the session.
+        // Without signed pace, keep the original weekly reset for a missing reserve.
+        let original = resolve(&widget, &data, appearance(false));
+        assert_eq!(original.rows[0].resets_at, Some(weekly));
+        widget.show_pace_percentage = true;
         let fallback = resolve(&widget, &data, appearance(false));
         assert_eq!(fallback.rows[0].resets_at, Some(session));
+        assert_eq!(fallback.card[0].rows[0].resets_at, Some(session));
         data.get_mut(codex).additional_limits.push(AdditionalLimit {
             id: GPT_RESERVE_LIMIT_ID.into(),
             title: LUNA_RESERVE_TITLE.into(),
@@ -1179,6 +1217,25 @@ mod tests {
     }
 
     #[test]
+    fn mixed_preview_keeps_the_go_reset_without_a_signed_pace() {
+        let codex = ProviderId::primary(ProviderKind::Codex);
+        let mut widget = TaskbarWidget::for_provider(codex);
+        let go = ProviderId::primary(ProviderKind::OpenCodeGo);
+        widget.indicators[1] = TrayIndicator::new(go, "opencode-go.session");
+        let mut data = limits(79, 46);
+        // Settings uses a five-hour sample for all providers.
+        data.get_mut(go).primary = data.get(codex).primary.clone();
+        let original = resolve(&widget, &data, appearance(false));
+        widget.show_pace_percentage = true;
+        let signed = resolve(&widget, &data, appearance(false));
+        assert!(signed.pace_percentage(&signed.rows[0]).is_some());
+        assert!(signed.pace_percentage(&signed.rows[1]).is_none());
+        assert!(signed.card[1].rows[0].notes.is_empty());
+        assert!(signed.rows[1].resets_at.is_some());
+        assert_eq!(signed.rows[1].resets_at, original.rows[1].resets_at);
+    }
+
+    #[test]
     fn exhausted_quota_still_shows_the_fraction_of_time_left() {
         let mut widget = TaskbarWidget::for_provider(ProviderId::primary(ProviderKind::Codex));
         widget.show_pace_percentage = true;
@@ -1199,6 +1256,7 @@ mod tests {
         let mut widget = TaskbarWidget::for_provider(ProviderId::primary(ProviderKind::Codex));
         let saved = serde_json::to_string(&widget).unwrap();
         assert!(!saved.contains("show_pace_percentage"));
+        assert!(!saved.contains("color_pace"));
         widget = serde_json::from_str(&saved).unwrap();
         let data = limits(79, 46);
         let with_data = |widget: &TaskbarWidget| resolve(widget, &data, appearance(false));

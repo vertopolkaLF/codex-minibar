@@ -182,7 +182,7 @@ pub fn resolve_metric(
     } else {
         (
             label,
-            canonical_widget_window(kind, limits, &resolved_id, raw_window),
+            canonical_widget_window(kind, limits, &metric_ids, raw_window),
         )
     };
     Some(WidgetMetric {
@@ -356,11 +356,14 @@ fn metric_snapshot(
 fn canonical_widget_window(
     provider: ProviderKind,
     limits: &RateLimits,
-    resolved_id: &str,
+    metric_ids: &[&str],
     raw_window: &LimitWindow,
 ) -> LimitWindow {
-    // A missing reserve can fall back to the session. Keep that session's own deadline.
-    if !is_luna_reserve_metric(provider, limits, resolved_id) {
+    if provider != ProviderKind::Codex
+        || !metric_ids
+            .iter()
+            .any(|id| is_luna_reserve_metric(provider, limits, id))
+    {
         return raw_window.clone();
     }
 

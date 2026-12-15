@@ -116,11 +116,12 @@ See spending per key and manage OpenRouter API keys from the popup's OpenRouter 
   a weather-button glance, progress rings, nested rings, dials, bars or level
   meters, with a pace mark on the graphics. Hover one for a flyout with every quota and its reset
   time. Click it to open the popup on Home or that provider's tab, at that end of the taskbar.
-  Enable **Show pace percentage** under **Content** to add a signed number beside each quota.
+  Enable **Show pace percentage** under **Content** to add a signed number beside each quota
+  and show pace on the hover card. If the taskbar gets crowded, you can still see pace on hover.
   By default, `72% +23%` means 72% remains and usage is 23 percentage points above an even pace.
   **Pace sign** lets you use + for a reserve instead. **Color pace indicator** adds a red mark for
-  a deficit or green for a reserve. Hover over the widget to see each quota's pace and reset time.
-  This option appears when **Show percentages** is on, except for dials, combined accounts and
+  a deficit or green for a reserve.
+  **Show pace percentage** appears when **Show percentages** is on, except for dials, combined accounts and
   OpenCode Go-only widgets. OpenCode Go reports the reset time but no window length for pace.
   With several accounts of one provider, **Combine all accounts** turns a widget into their
   total: each quota shows the average left and how many accounts still have some, and the

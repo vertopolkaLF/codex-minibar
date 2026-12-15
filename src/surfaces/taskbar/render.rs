@@ -2045,8 +2045,17 @@ impl Renderer {
                     y,
                     tone: Tone::Primary,
                 });
-                let x = CARD_PAD + inner - runs_width(&values);
-                Self::place_runs(values, x, y, line_height, &mut prims);
+                // Keep the quota top-aligned with the label even if their fonts differ.
+                let mut x = CARD_PAD + inner - runs_width(&values);
+                for (value, tone) in values {
+                    prims.push(Prim::Text {
+                        x,
+                        y,
+                        layout: value.layout,
+                        tone,
+                    });
+                    x += value.width + LABEL_GAP;
+                }
                 y += line_height + 6.0;
                 prims.push(Prim::Bar {
                     x: CARD_PAD,

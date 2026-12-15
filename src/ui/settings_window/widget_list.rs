@@ -334,8 +334,7 @@ fn sample_limits(kind: ProviderKind) -> RateLimits {
         let window = LimitWindow {
             used_percent: Some(SAMPLE_USED[(kind as usize * 2 + index) % SAMPLE_USED.len()]),
             resets_at,
-            // OpenCode Go reports the reset, but no window length for pace.
-            duration_minutes: (kind != ProviderKind::OpenCodeGo).then_some(300),
+            duration_minutes: Some(300),
         };
         match metric.source {
             MetricSource::Primary => limits.primary = window,
@@ -1337,13 +1336,8 @@ mod tests {
                 continue;
             }
             for metric in descriptor.default_tray_metrics {
-                let (id, _, window) =
-                    crate::providers::registry::resolve_metric(kind, samples, metric).unwrap();
-                assert_eq!(id, *metric);
-                if kind == ProviderKind::OpenCodeGo {
-                    assert!(window.resets_at.is_some());
-                    assert!(window.pace_tip(false, chrono::Utc::now()).is_none());
-                }
+                let resolved = crate::providers::registry::resolve_metric(kind, samples, metric);
+                assert_eq!(resolved.map(|(id, _, _)| id).as_deref(), Some(*metric));
             }
         }
     }

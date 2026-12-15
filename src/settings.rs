@@ -1784,6 +1784,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskbarWidget {
     #[serde(default = "new_taskbar_widget_id")]
@@ -1811,7 +1815,7 @@ pub struct TaskbarWidget {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_pace_percentage: bool,
     /// Draw a status-colored separator before the signed pace percentage.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub color_pace: bool,
     /// Use a plus sign for reserve instead of deficit. Only affects the text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
