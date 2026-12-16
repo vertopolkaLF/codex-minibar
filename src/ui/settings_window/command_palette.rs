@@ -68,9 +68,27 @@ impl SettingsWindow {
         let empty = Row::new("dock-empty", crate::i18n::tr("cmdpal-no-bands"))
             .description(k, crate::i18n::tr("cmdpal-no-bands-description"));
         rows.extend(
-            self.widget_list::<Dock>(k, cx, empty, |this, k, index, widget| {
-                Row::new(format!("dock-row-{}", widget.id), band_title(index))
+            self.widget_list::<Dock>(k, cx, empty, |this, k, cx, index, widget| {
+                let toggle = kit::toggle(
+                    k,
+                    format!("dock-enabled-{}", widget.id),
+                    widget.enabled,
+                    false,
+                    Self::h(cx, move |this, enabled: bool, _, cx| {
+                        this.update_widgets::<Dock>(cx, |widgets| {
+                            if let Some(widget) = widgets.get_mut(index) {
+                                widget.enabled = enabled;
+                            }
+                        });
+                    }),
+                );
+                let mut row = Row::new(format!("dock-row-{}", widget.id), band_title(index))
                     .icon(this.dock_band(k, widget))
+                    .trailing(toggle);
+                if !widget.enabled {
+                    row = row.description(k, crate::i18n::tr("off"));
+                }
+                row
             }),
         );
         let providers = widget_providers(&self.settings.instances, true);

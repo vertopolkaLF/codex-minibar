@@ -761,12 +761,18 @@ impl Bridge {
         for action in crate::surfaces::taskbar::take_actions() {
             match action {
                 crate::surfaces::taskbar::Action::Open {
+                    named_group,
                     provider,
                     anchor,
                     page,
                 } => {
                     use crate::settings::TaskbarClick;
                     let view = match (provider, page) {
+                        (Some(provider), TaskbarClick::Tab | TaskbarClick::Nearest)
+                            if named_group =>
+                        {
+                            PendingPopupView::Accounts(provider)
+                        }
                         (Some(provider), TaskbarClick::Nearest) => {
                             PendingPopupView::Nearest(provider)
                         }

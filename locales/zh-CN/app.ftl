@@ -2228,3 +2228,22 @@ automatic-activation-pool = 自动激活 · { $pool }
 quota-history = 额度历史
 quota-history-summary = 平均使用 { $average }% · { $total } 个周期中有 { $hits } 个用尽额度
 quota-history-summary-left = 平均剩余 { $average }% · { $total } 个周期中有 { $hits } 个用尽额度
+
+taskbar-hover = 小组件
+taskbar-hover-description = 选择在主页、提供商标签页以及鼠标悬停在任务栏小组件上时显示的卡片。
+
+account-group = 账号组
+group-overview = 概览
+account-group-hint = 合并此提供商下所选账号的额度。
+create-account-group = 创建组
+account-group-required = 请输入组名并选择至少一个可用账号。
+account-group-exists = 此提供商已有同名的组。
+disband-account-group = 解散组
+disband-account-group-confirm = 将移除组“{$name}”。全部 {$count} 个账号仍可单独使用，并保留各自的设置和使用记录。绑定到此组的组件将被停用。
+account-group-disbanded = 已解散组“{$name}”
+account-group-shared = 共享（默认）
+account-group-standalone = 独立
+show-group-on-home = 在主页显示组概览
+show-group-on-home-hint = 在主页标签中显示此组内所有账号的合并额度。
+show-account-individually-on-home = 在主页单独显示此账号
+show-account-individually-on-home-hint = 在主页中与组概览并列或替代组概览显示此账号的独立卡片。

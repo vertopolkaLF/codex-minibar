@@ -3126,3 +3126,22 @@ automatic-activation-pool = Otomatik etkinleştirme · { $pool }
 quota-history = Kota geçmişi
 quota-history-summary = Ortalama kullanım %{ $average } · { $total } dönemin { $hits } tanesinde sınıra ulaşıldı
 quota-history-summary-left = Ortalama kalan%{ $average } · { $total } dönemin { $hits } tanesinde sınıra ulaşıldı
+
+taskbar-hover = Widget
+taskbar-hover-description = Ana sayfada, sağlayıcı sekmesinde ve görev çubuğu widget’ının üzerine geldiğinizde gösterilecek kartları seçin.
+
+account-group = Hesap grubu
+group-overview = Genel bakış
+account-group-hint = Bu sağlayıcıdaki seçili hesapların limitlerini birleştirin.
+create-account-group = Grup oluştur
+account-group-required = Grup adını girin ve en az bir kullanılabilir hesap seçin.
+account-group-exists = Bu sağlayıcıda aynı adla bir grup zaten var.
+disband-account-group = Grubu dağıt
+disband-account-group-confirm = "{$name}" grubu kaldırılacak. {$count} hesabın tamamı ayarları ve kullanım geçmişiyle birlikte tek tek kullanılabilir kalacak. Bu gruba bağlı widget’lar devre dışı bırakılacak.
+account-group-disbanded = "{$name}" grubu dağıtıldı
+account-group-shared = Paylaşılan (varsayılan)
+account-group-standalone = Bağımsız
+show-group-on-home = Grup özetini Ana sayfada göster
+show-group-on-home-hint = Bu gruptaki tüm hesapların birleşik limitlerini Ana sekmede gösterir.
+show-account-individually-on-home = Bu hesabı Ana sayfada ayrı göster
+show-account-individually-on-home-hint = Grup özetinin yanında veya yerine bu hesap için Ana sayfada ayrı bir kart ekler.

@@ -363,7 +363,9 @@ impl SettingsWindow {
                 )
                 .child(header_cell(crate::i18n::tr("home"), 56.0))
                 .child(header_cell(crate::i18n::tr("tab"), 56.0))
-                .when(cfg!(windows), |row| row.child(header_cell(crate::i18n::tr("taskbar-hover"), 76.0))),
+                .when(cfg!(windows), |row| {
+                    row.child(header_cell(crate::i18n::tr("taskbar-hover"), 76.0))
+                }),
         );
         for brick_id in crate::providers::registry::settings_brick_ids(provider, &extra_ids) {
             let current = visibility.instance_visibility_for(instance_id.id(), &brick_id);
@@ -422,8 +424,12 @@ impl SettingsWindow {
                     Self::h(cx, move |this, checked: bool, _, cx| {
                         let brick = brick.clone();
                         this.edit(cx, move |settings| {
-                            settings.taskbar.hover_cards.entry(instance_id.id().to_owned())
-                                .or_default().insert(brick.clone(), checked);
+                            settings
+                                .taskbar
+                                .hover_cards
+                                .entry(instance_id.id().to_owned())
+                                .or_default()
+                                .insert(brick.clone(), checked);
                         })
                     }),
                 )
@@ -438,7 +444,9 @@ impl SettingsWindow {
                     .child(div().flex_1().text_size(px(14.0)).child(label))
                     .child(div().w(px(56.0)).flex().justify_center().child(home))
                     .child(div().w(px(56.0)).flex().justify_center().child(tab))
-                    .when_some(hover, |row, checkbox| row.child(div().w(px(76.0)).flex().justify_center().child(checkbox))),
+                    .when_some(hover, |row, checkbox| {
+                        row.child(div().w(px(76.0)).flex().justify_center().child(checkbox))
+                    }),
             );
         }
         let card_id = format!("popup-cards-{}", instance_id.id());

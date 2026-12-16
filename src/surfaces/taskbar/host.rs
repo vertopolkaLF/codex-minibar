@@ -293,6 +293,11 @@ unsafe extern "system" fn widget_proc(
             let point = point_from(lparam);
             with_host(Host::close_card);
             let target = with_host(|host| MenuTarget {
+                named_group: host.hit(point).is_some_and(|id| {
+                    host.slots
+                        .iter()
+                        .any(|slot| slot.view.id == id && slot.view.named_group)
+                }),
                 page: host.click_page(),
                 light: host.appearance.light,
                 edge: host.geometry.map_or(Edge::Bottom, |geometry| geometry.edge),
@@ -316,6 +321,7 @@ unsafe extern "system" fn widget_proc(
 
 /// What a right click landed on.
 struct MenuTarget {
+    named_group: bool,
     page: crate::settings::TaskbarClick,
     light: bool,
     edge: Edge,
@@ -380,6 +386,7 @@ fn context_menu(owner: HWND, target: MenuTarget) -> Option<Action> {
         let (id, provider) = target.widget.unzip();
         match command as usize {
             MENU_OPEN => Some(Action::Open {
+                named_group: target.named_group,
                 provider: provider.flatten(),
                 anchor: (cursor.x, cursor.y),
                 page: target.page,
@@ -1584,14 +1591,12 @@ impl Host {
             self.set_hover(over);
             return None;
         }
-        let provider = self
-            .slots
-            .iter()
-            .find(|slot| slot.view.id == pressed)
-            .and_then(|slot| slot.view.provider);
+        let view = &self.slots.iter().find(|slot| slot.view.id == pressed)?.view;
+        let provider = view.provider;
         let mut cursor = POINT { x: 0, y: 0 };
         unsafe { GetCursorPos(&mut cursor) };
         Some(Action::Open {
+            named_group: view.named_group,
             provider,
             anchor: (cursor.x, cursor.y),
             page: self.click_page(),

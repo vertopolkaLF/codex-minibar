@@ -3155,3 +3155,22 @@ automatic-activation-pool = Activation automatique · { $pool }
 quota-history = Historique des quotas
 quota-history-summary = Utilisation moyenne de { $average }% · Quota atteint sur { $hits } des { $total } périodes
 quota-history-summary-left = Solde moyen restant { $average }% · Quota atteint sur { $hits } des { $total } périodes
+
+taskbar-hover = Widget
+taskbar-hover-description = Choisissez les cartes de l’accueil, de l’onglet du fournisseur et de l’aperçu au survol du widget de la barre des tâches.
+
+account-group = Groupe de comptes
+group-overview = Aperçu
+account-group-hint = Cumulez les limites des comptes sélectionnés de ce fournisseur.
+create-account-group = Créer un groupe
+account-group-required = Saisissez un nom de groupe et sélectionnez au moins un compte disponible.
+account-group-exists = Ce fournisseur a déjà un groupe de ce nom.
+disband-account-group = Dissoudre le groupe
+disband-account-group-confirm = Le groupe « {$name} » sera supprimé. Les {$count} comptes resteront disponibles individuellement avec leurs paramètres et leur historique d’utilisation. Les widgets liés à ce groupe seront désactivés.
+account-group-disbanded = Groupe « {$name} » dissous
+account-group-shared = Partagé (par défaut)
+account-group-standalone = Séparé
+show-group-on-home = Afficher l’aperçu du groupe sur l’Accueil
+show-group-on-home-hint = Affiche les limites cumulées de tous les comptes de ce groupe sur l’onglet Accueil.
+show-account-individually-on-home = Afficher ce compte séparément sur l’Accueil
+show-account-individually-on-home-hint = Ajoute une carte individuelle pour ce compte sur l’Accueil en plus ou à la place de l’aperçu du groupe.

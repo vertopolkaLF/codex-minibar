@@ -153,7 +153,7 @@ impl SettingsWindow {
         let empty = Row::new("tray-empty", crate::i18n::tr("tray-icon"))
             .description(k, crate::i18n::tr("shows-the-app-icon"));
         rows.extend(
-            self.widget_list::<Tray>(k, cx, empty, |this, k, index, widget| {
+            self.widget_list::<Tray>(k, cx, empty, |this, k, _cx, index, widget| {
                 Row::new(
                     format!("tray-row-{}", widget.id),
                     widget_title(index, widget),

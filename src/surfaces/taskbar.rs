@@ -54,6 +54,7 @@ impl Config {
 pub enum Action {
     /// Toggle the popup, opened on the widget's provider.
     Open {
+        named_group: bool,
         provider: Option<ProviderId>,
         anchor: (i32, i32),
         page: crate::settings::TaskbarClick,

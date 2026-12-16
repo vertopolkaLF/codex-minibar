@@ -20,6 +20,7 @@ pub(crate) use home::donut_segments;
 mod backdrop;
 #[cfg(windows)]
 mod blur_effect;
+mod groups;
 mod root;
 pub(crate) mod theme;
 // In-app cards are Windows-only; Linux posts desktop notifications.

@@ -16,29 +16,43 @@ use crate::ui::gui::{
 
 const COMPACT_SEGMENT_HEIGHT: f32 = 28.0;
 
+pub(super) type ProfileSelectHandler = Rc<
+    dyn Fn(
+        &mut PopupRoot,
+        Option<crate::providers::instances::ProviderId>,
+        &mut Context<PopupRoot>,
+    ),
+>;
+
 impl PopupRoot {
     /// One row of the profile grid. Rows without the selected account have
-    /// no thumb; clicking a cell still selects its original stable member ID.
+    /// no thumb; clicking a cell still selects its original stable member ID
+    /// (or `None` for a named group's Overview).
     pub(super) fn profile_row_control(
         &mut self,
         key: u64,
-        members: Vec<crate::providers::instances::ProviderId>,
+        members: Vec<Option<crate::providers::instances::ProviderId>>,
         selected: Option<usize>,
-        driver: crate::providers::registry::ProviderKind,
+        on_select: ProfileSelectHandler,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = self.palette.clone();
         let labels = members
             .iter()
-            .map(|member| SharedString::from(member.display_name()))
+            .map(|member| {
+                SharedString::from(match member {
+                    Some(member) => member.display_name(),
+                    None => crate::i18n::tr("group-overview").to_owned(),
+                })
+            })
             .collect::<Vec<_>>();
         let tips = labels.iter().cloned().map(Some).collect();
         let segments = members
             .iter()
             .zip(labels)
             .map(|(member, label)| {
-                let badge = member.badge();
+                let badge = member.and_then(|member| member.badge());
                 Segment {
                     label_width: crate::ui::gui::measure_text(
                         window.text_system(),
@@ -76,8 +90,8 @@ impl PopupRoot {
             true,
             style,
             move |this, index, cx| {
-                if let Some(member) = members.get(index).copied() {
-                    this.select_group_member(driver, member, cx);
+                if let Some(&member) = members.get(index) {
+                    on_select(this, member, cx);
                 }
             },
             cx,

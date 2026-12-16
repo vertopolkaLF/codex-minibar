@@ -19,12 +19,28 @@ const CARD_EDGE_MARKER_HEIGHT: f32 = INTERVAL_TICK_HEIGHT + 2.0;
 /// Height of a sub-limit strip on a compact card's bottom edge.
 const OVERLAY_STRIP_HEIGHT: f32 = 3.0;
 
+/// Windows UI fonts (Segoe UI / Segoe UI Variable) include diacritic leading in
+/// DirectWrite's `ascent`, which puts the visual cap/x-height center slightly
+/// below the geometric center of GPUI's `line_height` box. A tiny relative lift
+/// aligns text optically with sibling icons and circular gauges without altering
+/// layout heights or line spacing.
+#[inline]
+fn optical_text_lift(size: f32) -> f32 {
+    if cfg!(windows) { size * 0.08 } else { 0.0 }
+}
+
 pub(crate) fn text(value: impl Into<SharedString>, size: f32, line: f32, color: Hsla) -> Div {
-    div()
+    let lift = optical_text_lift(size);
+    let el = div()
         .text_size(px(size))
         .line_height(px(line))
         .text_color(color)
-        .child(value.into())
+        .child(value.into());
+    if lift > 0.0 {
+        el.relative().top(px(-lift))
+    } else {
+        el
+    }
 }
 
 /// Odometer-style label. A digit that changed spins through every digit in
@@ -81,11 +97,12 @@ pub(crate) fn rolling_text(
     // Glyph `offset` steps away from its resting place. Steps are a bit
     // taller than the line and glyphs are gone by half a step, so only one
     // digit reads at a time instead of two half-faded neighbors.
+    let lift = optical_text_lift(size);
     let glyph = |ch: char, offset: f32| {
         glyphs(ch.to_string())
             .absolute()
             .left_0()
-            .top(px(offset * line * 1.2))
+            .top(px(offset * line * 1.2 - lift))
             .opacity((1.0 - offset.abs() * 1.8).clamp(0.0, 1.0))
     };
     let travel = if frame.rising { 1.0 } else { -1.0 };
@@ -108,7 +125,8 @@ pub(crate) fn rolling_text(
             .h(px(line));
         if before == after {
             if let Some(ch) = after {
-                label = label.child(slot.child(glyphs(ch.to_string()).absolute().left_0()));
+                label = label
+                    .child(slot.child(glyphs(ch.to_string()).absolute().left_0().top(px(-lift))));
             }
             continue;
         }

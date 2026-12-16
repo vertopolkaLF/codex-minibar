@@ -1462,7 +1462,7 @@ enabled = false
         assert!(!codex.enabled && !codex.auto_activation);
         assert_eq!(codex.name, "Codex");
         assert!(!settings.instance_by_id("cursor").unwrap().usage_stats);
-        assert_eq!(settings.popup_tab_mode, PopupTabMode::Separate);
+        assert_eq!(settings.popup_tab_mode, PopupTabMode::GroupedSwitcher);
         assert_eq!(
             settings
                 .popup_home_order

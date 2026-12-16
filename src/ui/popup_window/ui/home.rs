@@ -164,6 +164,16 @@ impl PopupRoot {
             let is_first = placed[column] == 0;
             let section = if widget.is_total_spend() {
                 Some(self.render_total_spend(is_first, can_reorder, window, cx))
+            } else if let Some(anchor) = model::home_widget_group_anchor(&ui, &widget) {
+                Some(self.group_overview(
+                    anchor,
+                    Some(widget.clone()),
+                    is_first,
+                    can_reorder,
+                    PopupSurface::HomeTab,
+                    window,
+                    cx,
+                ))
             } else {
                 model::home_widget_provider(&ui, &widget).map(|provider| {
                     let options = self.card_options(

@@ -3148,3 +3148,22 @@ automatic-activation-pool = Automatische Aktivierung · { $pool }
 quota-history = Limitverlauf
 quota-history-summary = Ø Verbrauch { $average }% · Limit in { $hits } von { $total } Zeiträumen erreicht
 quota-history-summary-left = Ø Rest { $average }% · Limit in { $hits } von { $total } Zeiträumen erreicht
+
+taskbar-hover = Widget
+taskbar-hover-description = Karten für die Startseite, den Anbieter-Tab und die Vorschau beim Zeigen auf das Taskleisten-Widget auswählen.
+
+account-group = Kontogruppe
+group-overview = Übersicht
+account-group-hint = Limits ausgewählter Konten dieses Anbieters zusammenfassen.
+create-account-group = Gruppe erstellen
+account-group-required = Gib einen Gruppennamen ein und wähle mindestens ein verfügbares Konto.
+account-group-exists = Bei diesem Anbieter gibt es bereits eine Gruppe mit diesem Namen.
+disband-account-group = Gruppe auflösen
+disband-account-group-confirm = Die Gruppe „{$name}“ wird entfernt. Alle {$count} Konten bleiben einzeln mit ihren Einstellungen und ihrem Nutzungsverlauf verfügbar. Mit dieser Gruppe verknüpfte Widgets werden deaktiviert.
+account-group-disbanded = Gruppe „{$name}“ aufgelöst
+account-group-shared = Gemeinsam (Standard)
+account-group-standalone = Einzeln
+show-group-on-home = Gruppenübersicht auf Start anzeigen
+show-group-on-home-hint = Zeigt zusammengefasste Limits aller Konten dieser Gruppe auf der Start-Registerkarte an.
+show-account-individually-on-home = Dieses Konto separat auf Start anzeigen
+show-account-individually-on-home-hint = Fügt auf Start zusätzlich oder statt der Gruppenübersicht eine eigene Karte für dieses Konto hinzu.

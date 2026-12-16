@@ -550,10 +550,10 @@ impl SettingsWindow {
     /// its menu, chevron and click to edit are added here.
     pub(super) fn widget_list<L: WidgetList>(
         &mut self,
-        k: &Kit,
+        k: &mut Kit,
         cx: &mut Context<Self>,
         empty: Row,
-        mut row: impl FnMut(&mut Self, &Kit, usize, &L::Widget) -> Row,
+        mut row: impl FnMut(&mut Self, &mut Kit, &mut Context<Self>, usize, &L::Widget) -> Row,
     ) -> Vec<AnyElement> {
         let mut out = Vec::new();
         if L::editor(self).removed.is_some() {
@@ -594,7 +594,7 @@ impl SettingsWindow {
                     this.open_widget::<L>(open_id.clone(), cx)
                 });
                 let menu = self.widget_menu::<L>(k, index, count, &id, cx);
-                let row = row(self, k, index, widget)
+                let row = row(self, k, cx, index, widget)
                     .trailing(menu)
                     .trailing(
                         crate::ui::gui::mark::icon("caret-right", 12.0, k.theme.text_secondary)

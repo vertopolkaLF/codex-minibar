@@ -1937,15 +1937,20 @@ impl Renderer {
                     tone: Self::value_tone(row),
                 });
                 y += line_height + 6.0;
-                prims.push(Prim::Bar {
-                    x: CARD_PAD,
-                    y: y + BAR_THICKNESS / 2.0,
-                    width: inner,
-                    row: bar,
-                    color: row.color,
-                    pace: row.pace,
-                });
-                bar += 1;
+                let count = row.segments.len().max(1);
+                let gap = 4.0_f32.min(inner / (2. * count as f32));
+                let width = (inner + gap) / count as f32 - gap;
+                for i in 0..count {
+                    prims.push(Prim::Bar {
+                        x: CARD_PAD + (width + gap) * i as f32,
+                        y: y + BAR_THICKNESS / 2.0,
+                        width,
+                        row: bar,
+                        color: row.segments.get(i).map_or(row.color, |s| s.1),
+                        pace: row.pace,
+                    });
+                    bar += 1;
+                }
                 y += BAR_THICKNESS + 6.0;
                 // A combined quota explains itself (accounts with quota, the
                 // next one back) where others write their reset time.
@@ -1983,11 +1988,22 @@ impl Renderer {
                     y += height;
                 }
             }
-            if let Some(today) = &section.today {
+            let today = section
+                .today
+                .as_deref()
+                .map(|value| (crate::i18n::tr("today"), value));
+            for (name, text) in section
+                .details
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .chain(today)
+            {
                 y += 12.0;
-                let label = self.line(crate::i18n::tr("today"), 12.0, Weight::Regular)?;
-                let value = self.line(today, 12.0, Weight::Semibold)?;
-                let height = label.height.max(value.height);
+                let label = self.wrapped(name, 12.0, Weight::Regular, inner)?;
+                let value = self.wrapped(text, 12.0, Weight::Semibold, inner)?;
+                let stacked = label.width + value.width + 8.0 > inner;
+                let offset = if stacked { label.height } else { 0.0 };
+                let height = label.height.max(offset + value.height);
                 prims.push(Prim::Text {
                     layout: label.layout,
                     x: CARD_PAD,
@@ -1995,8 +2011,12 @@ impl Renderer {
                     tone: Tone::Primary,
                 });
                 prims.push(Prim::Text {
-                    x: CARD_PAD + inner - value.width,
-                    y,
+                    x: if stacked {
+                        CARD_PAD
+                    } else {
+                        CARD_PAD + inner - value.width
+                    },
+                    y: y + offset,
                     layout: value.layout,
                     tone: Tone::Primary,
                 });
@@ -2038,7 +2058,12 @@ impl Renderer {
         let progress = view
             .card
             .iter()
-            .flat_map(|section| section.rows.iter().map(|row| row.progress))
+            .flat_map(|section| &section.rows)
+            .flat_map(|row| {
+                std::iter::once(row.progress)
+                    .take(usize::from(row.segments.is_empty()))
+                    .chain(row.segments.iter().map(|s| Some(s.0)))
+            })
             .collect::<Vec<_>>();
         let bounds = RECT {
             left: 0,

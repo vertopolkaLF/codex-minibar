@@ -3150,3 +3150,19 @@ quota-history-summary-left = Average remaining { $average }% · Limit reached in
 
 taskbar-hover = Widget
 taskbar-hover-description = Choose cards for Home, the provider tab and the preview when hovering over a taskbar widget.
+
+account-group = Account group
+group-overview = Overview
+account-group-hint = Combine limits for selected accounts of this provider.
+create-account-group = Create group
+account-group-required = Enter a group name and select at least one available account.
+account-group-exists = This provider already has a group with that name.
+disband-account-group = Disband group
+disband-account-group-confirm = Group "{$name}" will be removed. All {$count} accounts will remain available individually, keeping their settings and usage history. Widgets linked to this group will be disabled.
+account-group-disbanded = Group "{$name}" disbanded
+account-group-shared = Shared (default)
+account-group-standalone = Standalone
+show-group-on-home = Show group overview on Home
+show-group-on-home-hint = Displays combined limits for all accounts in this group on the Home tab.
+show-account-individually-on-home = Show this account separately on Home
+show-account-individually-on-home-hint = Adds an individual card for this account on Home alongside or instead of the group overview.

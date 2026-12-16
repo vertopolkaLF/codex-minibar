@@ -631,9 +631,9 @@ impl GameMode {
 #[serde(rename_all = "snake_case")]
 pub enum PopupTabMode {
     /// One tab per instance.
-    #[default]
     Separate,
-    /// One tab per driver with an account switcher.
+    /// One tab per driver with an account switcher and overview.
+    #[default]
     GroupedSwitcher,
     /// One tab per driver with every account stacked.
     GroupedStacked,
@@ -1298,6 +1298,26 @@ impl HomeWidgetId {
         Self(provider.id().into())
     }
 
+    pub fn group(driver: ProviderKind, group_name: Option<&str>) -> Self {
+        match group_name.map(str::trim).filter(|name| !name.is_empty()) {
+            Some(name) => Self(format!("group:{}:{name}", driver.id())),
+            None => Self(format!("group:{}", driver.id())),
+        }
+    }
+
+    pub fn parse_group(&self) -> Option<(ProviderKind, Option<&str>)> {
+        let rest = self.0.strip_prefix("group:")?;
+        let (driver_id, name) = match rest.split_once(':') {
+            Some((driver_id, name)) if !name.is_empty() => (driver_id, Some(name)),
+            Some((driver_id, _)) => (driver_id, None),
+            None => (rest, None),
+        };
+        let driver = ProviderKind::ALL
+            .into_iter()
+            .find(|kind| kind.id() == driver_id)?;
+        Some((driver, name))
+    }
+
     pub fn is_total_spend(&self) -> bool {
         self.0 == Self::TOTAL_SPEND
     }
@@ -1788,6 +1808,8 @@ fn default_true() -> bool {
 pub struct TaskbarWidget {
     #[serde(default = "new_taskbar_widget_id")]
     pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default)]
     pub style: TaskbarWidgetStyle,
     #[serde(default)]
@@ -1811,6 +1833,9 @@ pub struct TaskbarWidget {
     /// each quota shows the average left and how many accounts have some.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub all_accounts: bool,
+    /// Explicit group source, scoped to the driver even if indicators change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_group: Option<(ProviderKind, String)>,
 }
 
 impl TaskbarWidget {
@@ -1820,6 +1845,7 @@ impl TaskbarWidget {
         let style = TaskbarWidgetStyle::Glance;
         Self {
             id: new_taskbar_widget_id(),
+            enabled: true,
             style,
             indicators: descriptor
                 .default_tray_metrics
@@ -1833,6 +1859,7 @@ impl TaskbarWidget {
             reset: TaskbarResetDisplay::Countdown,
             show_pace: true,
             all_accounts: false,
+            account_group: None,
         }
     }
 
@@ -1855,11 +1882,47 @@ impl TaskbarWidget {
             .is_some_and(|first| kinds.all(|kind| kind == first))
     }
 
-    /// Whether the widget combines every account of its provider. A widget
-    /// that mixes providers reads each indicator's own instance even with
-    /// `all_accounts` on, so no row reads another provider's accounts.
+    /// Whether the widget combines accounts of its provider (default shared
+    /// group, named group, or legacy all-accounts mode).
     pub fn combines_accounts(&self) -> bool {
-        self.all_accounts && self.single_provider()
+        (self.all_accounts || self.uses_group()) && self.single_provider()
+    }
+
+    /// Whether the widget targets the driver's default shared group (excluding
+    /// standalone and named-group accounts).
+    pub fn uses_default_group(&self) -> bool {
+        self.account_group.as_ref().is_some_and(|(driver, name)| {
+            name.is_empty()
+                && self.provider().is_some_and(|p| p.kind() == *driver)
+                && self.single_provider()
+        })
+    }
+
+    /// Whether the widget targets either the default shared group or a named group.
+    pub fn uses_group(&self) -> bool {
+        self.group_name().is_some() || self.uses_default_group()
+    }
+
+    pub fn group_name(&self) -> Option<&str> {
+        let (driver, name) = self.account_group.as_ref()?;
+        (!name.is_empty() && *driver == self.provider()?.kind() && self.single_provider())
+            .then_some(name.as_str())
+    }
+
+    pub fn includes_account(&self, provider: ProviderId) -> bool {
+        if !self
+            .provider()
+            .is_some_and(|first| first.kind() == provider.kind())
+        {
+            return false;
+        }
+        if self.uses_default_group() {
+            !provider.is_standalone() && provider.account_group().is_none()
+        } else if let Some(name) = self.group_name() {
+            provider.account_group().as_deref() == Some(name)
+        } else {
+            true
+        }
     }
 
     /// The instance a click opens: the first indicator's.
@@ -1868,11 +1931,22 @@ impl TaskbarWidget {
     }
 
     pub fn is_visible_for(&self, instances: &[ProviderInstance]) -> bool {
+        if !self.enabled {
+            return false;
+        }
         if self.combines_accounts() {
             let kind = self.provider().map(ProviderId::kind);
-            return instances
-                .iter()
-                .any(|instance| instance.enabled && Some(instance.driver) == kind);
+            return instances.iter().any(|instance| {
+                instance.enabled
+                    && Some(instance.driver) == kind
+                    && if self.uses_default_group() {
+                        !instance.is_standalone() && instance.group_name().is_none()
+                    } else if let Some(name) = self.group_name() {
+                        instance.group_name() == Some(name)
+                    } else {
+                        true
+                    }
+            });
         }
         self.indicators.iter().any(|indicator| {
             instances
@@ -1964,11 +2038,16 @@ pub struct TaskbarSettings {
 
 impl TaskbarSettings {
     pub fn shows_card(&self, provider: ProviderId, brick: &str) -> bool {
-        use crate::providers::registry as registry;
-        self.hover_cards.get(provider.id()).and_then(|cards| cards.get(brick)).copied()
-            .unwrap_or_else(|| registry::metric(provider.kind(), brick).is_some()
-                || brick.contains(".additional.")
-                || brick == registry::usage_brick_id(provider.kind()))
+        use crate::providers::registry;
+        self.hover_cards
+            .get(provider.id())
+            .and_then(|cards| cards.get(brick))
+            .copied()
+            .unwrap_or_else(|| {
+                registry::metric(provider.kind(), brick).is_some()
+                    || brick.contains(".additional.")
+                    || brick == registry::usage_brick_id(provider.kind())
+            })
     }
 
     pub fn normalize(&mut self) -> bool {
@@ -2214,6 +2293,10 @@ pub struct Settings {
     pub popup_two_columns: bool,
     /// Independent Home positions; missing entries follow instance order.
     pub popup_home_order: Vec<HomeWidgetId>,
+    /// Per-group Home visibility overrides keyed by `HomeWidgetId::group(...)`.
+    /// Defaults to `true` when absent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_show_on_home: BTreeMap<String, bool>,
     /// Home widgets in the right column. None balances visible widgets
     /// automatically until the first user move.
     pub popup_home_right_column: Option<Vec<HomeWidgetId>>,
@@ -2332,6 +2415,7 @@ impl Default for Settings {
             grouped_tab_selection: BTreeMap::new(),
             popup_two_columns: false,
             popup_home_order: Vec::new(),
+            group_show_on_home: BTreeMap::new(),
             popup_home_right_column: None,
             popup_home_card_layouts: BTreeMap::new(),
             use_colored_provider_icons: true,
@@ -2781,7 +2865,9 @@ impl Settings {
         let ids: Vec<&str> = self.instances.iter().map(|i| i.id.as_str()).collect();
         let retained = self.popup_visibility.retain_instances(&ids);
         let before = self.taskbar.hover_cards.len();
-        self.taskbar.hover_cards.retain(|id, _| ids.contains(&id.as_str()));
+        self.taskbar
+            .hover_cards
+            .retain(|id, _| ids.contains(&id.as_str()));
         self.popup_visibility.normalize() | retained | (before != self.taskbar.hover_cards.len())
     }
 
@@ -2811,6 +2897,31 @@ impl Settings {
             .filter(|instance| instance.enabled)
             .map(ProviderInstance::provider_id)
             .collect()
+    }
+
+    /// Whether the combined overview of `(driver, group_name)` is shown on Home.
+    /// Defaults to `true` when not explicitly overridden.
+    pub fn shows_group_on_home(&self, driver: ProviderKind, group_name: Option<&str>) -> bool {
+        let key = HomeWidgetId::group(driver, group_name);
+        self.group_show_on_home
+            .get(key.id())
+            .copied()
+            .unwrap_or(true)
+    }
+
+    /// Sets whether the combined overview of `(driver, group_name)` is shown on Home.
+    pub fn set_group_show_on_home(
+        &mut self,
+        driver: ProviderKind,
+        group_name: Option<&str>,
+        show: bool,
+    ) {
+        let key = HomeWidgetId::group(driver, group_name);
+        if show {
+            self.group_show_on_home.remove(key.id());
+        } else {
+            self.group_show_on_home.insert(key.0, false);
+        }
     }
 
     pub fn instance(&self, provider: ProviderId) -> Option<&ProviderInstance> {

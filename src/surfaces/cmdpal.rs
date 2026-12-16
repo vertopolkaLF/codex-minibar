@@ -640,11 +640,13 @@ mod tests {
             reset: reset.map(str::to_owned),
             accounts: None,
             notes: Vec::new(),
+            segments: Vec::new(),
         }
     }
 
     fn view(rows: Vec<Row>, labels: bool, values: bool) -> WidgetView {
         WidgetView {
+            named_group: false,
             id: "dock".into(),
             style: TaskbarWidgetStyle::Glance,
             icon: None,

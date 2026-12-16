@@ -414,8 +414,10 @@ pub(crate) struct PopupRoot {
     pub(super) profile_fade_started: Option<Instant>,
     profile_height: f32,
     profile_scroll: gpui::ScrollHandle,
-    profile_members: Vec<ProviderId>,
-    profile_selected: Option<ProviderId>,
+    pub(super) account_selection: HashMap<ProviderId, ProviderId>,
+    pub(super) expanded_quotas: HashSet<String>,
+    profile_members: Vec<Option<ProviderId>>,
+    profile_selected: Option<Option<ProviderId>>,
     /// Account bars per page, kept while they collapse after clearing.
     pub(super) account_bars: HashMap<(PopupView, ProviderId), AccountBar>,
     /// Body items that grow in and out, with how present each one is.
@@ -568,6 +570,8 @@ impl PopupRoot {
             profile_fade_started: None,
             profile_height: 0.0,
             profile_scroll: gpui::ScrollHandle::new(),
+            account_selection: HashMap::new(),
+            expanded_quotas: HashSet::new(),
             profile_members: Vec::new(),
             profile_selected: None,
             account_bars: HashMap::new(),
@@ -714,10 +718,17 @@ impl PopupRoot {
     /// that instance selected in the switcher.
     pub(crate) fn select_view(&mut self, view: PopupView, cx: &mut Context<Self>) {
         let view = match view {
+            PopupView::Accounts(anchor) => {
+                self.account_selection.remove(&anchor);
+                view
+            }
             PopupView::Provider(provider) => {
                 let Some(tab) = model::tab_for_provider(&self.ui, provider) else {
                     return;
                 };
+                if let PopupView::Accounts(anchor) = tab {
+                    self.account_selection.insert(anchor, provider);
+                }
                 if let PopupView::Group(driver) = tab {
                     self.select_group_member(driver, provider, cx);
                 }
@@ -734,6 +745,9 @@ impl PopupRoot {
     /// to it.
     fn provider_view(&mut self, provider: ProviderId, cx: &mut Context<Self>) -> Option<PopupView> {
         let tab = model::tab_for_provider(&self.ui, provider)?;
+        if let PopupView::Accounts(anchor) = tab {
+            self.account_selection.insert(anchor, provider);
+        }
         if let PopupView::Group(driver) = tab {
             self.select_group_member(driver, provider, cx);
         }
@@ -1022,6 +1036,10 @@ impl PopupRoot {
     fn open_requested_view(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = take_popup_view_request() {
             let view = match view {
+                PendingPopupView::Accounts(id) => {
+                    self.account_selection.remove(&id);
+                    Some(PopupView::Accounts(id))
+                }
                 PendingPopupView::Home => Some(PopupView::Home),
                 PendingPopupView::Provider(provider) => self.provider_view(provider, cx),
                 PendingPopupView::Nearest(provider) => self.nearest_view(provider, cx),
@@ -1523,10 +1541,14 @@ impl PopupRoot {
         crate::ui::popup::bottom_bar_size().footer_height_dip() as f32
     }
 
-    /// The instance switcher shows on a grouped tab in switcher mode.
+    /// The instance switcher shows on a grouped tab in switcher mode, or on a
+    /// named account group tab (Overview + each member).
     pub(super) fn show_profile_strip(&self) -> bool {
-        matches!(self.pager.current, PopupView::Group(_))
-            && self.ui.settings.popup_tab_mode == PopupTabMode::GroupedSwitcher
+        match self.pager.current {
+            PopupView::Group(_) => self.ui.settings.popup_tab_mode == PopupTabMode::GroupedSwitcher,
+            PopupView::Accounts(_) => true,
+            _ => false,
+        }
     }
 
     pub(super) fn chrome_height(&self) -> f32 {
@@ -1534,15 +1556,18 @@ impl PopupRoot {
     }
 
     fn target_profile_strip_height(&self) -> f32 {
-        let PopupView::Group(driver) = self.pager.current else {
-            return 0.0;
-        };
         if !self.show_profile_strip() {
             return 0.0;
         }
+        let count = match self.pager.current {
+            PopupView::Group(driver) => self.ui.enabled_instances_of(driver).len(),
+            PopupView::Accounts(anchor) => {
+                1 + tab_members(&self.ui.settings.instances, PopupView::Accounts(anchor)).len()
+            }
+            _ => return 0.0,
+        };
         // Keep the account page usable; large grids scroll within the strip.
-        profile_grid_height(self.ui.enabled_instances_of(driver).len())
-            .min((self.host.max_height() * 0.5).max(profile_grid_height(1)))
+        profile_grid_height(count).min((self.host.max_height() * 0.5).max(profile_grid_height(1)))
     }
 
     fn target_height(&self, view: PopupView) -> f32 {
@@ -2240,6 +2265,11 @@ impl Render for PopupRoot {
         // Switcher changes with a different card layout fade the page in so
         // the remeasured height is not seen as cards jumping.
         let profile_layout = match self.pager.current {
+            PopupView::Accounts(anchor) => format!(
+                "{}:{:?}",
+                anchor.id(),
+                self.page_provider(self.pager.current)
+            ),
             PopupView::Group(driver) if self.show_profile_strip() => {
                 model::selected_group_member(&ui, driver).map_or_else(String::new, |member| {
                     format!(
@@ -2834,6 +2864,11 @@ impl PopupRoot {
     /// switcher's selection on a grouped tab. Stacked groups have none.
     pub(super) fn page_provider(&self, view: PopupView) -> Option<ProviderId> {
         match view {
+            PopupView::Accounts(anchor) => self
+                .account_selection
+                .get(&anchor)
+                .copied()
+                .filter(|id| tab_members(&self.ui.settings.instances, view).contains(id)),
             PopupView::Provider(provider) => Some(provider),
             PopupView::Group(driver)
                 if self.ui.settings.popup_tab_mode == PopupTabMode::GroupedSwitcher =>
@@ -3000,6 +3035,20 @@ impl PopupRoot {
         let forced_resets = Rc::clone(&self.forced_resets);
         let provider_statuses = Rc::clone(&self.provider_statuses);
         let mut sections = Vec::with_capacity(members.len());
+        if let PopupView::Accounts(anchor) = view
+            && self.page_provider(view).is_none()
+        {
+            sections.push(self.group_overview(
+                anchor,
+                None,
+                true,
+                false,
+                PopupSurface::ProviderTab,
+                window,
+                cx,
+            ));
+            return sections;
+        }
         for (index, provider) in members.into_iter().enumerate() {
             // A stacked page has no page-wide bar for one instance; each
             // section's heading carries its own error marker.
@@ -3061,13 +3110,49 @@ impl PopupRoot {
         }
     }
 
-    /// Instance switcher pinned above the footer for a grouped tab.
+    /// Instance switcher pinned beside the footer for a grouped or named-group tab.
     fn render_profile_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let PopupView::Group(driver) = self.pager.current else {
-            return div();
+        let (scope, members, selected_id, on_select): (
+            String,
+            Vec<Option<ProviderId>>,
+            Option<Option<ProviderId>>,
+            super::controls::ProfileSelectHandler,
+        ) = match self.pager.current {
+            PopupView::Group(driver) => (
+                driver.id().to_owned(),
+                self.ui
+                    .enabled_instances_of(driver)
+                    .into_iter()
+                    .map(Some)
+                    .collect(),
+                model::selected_group_member(&self.ui, driver).map(Some),
+                Rc::new(move |this: &mut Self, choice, cx| {
+                    if let Some(member) = choice {
+                        this.select_group_member(driver, member, cx);
+                    }
+                }),
+            ),
+            PopupView::Accounts(anchor) => {
+                let view = PopupView::Accounts(anchor);
+                let accounts = tab_members(&self.ui.settings.instances, view);
+                (
+                    view.key(),
+                    std::iter::once(None)
+                        .chain(accounts.into_iter().map(Some))
+                        .collect(),
+                    Some(self.page_provider(view)),
+                    Rc::new(move |this: &mut Self, choice, cx| {
+                        if let Some(member) = choice {
+                            this.account_selection.insert(anchor, member);
+                        } else {
+                            this.account_selection.remove(&anchor);
+                        }
+                        cx.notify();
+                    }),
+                )
+            }
+            _ => return div(),
         };
-        let members = self.ui.enabled_instances_of(driver);
-        let selected_id = model::selected_group_member(&self.ui, driver);
         let membership_changed = self.profile_members != members;
         if membership_changed {
             self.profile_members = members.clone();
@@ -3094,10 +3179,19 @@ impl PopupRoot {
         for (row, selected) in profile_rows(&members, selected_id) {
             let key = fx::key((
                 "profiles",
-                driver.id(),
-                row.iter().map(|member| member.id()).collect::<Vec<_>>(),
+                scope.as_str(),
+                row.iter()
+                    .map(|member| member.map(|id| id.id()))
+                    .collect::<Vec<_>>(),
             ));
-            grid = grid.child(self.profile_row_control(key, row, selected, driver, window, cx));
+            grid = grid.child(self.profile_row_control(
+                key,
+                row,
+                selected,
+                Rc::clone(&on_select),
+                window,
+                cx,
+            ));
         }
         // The tight edge faces the footer, above or below the strip.
         let (pad_top, pad_bottom) = if self.host.placement.top {

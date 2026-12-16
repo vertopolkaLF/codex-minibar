@@ -17,7 +17,8 @@ limits, not an execution environment, so it does not have to be a folder.
 | OpenCode Zen | yes | API key |
 | OpenCode Go | yes | API key (several keys per instance, see [`opencode-go-keys.md`](opencode-go-keys.md)) |
 | OpenRouter | yes | API keys (former OpenRouter accounts) |
-| Cursor, Grok, Kiro, Antigravity | no (one instance) | none added |
+| Antigravity | yes | account configuration folder |
+| Cursor, Grok, Kiro | no (one instance) | none added |
 
 `provider_registry` gains `supports_multiple_instances`. Single-instance
 drivers use the same instance model; they simply cannot be added twice.
@@ -109,7 +110,7 @@ shows nothing extra. Losing a capability at runtime never resets a toggle.
 
 ## Popup
 
-One setting with three values:
+For drivers without named account groups, the tab setting has three values:
 
 - **Separate tabs** (default): one tab per instance.
 - **Grouped, switcher**: one tab per driver, segmented account switcher with
@@ -121,6 +122,34 @@ Grouped tabs use the driver icon without a badge. A driver with one enabled
 instance is unaffected by grouping. Home always shows one card per instance
 with independent order and column, regardless of the tab mode. The tab strip
 key is built from the enabled instance set (plus tint mode and theme).
+
+### Account groups (default shared, standalone, and named)
+
+By default, accounts of the same driver belong to that driver's **Shared**
+group. As soon as 2+ enabled accounts are in the shared group (and the popup tab
+mode is the default `GroupedSwitcher`), they automatically appear in one tab
+with the pinned bottom switcher (`Overview | Account 1 | Account 2`). A single
+enabled account renders normally without an Overview or switcher.
+
+In an instance's General section, the **Account group** picker offers:
+- **Shared (default)**: combines with other shared accounts of the same driver.
+- **Standalone**: keeps this account in its own separate tab and excludes it
+  from the shared group.
+- **Named groups**: choose **Create group** to group specific accounts under a
+  custom name (e.g., `Work`). Use **Edit** to rename the group, change its
+  membership, or **Disband group** (with confirmation). Disbanding keeps every
+  account and its settings/history intact, returns them to Shared, and disables
+  widgets bound to that named group instead of silently switching their source.
+
+Home treats each multi-account group overview (`HomeWidgetId::group(...)`, on
+by default) and each individual account (`show_individually_on_home`, off by
+default while grouped) as independent Home widgets that can be toggled and
+reordered separately. The overview sums remaining percentages for each visible
+quota, merges quota history series, and sums usage statistics across members.
+
+In the Windows taskbar widget editor, choose **Shared (default)** or any named
+account group for indicators from a single driver. Existing **Combine all
+accounts** widgets retain their original driver-wide averaging until switched.
 
 ## Settings window
 

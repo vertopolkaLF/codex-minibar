@@ -45,6 +45,7 @@ use navigation::*;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PendingPopupView {
+    Accounts(ProviderId),
     Home,
     Provider(ProviderId),
     /// Home when it shows the instance, otherwise the tab that does.
@@ -156,6 +157,7 @@ pub(crate) fn request_view(view: PendingPopupView) {
     if popup::is_open() {
         // An open popup switches pages right away, with its usual slide.
         send_command(match view {
+            PendingPopupView::Accounts(id) => PopupCommand::SelectView(PopupView::Accounts(id)),
             PendingPopupView::Home => PopupCommand::SelectView(PopupView::Home),
             PendingPopupView::Provider(provider) => {
                 PopupCommand::SelectView(PopupView::Provider(provider))

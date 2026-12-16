@@ -425,7 +425,7 @@ impl SettingsWindow {
                 }
             }),
         );
-        let rows = vec![
+        let mut rows = vec![
             Row::new("provider-name", crate::i18n::tr("display-name"))
                 .description(
                     k,
@@ -450,7 +450,48 @@ impl SettingsWindow {
                 )
                 .detail(div().pt(px(12.0)).child(badge_color).into_any_element())
                 .render(k),
-            kit::toggle_row(
+        ];
+        let in_multi_group = !instance.is_standalone()
+            && self
+                .settings
+                .instances
+                .iter()
+                .filter(|other| other.enabled && instance.same_group(other))
+                .count()
+                >= 2;
+        if in_multi_group {
+            let driver = instance.driver;
+            let group_name = instance.group_name().map(str::to_owned);
+            let group_shown = self
+                .settings
+                .shows_group_on_home(driver, group_name.as_deref());
+            rows.push(kit::toggle_row(
+                k,
+                format!("provider-{}-group-home", provider.id()),
+                crate::i18n::tr("show-group-on-home"),
+                Some(crate::i18n::tr("show-group-on-home-hint").into()),
+                group_shown,
+                Self::h(cx, move |this, value: bool, _, cx| {
+                    let group_name = group_name.clone();
+                    this.edit(cx, move |settings| {
+                        settings.set_group_show_on_home(driver, group_name.as_deref(), value);
+                    });
+                }),
+            ));
+            rows.push(kit::toggle_row(
+                k,
+                format!("provider-{}-individual-home", provider.id()),
+                crate::i18n::tr("show-account-individually-on-home"),
+                Some(crate::i18n::tr("show-account-individually-on-home-hint").into()),
+                instance.show_individually_on_home,
+                Self::h(cx, move |this, value: bool, _, cx| {
+                    this.edit_instance(cx, provider, move |instance| {
+                        instance.show_individually_on_home = value;
+                    })
+                }),
+            ));
+        } else {
+            rows.push(kit::toggle_row(
                 k,
                 format!("provider-{}-home", provider.id()),
                 crate::i18n::tr("show-on-home"),
@@ -462,12 +503,86 @@ impl SettingsWindow {
                 Self::h(cx, move |this, value: bool, _, cx| {
                     this.edit_instance(cx, provider, move |instance| instance.show_on_home = value)
                 }),
-            ),
-        ];
+            ));
+        }
+        if crate::providers::registry::descriptor(instance.driver).supports_multiple_instances {
+            rows.insert(1, self.account_group_row(instance, k, cx));
+        }
         vec![
             kit::section_heading(k, crate::i18n::tr("general")),
             kit::card(k, rows),
         ]
+    }
+
+    fn account_group_row(
+        &self,
+        instance: &ProviderInstance,
+        k: &mut Kit,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let provider = instance.provider_id();
+        let mut names = self
+            .settings
+            .instances
+            .iter()
+            .filter(|candidate| candidate.driver == instance.driver)
+            .filter_map(|candidate| candidate.group_name().map(str::to_owned))
+            .collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        let selected = match instance.group_kind() {
+            crate::providers::instances::AccountGroupKind::Shared => 0,
+            crate::providers::instances::AccountGroupKind::Standalone => 1,
+            crate::providers::instances::AccountGroupKind::Named(name) => names
+                .iter()
+                .position(|candidate| candidate == name)
+                .map_or(0, |i| i + 2),
+        };
+        let labels = [
+            crate::i18n::tr("account-group-shared").into(),
+            crate::i18n::tr("account-group-standalone").into(),
+        ]
+        .into_iter()
+        .chain(names.iter().cloned().map(Into::into))
+        .collect();
+        let row = Row::new("account-group", crate::i18n::tr("account-group"))
+            .description(k, crate::i18n::tr("account-group-hint"))
+            .trailing(kit::dropdown(
+                k,
+                format!("group-picker-{}", provider.id()),
+                labels,
+                Some(selected),
+                false,
+                170.,
+                Self::h(cx, move |this, choice: usize, _, cx| {
+                    let (name, standalone) = match choice {
+                        0 => (String::new(), false),
+                        1 => (String::new(), true),
+                        idx => (names.get(idx - 2).cloned().unwrap_or_default(), false),
+                    };
+                    this.edit_instance(cx, provider, move |instance| {
+                        instance.account_group = name;
+                        instance.standalone = standalone;
+                    });
+                }),
+            ));
+        let label = if instance.group_name().is_some() {
+            crate::i18n::tr("edit")
+        } else {
+            crate::i18n::tr("create-account-group")
+        };
+        row.trailing(
+            Button::new(format!("group-editor-{}", provider.id()), label)
+                .on_click(Self::h(cx, move |this, (), window, cx| {
+                    if let Some(instance) = this.instance(provider) {
+                        let dialog =
+                            ProviderDialog::account_group(instance, &this.settings.instances);
+                        this.open_provider_dialog(dialog, window, cx);
+                    }
+                }))
+                .render(k),
+        )
+        .render(k)
     }
 
     fn account_section(

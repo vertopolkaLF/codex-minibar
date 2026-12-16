@@ -3127,3 +3127,22 @@ automatic-activation-pool = 自動アクティベーション · { $pool }
 quota-history = 使用枠の履歴
 quota-history-summary = 平均使用率 { $average }% · { $total } 期間中 { $hits } 回上限に到達
 quota-history-summary-left = 平均残量 { $average }% · { $total } 期間中 { $hits } 回上限に到達
+
+taskbar-hover = ウィジェット
+taskbar-hover-description = ホーム、プロバイダーのタブ、タスクバーのウィジェットにカーソルを合わせたときに表示するカードを選択します。
+
+account-group = アカウントグループ
+group-overview = 概要
+account-group-hint = このプロバイダーで選択したアカウントの上限を合算します。
+create-account-group = グループを作成
+account-group-required = グループ名を入力し、利用可能なアカウントを 1 つ以上選択してください。
+account-group-exists = このプロバイダーには同じ名前のグループが既にあります。
+disband-account-group = グループを解散
+disband-account-group-confirm = グループ「{$name}」を削除します。{$count} 件のアカウントは設定と使用履歴を保持したまま個別に利用できます。このグループに紐づくウィジェットは無効になります。
+account-group-disbanded = グループ「{$name}」を解散しました
+account-group-shared = 共有（デフォルト）
+account-group-standalone = 個別
+show-group-on-home = ホームにグループ概要を表示
+show-group-on-home-hint = このグループ内のすべてのアカウントの合計上限をホームタブに表示します。
+show-account-individually-on-home = このアカウントをホームに個別表示
+show-account-individually-on-home-hint = グループ概要と並べて、または代わりにこのアカウントの個別カードをホームに追加します。

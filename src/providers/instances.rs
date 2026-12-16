@@ -92,6 +92,14 @@ impl ProviderId {
         self.id
     }
 
+    pub fn account_group(self) -> Option<String> {
+        labels().get(self.id).and_then(|label| label.group.clone())
+    }
+
+    pub fn is_standalone(self) -> bool {
+        labels().get(self.id).is_some_and(|label| label.standalone)
+    }
+
     pub fn is_primary(self) -> bool {
         self.id == self.kind.id()
     }
@@ -165,6 +173,8 @@ pub struct Badge {
 struct InstanceLabel {
     kind: ProviderKind,
     name: String,
+    group: Option<String>,
+    standalone: bool,
     badge: Option<Badge>,
     /// Tracked OpenCode Go keys, in settings order, with their display names.
     keys: Vec<(String, String)>,
@@ -224,6 +234,8 @@ pub fn publish(instances: &[ProviderInstance]) {
                 InstanceLabel {
                     kind: instance.driver,
                     name: instance.display_name(),
+                    group: instance.group_name().map(str::to_owned),
+                    standalone: instance.is_standalone(),
                     badge: shares_driver(instance, instances).then(|| instance.badge()),
                     keys: instance
                         .opencode
@@ -364,11 +376,22 @@ pub struct ProviderInstance {
     pub id: String,
     pub driver: ProviderKind,
     pub name: String,
+    /// Names are scoped to a driver. Empty puts this account in the driver's
+    /// default shared group unless `standalone` is set.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub account_group: String,
+    /// Keeps this account separate from the driver's default shared group.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standalone: bool,
     pub enabled: bool,
     /// Empty derives the badge from the name.
     pub badge: String,
     pub badge_color: BadgeColor,
     pub show_on_home: bool,
+    /// Shows this account as its own block on Home even while it belongs to a
+    /// multi-account group whose combined overview is also available.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_individually_on_home: bool,
     pub auto_activation: bool,
     /// Secondary 5-hour pool auto-activation (Antigravity's Claude + GPT pool).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -424,16 +447,61 @@ impl Default for ProviderInstance {
     }
 }
 
+/// Grouping state of one provider account within its driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountGroupKind<'a> {
+    /// Included in the driver's default shared group (automatic Overview at 2+ accounts).
+    Shared,
+    /// Kept separate as a standalone tab and excluded from the default shared group.
+    Standalone,
+    /// Member of an explicit named group scoped to the driver.
+    Named(&'a str),
+}
+
 impl ProviderInstance {
+    pub fn group_kind(&self) -> AccountGroupKind<'_> {
+        let name = self.account_group.trim();
+        if !name.is_empty() {
+            AccountGroupKind::Named(name)
+        } else if self.standalone {
+            AccountGroupKind::Standalone
+        } else {
+            AccountGroupKind::Shared
+        }
+    }
+
+    pub fn group_name(&self) -> Option<&str> {
+        match self.group_kind() {
+            AccountGroupKind::Named(name) => Some(name),
+            AccountGroupKind::Shared | AccountGroupKind::Standalone => None,
+        }
+    }
+
+    pub fn is_standalone(&self) -> bool {
+        matches!(self.group_kind(), AccountGroupKind::Standalone)
+    }
+
+    pub fn same_group(&self, other: &Self) -> bool {
+        self.driver == other.driver
+            && match (self.group_kind(), other.group_kind()) {
+                (AccountGroupKind::Shared, AccountGroupKind::Shared) => true,
+                (AccountGroupKind::Named(a), AccountGroupKind::Named(b)) => a == b,
+                _ => false,
+            }
+    }
+
     pub fn primary(driver: ProviderKind) -> Self {
         Self {
             id: driver.id().into(),
             driver,
             name: driver.display_name().into(),
+            account_group: String::new(),
+            standalone: false,
             enabled: false,
             badge: String::new(),
             badge_color: BadgeColor::Auto,
             show_on_home: true,
+            show_individually_on_home: false,
             auto_activation: false,
             auto_activation_secondary: false,
             auto_reset: false,

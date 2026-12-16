@@ -1224,7 +1224,8 @@ pub(crate) fn provider_tabs(ui: &UiState) -> Vec<PopupView> {
 
 /// Provider tabs are shown only when there is more than one to choose from.
 pub(crate) fn show_provider_tabs(ui: &UiState) -> bool {
-    provider_tabs(ui).len() > 1
+    let tabs = provider_tabs(ui);
+    tabs.len() > 1 || matches!(tabs.first(), Some(PopupView::Accounts(_)))
 }
 
 /// The instance a grouped switcher shows: the persisted choice while it is
@@ -1244,7 +1245,9 @@ pub(crate) fn tab_for_provider(ui: &UiState, provider: ProviderId) -> Option<Pop
     if tabs.contains(&PopupView::Provider(provider)) {
         return Some(PopupView::Provider(provider));
     }
-    tabs.into_iter().find(|tab| tab.shows(provider))
+    tabs.into_iter().find(|tab| {
+        super::navigation::tab_members(&ui.settings.instances, *tab).contains(&provider)
+    })
 }
 
 /// Instances counted in the Usage tab and combined total spend.
@@ -1276,6 +1279,12 @@ pub(crate) fn home_widget_label(ui: &UiState, widget: &HomeWidgetId) -> String {
     if widget.is_total_spend() {
         return crate::i18n::tr("home-usage-title").into();
     }
+    if let Some((driver, group_name)) = widget.parse_group() {
+        return match group_name {
+            Some(name) => format!("{} · {name}", driver.display_name()),
+            None => driver.display_name().to_owned(),
+        };
+    }
     ui.settings
         .instances
         .iter()
@@ -1285,6 +1294,9 @@ pub(crate) fn home_widget_label(ui: &UiState, widget: &HomeWidgetId) -> String {
 }
 
 fn widget_driver(ui: &UiState, widget: &HomeWidgetId) -> Option<ProviderKind> {
+    if let Some((driver, _)) = widget.parse_group() {
+        return Some(driver);
+    }
     ui.settings
         .instances
         .iter()
@@ -1292,16 +1304,29 @@ fn widget_driver(ui: &UiState, widget: &HomeWidgetId) -> Option<ProviderKind> {
         .map(|instance| instance.driver)
 }
 
+/// Whether `instance` currently belongs to a group with 2+ enabled accounts.
+fn in_multi_account_group(instances: &[ProviderInstance], instance: &ProviderInstance) -> bool {
+    !instance.is_standalone()
+        && instances
+            .iter()
+            .filter(|other| other.enabled && instance.same_group(other))
+            .count()
+            >= 2
+}
+
 /// Every Home block in its saved position, including hidden ones so they
 /// keep their slot. New instances join after their driver's last block.
 pub(crate) fn home_widget_order(ui: &UiState) -> Vec<HomeWidgetId> {
     let mut available = vec![HomeWidgetId::total_spend()];
-    available.extend(
-        ui.settings
-            .instances
-            .iter()
-            .map(|instance| HomeWidgetId::provider(instance.provider_id())),
-    );
+    for instance in &ui.settings.instances {
+        if instance.enabled && in_multi_account_group(&ui.settings.instances, instance) {
+            let group_widget = HomeWidgetId::group(instance.driver, instance.group_name());
+            if !available.contains(&group_widget) {
+                available.push(group_widget);
+            }
+        }
+        available.push(HomeWidgetId::provider(instance.provider_id()));
+    }
     if ui.settings.popup_home_order.is_empty() {
         return available;
     }
@@ -1324,15 +1349,40 @@ pub(crate) fn home_widget_order(ui: &UiState) -> Vec<HomeWidgetId> {
     order
 }
 
-/// The instance behind a Home block, when it is shown on Home.
+/// The anchor instance of a Home group overview block, when the group has 2+
+/// enabled accounts and its combined overview is enabled on Home.
+pub(crate) fn home_widget_group_anchor(ui: &UiState, widget: &HomeWidgetId) -> Option<ProviderId> {
+    let (driver, group_name) = widget.parse_group()?;
+    if !ui.settings.shows_group_on_home(driver, group_name) {
+        return None;
+    }
+    let mut members = ui.settings.instances.iter().filter(|instance| {
+        instance.enabled
+            && instance.driver == driver
+            && match group_name {
+                Some(name) => instance.group_name() == Some(name),
+                None => !instance.is_standalone() && instance.group_name().is_none(),
+            }
+    });
+    let first = members.next()?;
+    members.next()?;
+    Some(first.provider_id())
+}
+
+/// The instance behind an individual Home block, when it is shown on Home.
 pub(crate) fn home_widget_provider(ui: &UiState, widget: &HomeWidgetId) -> Option<ProviderId> {
     let instance = ui
         .settings
         .instances
         .iter()
         .find(|instance| instance.id == widget.id())?;
+    let shown = if in_multi_account_group(&ui.settings.instances, instance) {
+        instance.show_individually_on_home
+    } else {
+        instance.show_on_home
+    };
     (instance.enabled
-        && instance.show_on_home
+        && shown
         && ui
             .settings
             .popup_visibility
@@ -1346,6 +1396,8 @@ pub(crate) fn visible_home_widgets(ui: &UiState, show_spend: bool) -> Vec<HomeWi
         .filter(|widget| {
             if widget.is_total_spend() {
                 show_spend
+            } else if widget.parse_group().is_some() {
+                home_widget_group_anchor(ui, widget).is_some()
             } else {
                 home_widget_provider(ui, widget).is_some()
             }

@@ -1420,12 +1420,19 @@ fn every_enabled_instance_combination_has_matching_tabs() {
                         }
                     }
                     PopupView::Group(driver) => {
-                        assert!(mode.is_grouped());
+                        assert_eq!(mode, PopupTabMode::GroupedStacked);
                         assert!(ui.enabled_instances_of(*driver).len() > 1);
                         assert_eq!(
                             tab_members(&ui.settings.instances, *tab),
                             ui.enabled_instances_of(*driver)
                         );
+                    }
+                    PopupView::Accounts(anchor) => {
+                        assert_eq!(mode, PopupTabMode::GroupedSwitcher);
+                        let members = tab_members(&ui.settings.instances, *tab);
+                        assert!(members.len() > 1);
+                        assert_eq!(members[0], *anchor);
+                        assert_eq!(members, ui.enabled_instances_of(anchor.kind()));
                     }
                     PopupView::Home | PopupView::Usage => panic!("not a provider tab"),
                 }
@@ -1439,7 +1446,10 @@ fn every_enabled_instance_combination_has_matching_tabs() {
                         .collect::<Vec<_>>()
                 );
             }
-            assert_eq!(show_provider_tabs(&ui), tabs.len() > 1);
+            assert_eq!(
+                show_provider_tabs(&ui),
+                tabs.len() > 1 || matches!(tabs.first(), Some(PopupView::Accounts(_)))
+            );
             // Tabs keep the shared instance order.
             assert!(
                 tabs.windows(2)
@@ -1447,6 +1457,98 @@ fn every_enabled_instance_combination_has_matching_tabs() {
             );
         }
     }
+}
+
+#[test]
+fn named_accounts_exclude_work_and_keep_separate_driver_scopes() {
+    let mut settings = instance_fixture();
+    for instance in &mut settings.instances {
+        instance.enabled = matches!(instance.driver, ProviderKind::Codex | ProviderKind::Claude);
+        if instance.enabled && instance.id != "claude-work" {
+            instance.account_group = "Personal".into();
+        }
+    }
+    let work = ProviderId::new(ProviderKind::Claude, "claude-work");
+    let personal = ProviderId::new(ProviderKind::Codex, "codex-personal");
+    let main = id(ProviderKind::Codex);
+    for mode in PopupTabMode::ALL.iter().copied() {
+        settings.popup_tab_mode = mode;
+        let ui = ui_from(&settings);
+        let group = PopupView::Accounts(main);
+        assert_eq!(provider_tabs(&ui).len(), 3);
+        assert_eq!(tab_for_provider(&ui, work), Some(PopupView::Provider(work)));
+        assert_eq!(tab_for_provider(&ui, personal), Some(group));
+        assert_eq!(
+            tab_members(&settings.instances, group),
+            vec![main, personal]
+        );
+        assert_eq!(visible_home_widgets(&ui, false).len(), 3);
+    }
+    let mut second = ProviderInstance::new(ProviderKind::Codex, "Team");
+    second.account_group = "Team".into();
+    let team = settings.add_instance(second);
+    let ui = ui_from(&settings);
+    // A single-account group renders as a normal Provider tab without Overview.
+    assert_eq!(tab_for_provider(&ui, team), Some(PopupView::Provider(team)));
+    assert_eq!(
+        tab_members(&settings.instances, PopupView::Accounts(main)),
+        vec![main, personal]
+    );
+    settings.instance_mut(main).unwrap().enabled = false;
+    let ui = ui_from(&settings);
+    assert_eq!(
+        tab_for_provider(&ui, personal),
+        Some(PopupView::Provider(personal))
+    );
+    assert_eq!(tab_for_provider(&ui, main), None);
+}
+
+#[test]
+fn shared_group_defaults_standalone_opt_out_and_independent_home_widgets() {
+    let mut settings = Settings::default();
+    let main = id(ProviderKind::Codex);
+    settings.instance_mut(main).unwrap().enabled = true;
+    let backup = settings.add_instance(ProviderInstance::new(ProviderKind::Codex, "Backup"));
+    let mut work_inst = ProviderInstance::new(ProviderKind::Codex, "Work");
+    work_inst.standalone = true;
+    let work = settings.add_instance(work_inst);
+
+    let ui = ui_from(&settings);
+    let shared_tab = PopupView::Accounts(main);
+    assert_eq!(
+        provider_tabs(&ui),
+        vec![shared_tab, PopupView::Provider(work)]
+    );
+    assert_eq!(
+        tab_members(&settings.instances, shared_tab),
+        vec![main, backup]
+    );
+
+    let group_widget = HomeWidgetId::group(ProviderKind::Codex, None);
+    let visible = visible_home_widgets(&ui, false);
+    assert_eq!(
+        visible,
+        vec![group_widget.clone(), HomeWidgetId::provider(work)]
+    );
+
+    // Individual accounts can be shown on Home alongside the group overview.
+    settings
+        .instance_mut(backup)
+        .unwrap()
+        .show_individually_on_home = true;
+    let ui = ui_from(&settings);
+    let visible = visible_home_widgets(&ui, false);
+    assert!(visible.contains(&group_widget));
+    assert!(visible.contains(&HomeWidgetId::provider(backup)));
+    assert!(visible.contains(&HomeWidgetId::provider(work)));
+
+    // Hiding the group overview leaves individual accounts intact.
+    settings.set_group_show_on_home(ProviderKind::Codex, None, false);
+    let ui = ui_from(&settings);
+    let visible = visible_home_widgets(&ui, false);
+    assert!(!visible.contains(&group_widget));
+    assert!(visible.contains(&HomeWidgetId::provider(backup)));
+    assert!(visible.contains(&HomeWidgetId::provider(work)));
 }
 
 #[test]
@@ -1460,7 +1562,7 @@ fn grouped_tab_selection_falls_back_to_the_first_enabled_member() {
     let ui = ui_from(&settings);
     assert_eq!(
         provider_tabs(&ui),
-        vec![PopupView::Group(ProviderKind::Claude)]
+        vec![PopupView::Accounts(id(ProviderKind::Claude))]
     );
     assert_eq!(
         selected_group_member(&ui, ProviderKind::Claude),
@@ -1468,7 +1570,7 @@ fn grouped_tab_selection_falls_back_to_the_first_enabled_member() {
     );
     assert_eq!(
         tab_for_provider(&ui, work),
-        Some(PopupView::Group(ProviderKind::Claude))
+        Some(PopupView::Accounts(id(ProviderKind::Claude)))
     );
     settings
         .grouped_tab_selection
