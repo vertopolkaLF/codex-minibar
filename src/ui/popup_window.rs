@@ -25,6 +25,7 @@ use crate::{
 };
 
 pub(crate) mod formatting;
+pub(crate) mod home_gallery;
 pub(crate) mod model;
 mod navigation;
 mod state;
@@ -72,6 +73,8 @@ pub(crate) enum PopupCommand {
     SelectNearest(ProviderId),
     /// Enter Home edit mode, opening Home.
     StartHomeEditing,
+    /// Exit Home edit mode and close the widget gallery.
+    StopHomeEditing,
     AppearanceChanged,
     Reposition,
     /// Persist a completed native move, then rebuild the host for its new DPI.

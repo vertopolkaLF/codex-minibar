@@ -2247,3 +2247,14 @@ show-group-on-home = 在首頁顯示群組概覽
 show-group-on-home-hint = 在首頁分頁中顯示此群組內所有帳號的合併額度。
 show-account-individually-on-home = 在首頁單獨顯示此帳號
 show-account-individually-on-home-hint = 在首頁中與群組概覽並列或取代群組概覽顯示此帳號的獨立卡片。
+
+home-widgets = 首頁小工具
+home-widgets-hint = 將小工具拖曳到首頁即可新增，拖回此處即可移除。
+home-widgets-hint-wayland = 點擊小工具即可新增到首頁，或點擊首頁上的 × 移除。
+home-widget-added = 已新增
+home-widget-remove = 從首頁移除
+home-widget-drop-to-add = 放開至此處以新增到首頁
+home-widget-drop-to-remove = 放開至此處以從首頁移除
+home-widget-sample = 範例
+home-empty-title = 首頁為空
+home-empty-hint = 編輯首頁以從已啟用的供應商新增小工具。

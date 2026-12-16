@@ -2247,3 +2247,14 @@ show-group-on-home = 在主页显示组概览
 show-group-on-home-hint = 在主页标签中显示此组内所有账号的合并额度。
 show-account-individually-on-home = 在主页单独显示此账号
 show-account-individually-on-home-hint = 在主页中与组概览并列或替代组概览显示此账号的独立卡片。
+
+home-widgets = 主页小组件
+home-widgets-hint = 将小组件拖到主页即可添加，拖回此处即可移除。
+home-widgets-hint-wayland = 点击小组件即可添加到主页，或点击主页上的 × 移除。
+home-widget-added = 已添加
+home-widget-remove = 从主页移除
+home-widget-drop-to-add = 拖放到此处以添加到主页
+home-widget-drop-to-remove = 拖放到此处以从主页移除
+home-widget-sample = 示例
+home-empty-title = 主页为空
+home-empty-hint = 编辑主页以从已启用的提供商添加小组件。

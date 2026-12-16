@@ -123,10 +123,10 @@ impl PopupRoot {
         if let Some(name) = show_group_name {
             trailing = trailing.child(nowrap(caption(name.to_owned(), p.text_tertiary)));
         }
-        if home && can_reorder {
+        if home {
             let widget =
                 home_widget.unwrap_or_else(|| HomeWidgetId::group(driver, group_name.as_deref()));
-            trailing = self.with_widget_grip(trailing, widget, cx);
+            trailing = self.with_widget_grip(trailing, widget, can_reorder, window, cx);
         }
 
         let heading = split_row(title, trailing)

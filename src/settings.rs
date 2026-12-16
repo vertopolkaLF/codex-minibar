@@ -2834,7 +2834,13 @@ impl Settings {
             }
         }
         let known = |instances: &[ProviderInstance], widget: &HomeWidgetId| {
-            widget.is_total_spend() || instances.iter().any(|i| i.id == widget.id())
+            widget.is_total_spend()
+                || widget.parse_group().is_some_and(|(driver, group_name)| {
+                    instances.iter().any(|i| {
+                        i.driver == driver && !i.is_standalone() && i.group_name() == group_name
+                    })
+                })
+                || instances.iter().any(|i| i.id == widget.id())
         };
         let mut seen = std::collections::HashSet::new();
         let order_len = self.popup_home_order.len();

@@ -3167,3 +3167,14 @@ show-group-on-home = Gruppenübersicht auf Start anzeigen
 show-group-on-home-hint = Zeigt zusammengefasste Limits aller Konten dieser Gruppe auf der Start-Registerkarte an.
 show-account-individually-on-home = Dieses Konto separat auf Start anzeigen
 show-account-individually-on-home-hint = Fügt auf Start zusätzlich oder statt der Gruppenübersicht eine eigene Karte für dieses Konto hinzu.
+
+home-widgets = Start-Widgets
+home-widgets-hint = Widgets auf Start ziehen, um sie hinzuzufügen, oder hierher zurückziehen, um sie zu entfernen.
+home-widgets-hint-wayland = Auf ein Widget klicken, um es zu Start hinzuzufügen, oder auf × auf Start klicken, um es zu entfernen.
+home-widget-added = Hinzugefügt
+home-widget-remove = Von Start entfernen
+home-widget-drop-to-add = Hier ablegen, um zu Start hinzuzufügen
+home-widget-drop-to-remove = Hier ablegen, um von Start zu entfernen
+home-widget-sample = Beispiel
+home-empty-title = Start ist leer
+home-empty-hint = Start bearbeiten, um Widgets Ihrer aktivierten Anbieter hinzuzufügen.

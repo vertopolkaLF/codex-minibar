@@ -3145,3 +3145,14 @@ show-group-on-home = Grup özetini Ana sayfada göster
 show-group-on-home-hint = Bu gruptaki tüm hesapların birleşik limitlerini Ana sekmede gösterir.
 show-account-individually-on-home = Bu hesabı Ana sayfada ayrı göster
 show-account-individually-on-home-hint = Grup özetinin yanında veya yerine bu hesap için Ana sayfada ayrı bir kart ekler.
+
+home-widgets = Ana sayfa widget'ları
+home-widgets-hint = Eklemek için widget'ları Ana sayfaya sürükleyin veya kaldırmak için buraya geri sürükleyin.
+home-widgets-hint-wayland = Ana sayfaya eklemek için bir widget'a tıklayın veya kaldırmak için Ana sayfadaki × düğmesine tıklayın.
+home-widget-added = Eklendi
+home-widget-remove = Ana sayfadan kaldır
+home-widget-drop-to-add = Ana sayfaya eklemek için buraya bırakın
+home-widget-drop-to-remove = Ana sayfadan kaldırmak için buraya bırakın
+home-widget-sample = Örnek
+home-empty-title = Ana sayfa boş
+home-empty-hint = Etkin sağlayıcılarınızdan widget eklemek için Ana sayfayı düzenleyin.
