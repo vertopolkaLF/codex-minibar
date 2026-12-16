@@ -61,6 +61,33 @@ const TITLEBAR_HEIGHT: f32 = 38.0;
 const TILE_WIDTH: f32 = 196.0;
 const SHELF_GAP: f32 = 8.0;
 const SHELF_SCROLL_STEP: f32 = TILE_WIDTH + SHELF_GAP;
+/// Body padding (16 + 16) plus the scrollbar gutter (`pr(10)`) beside the shelf.
+const SHELF_HORIZONTAL_CHROME: f32 = 42.0;
+
+fn shelf_content_width(count: usize) -> f32 {
+    if count == 0 {
+        0.0
+    } else {
+        count as f32 * TILE_WIDTH + (count - 1) as f32 * SHELF_GAP
+    }
+}
+
+/// Whether the shelf overflows, and which arrows can move, from the window
+/// width of this frame. `ScrollHandle::max_offset` is still the previous
+/// frame's value during render, so a narrower window would keep the arrows
+/// hidden until something else repainted.
+fn shelf_scroll_state(count: usize, window_width: f32, offset_x: f32) -> (bool, bool, bool) {
+    if window_width <= 1.0 {
+        let scrollable = count > 2;
+        return (scrollable, offset_x < -0.5, scrollable);
+    }
+    let viewport = (window_width - SHELF_HORIZONTAL_CHROME).max(0.0);
+    let max_x = (shelf_content_width(count) - viewport).max(0.0);
+    let scrollable = max_x > 0.5;
+    let can_left = offset_x < -0.5;
+    let can_right = scrollable && offset_x > -max_x + 0.5;
+    (scrollable, can_left, can_right)
+}
 
 fn nudge_shelf(handle: &ScrollHandle, delta_x: f32) {
     let offset = handle.offset();
@@ -522,14 +549,11 @@ impl GalleryWindow {
         let total_count = row.entries.len();
         let shelf_id = format!("gallery-shelf-{row_key}");
         let shelf_handle = self.row_scroll(&row_key);
-        let offset_x = f32::from(shelf_handle.offset().x);
-        let max_x = f32::from(shelf_handle.max_offset().x).max(0.0);
-        let measured = f32::from(shelf_handle.bounds().size.width) > 1.0;
-        let scrollable = if measured {
-            max_x > 0.5
-        } else {
-            total_count > 2
-        };
+        let (scrollable, can_left, can_right) = shelf_scroll_state(
+            total_count,
+            f32::from(window.viewport_size().width),
+            f32::from(shelf_handle.offset().x),
+        );
 
         let mut header_left = div()
             .flex()
@@ -557,8 +581,6 @@ impl GalleryWindow {
                 },
             ));
         if scrollable {
-            let can_left = offset_x < -0.5;
-            let can_right = !measured || offset_x > -max_x + 0.5;
             let left_handle = shelf_handle.clone();
             let right_handle = shelf_handle.clone();
             let left_id = fx::key(("shelf-left", &row_key));
@@ -1604,3 +1626,20 @@ trait DivExt: Sized {
 }
 
 impl<T: Sized> DivExt for T {}
+
+#[cfg(test)]
+mod tests {
+    use super::{GALLERY_MAX_SIZE, GALLERY_WIDTH, shelf_scroll_state};
+
+    #[test]
+    fn narrowing_the_gallery_reveals_arrows_without_a_previous_scroll_offset() {
+        let (fits, _, _) = shelf_scroll_state(3, GALLERY_MAX_SIZE.0, 0.0);
+        assert!(!fits);
+        let (scrollable, can_left, can_right) = shelf_scroll_state(3, GALLERY_WIDTH, 0.0);
+        assert!(scrollable);
+        assert!(!can_left);
+        assert!(can_right);
+        let (_, _, at_end) = shelf_scroll_state(3, GALLERY_WIDTH, -10_000.0);
+        assert!(!at_end);
+    }
+}
