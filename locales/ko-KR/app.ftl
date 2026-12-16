@@ -3145,3 +3145,14 @@ show-group-on-home = 홈에 그룹 개요 표시
 show-group-on-home-hint = 이 그룹의 모든 계정의 합산 한도를 홈 탭에 표시합니다.
 show-account-individually-on-home = 이 계정을 홈에 별도로 표시
 show-account-individually-on-home-hint = 그룹 개요와 함께 또는 대신 홈에 이 계정의 개별 카드를 추가합니다.
+
+home-widgets = 홈 위젯
+home-widgets-hint = 위젯을 홈으로 끌어다 놓아 추가하거나, 여기로 다시 끌어다 놓아 제거하세요.
+home-widgets-hint-wayland = 위젯을 클릭해 홈에 추가하거나 홈에서 ×를 클릭해 제거하세요.
+home-widget-added = 추가됨
+home-widget-remove = 홈에서 제거
+home-widget-drop-to-add = 여기에 놓아 홈에 추가
+home-widget-drop-to-remove = 여기에 놓아 홈에서 제거
+home-widget-sample = 예시
+home-empty-title = 홈이 비어 있습니다
+home-empty-hint = 홈 편집을 열어 활성화된 공급자의 위젯을 추가하세요.

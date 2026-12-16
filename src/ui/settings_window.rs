@@ -30,7 +30,7 @@ mod about;
 mod activation;
 mod advanced;
 mod appearance;
-mod backdrop;
+pub(crate) mod backdrop;
 mod command_palette;
 mod customize;
 mod general;

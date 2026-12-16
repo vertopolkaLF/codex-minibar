@@ -4,7 +4,7 @@ use std::{collections::HashMap, f32::consts::PI, rc::Rc};
 
 use gpui::{
     AnyElement, AppContext, Bounds, ClickEvent, Context, DragMoveEvent, Hsla, InteractiveElement,
-    IntoElement, ParentElement, PathBuilder, Pixels, Render, SharedString,
+    IntoElement, MouseButton, ParentElement, PathBuilder, Pixels, Point, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, canvas, div, point, px, relative,
 };
 
@@ -13,24 +13,36 @@ use super::{
     root::{PopupRoot, SnapshotSlot, eid},
     theme::Palette,
 };
+use crate::providers::instances::ProviderId;
 use crate::settings::choice::Choice;
 use crate::ui::gui::{color::HslaExt, fx};
-use crate::ui::popup_window::{model::*, *};
+use crate::ui::popup_window::{home_gallery, model::*, *};
 
 pub(super) const COLUMN_GAP: f32 = 20.0;
 pub(super) const WIDGET_GRIP_WIDTH: f32 = 32.0;
+pub(super) const WIDGET_REMOVE_WIDTH: f32 = 26.0;
 const HEADING_TOP: f32 = 8.0;
+
+pub(super) fn widget_edit_controls_width(can_reorder: bool) -> f32 {
+    WIDGET_REMOVE_WIDTH + if can_reorder { WIDGET_GRIP_WIDTH } else { 0.0 }
+}
 
 /// Payload carried while a Home widget is dragged.
 #[derive(Clone)]
 pub(super) struct WidgetDrag {
-    widget: HomeWidgetId,
-    label: SharedString,
-    palette: Palette,
+    pub(super) widget: HomeWidgetId,
+    pub(super) label: SharedString,
+    pub(super) palette: Palette,
+    pub(super) source_window: gpui::WindowId,
 }
 
 impl Render for WidgetDrag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if window.window_handle().window_id() != self.source_window
+            || super::drag_bridge::is_over_gallery()
+        {
+            return div();
+        }
         div()
             .flex()
             .flex_row()
@@ -56,6 +68,58 @@ impl Render for WidgetDrag {
     }
 }
 
+/// Payload carried while an individual Home card brick is dragged out to remove.
+#[derive(Clone)]
+pub(super) struct BrickDrag {
+    pub(super) provider: ProviderId,
+    pub(super) brick_id: String,
+    pub(super) label: SharedString,
+    pub(super) palette: Palette,
+    pub(super) source_window: gpui::WindowId,
+}
+
+impl Render for BrickDrag {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if window.window_handle().window_id() != self.source_window
+            || super::drag_bridge::is_over_gallery()
+        {
+            return div();
+        }
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .bg(self.palette.solid_background.opacity(0.94))
+            .border_1()
+            .border_color(self.palette.accent.opacity(0.6))
+            .shadow_md()
+            .font_family(self.palette.font_family.clone())
+            .child(crate::ui::gui::mark::icon(
+                "fluent-drag",
+                14.0,
+                self.palette.chrome_icon,
+            ))
+            .child(components::body_strong(
+                self.label.clone(),
+                self.palette.text_primary,
+            ))
+    }
+}
+
+/// Live hover state while dragging a catalog widget from the Gallery onto Home.
+#[derive(Clone, Debug)]
+pub(super) struct GalleryDropHover {
+    pub(super) item: home_gallery::HomeCatalogItem,
+    pub(super) label: SharedString,
+    pub(super) position: Point<Pixels>,
+    pub(super) target_widget: Option<HomeWidgetId>,
+    pub(super) target_column: Option<usize>,
+}
+
 impl PopupRoot {
     pub(super) fn widget_grip_reveal(&mut self, widget: &HomeWidgetId) -> f32 {
         self.fx.toggle(
@@ -65,27 +129,32 @@ impl PopupRoot {
         )
     }
 
-    /// Heading trailing content plus the reorder grip, which slides in only
-    /// while Home is in edit mode.
+    /// Heading trailing content plus edit-mode controls (remove button and, when
+    /// multiple blocks exist, the reorder grip).
     pub(super) fn with_widget_grip(
         &mut self,
         trailing: gpui::Div,
         widget: HomeWidgetId,
+        can_reorder: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let reveal = self.widget_grip_reveal(&widget);
-        self.with_widget_grip_revealed(trailing, widget, reveal, cx)
+        self.with_widget_grip_revealed(trailing, widget, can_reorder, reveal, window, cx)
     }
 
     pub(super) fn with_widget_grip_revealed(
         &mut self,
         trailing: gpui::Div,
         widget: HomeWidgetId,
+        can_reorder: bool,
         reveal: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let show_grip = can_reorder || super::drag_bridge::supports_cross_window_drag(cx);
         // Keep trailing at its natural (or fixed) width instead of flex_1(),
-        // so it stays flush against the end ahead of the grip.
+        // so it stays flush against the end ahead of the controls.
         let row = div()
             .flex()
             .flex_row()
@@ -95,19 +164,63 @@ impl PopupRoot {
         if reveal < 0.001 {
             return row;
         }
-        row.child(
-            div()
-                .flex_none()
-                .flex()
-                .justify_end()
-                .w(px(WIDGET_GRIP_WIDTH * reveal))
-                .overflow_hidden()
-                .opacity(reveal)
-                .child(self.widget_drag_handle(widget, cx)),
-        )
+        let mut controls = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .w(px(widget_edit_controls_width(show_grip) * reveal))
+            .overflow_hidden()
+            .opacity(reveal)
+            .child(self.widget_remove_button(widget.clone(), cx));
+        if show_grip {
+            controls = controls.child(self.widget_drag_handle(widget, window, cx));
+        }
+        row.child(controls)
     }
 
-    fn widget_drag_handle(&mut self, widget: HomeWidgetId, cx: &mut Context<Self>) -> AnyElement {
+    fn widget_remove_button(&mut self, widget: HomeWidgetId, cx: &mut Context<Self>) -> AnyElement {
+        let hover_id = fx::key(("widget-remove", widget.id()));
+        let hover = self.fx.toggle(
+            fx::key(("widget-remove-fx", widget.id())),
+            self.hovered(hover_id),
+            fx::FASTER,
+        );
+        let palette = &self.palette;
+        div()
+            .id(eid(format!("widget-remove-{}", widget.id())))
+            .size(px(22.0))
+            .rounded(px(palette.control_radius))
+            .bg(palette.critical_background.opacity(hover * 0.85))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_hover(self.hover_listener(
+                hover_id,
+                Some(crate::i18n::tr("home-widget-remove").into()),
+                cx,
+            ))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.remove_home_section(widget.clone(), cx);
+            }))
+            .child(crate::ui::gui::mark::icon(
+                "fluent-dismiss",
+                12.0,
+                palette.chrome_icon.mix(palette.critical, hover),
+            ))
+            .into_any_element()
+    }
+
+    fn widget_drag_handle(
+        &mut self,
+        widget: HomeWidgetId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let hover_id = fx::key(("drag-handle", widget.id()));
         let active = self.widget_drag.as_ref() == Some(&widget);
         let grip = self.drag_grip(hover_id, active);
@@ -115,6 +228,7 @@ impl PopupRoot {
             widget: widget.clone(),
             label: home_widget_label(&self.ui, &widget).into(),
             palette: self.palette.clone(),
+            source_window: window.window_handle().window_id(),
         };
         let root = cx.entity();
         div()
@@ -151,11 +265,101 @@ impl PopupRoot {
         let show_spend = show_total_spend(&ui) && show_tabs;
         let widgets = visible_home_widgets(&ui, show_spend);
         let two_columns = self.two_columns();
+        {
+            let mut measured = self.widget_bounds.borrow_mut();
+            measured.widgets.retain(|id, _| widgets.contains(id));
+            if !two_columns {
+                measured.columns[1] = None;
+            }
+        }
+        if widgets.is_empty() && model::any_provider_enabled(&ui) {
+            let palette = self.palette.clone();
+            let hovered = self.gallery_drag_over.is_some();
+            let highlight = self
+                .fx
+                .toggle(fx::key("home-empty-drop"), hovered, fx::FASTER);
+            let btn_hover_id = fx::key("home-empty-edit-btn");
+            let btn_hover = self.fx.toggle(
+                fx::key("home-empty-edit-btn-fx"),
+                self.hovered(btn_hover_id),
+                fx::FASTER,
+            );
+            let mut empty_card = card(&palette)
+                .px(px(16.0))
+                .py(px(20.0))
+                .border_color(if hovered {
+                    palette.accent.alpha(0.65 + 0.35 * highlight)
+                } else {
+                    palette.card_stroke
+                })
+                .bg(palette
+                    .card_background
+                    .mix(palette.accent.alpha(0.08), highlight))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.0))
+                .child(crate::ui::gui::mark::icon(
+                    "fluent-home",
+                    20.0,
+                    palette.accent_text,
+                ))
+                .child(components::body_strong(
+                    crate::i18n::tr("home-empty-title"),
+                    palette.text_primary,
+                ))
+                .child(caption(
+                    crate::i18n::tr("home-empty-hint"),
+                    palette.text_tertiary,
+                ));
+            if !self.home_editing {
+                empty_card = empty_card.child(
+                    div()
+                        .id("home-empty-edit-button")
+                        .mt(px(4.0))
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .rounded(px(palette.control_radius))
+                        .bg(palette.accent.alpha(0.14 + 0.14 * btn_hover))
+                        .border_1()
+                        .border_color(palette.accent.alpha(0.45 + 0.3 * btn_hover))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .cursor_pointer()
+                        .on_hover(self.hover_listener(btn_hover_id, None, cx))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.set_home_editing(true, cx);
+                        }))
+                        .child(crate::ui::gui::mark::icon(
+                            "fluent-edit",
+                            12.0,
+                            palette.accent_text,
+                        ))
+                        .child(components::caption_strong(
+                            crate::i18n::tr("edit-home"),
+                            palette.accent_text,
+                        )),
+                );
+            }
+            return vec![
+                self.measured_column(None, vec![empty_card.into_any_element()])
+                    .into_any_element(),
+            ];
+        }
         let right_column = home_widget_right_column(&ui, show_spend);
         let can_reorder = widgets.len() > 1 || two_columns;
+        let has_gallery_drag = self.gallery_drag_over.is_some();
+        let gallery_target_empty = self
+            .gallery_drag_over
+            .as_ref()
+            .is_some_and(|hover| hover.target_widget.is_none());
         let mut columns: [Vec<AnyElement>; 2] = [Vec::new(), Vec::new()];
         let mut placed = [0usize; 2];
-        for widget in widgets {
+        for widget in &widgets {
+            let widget = widget.clone();
             let column = if two_columns {
                 usize::from(right_column.contains(&widget))
             } else {
@@ -193,7 +397,7 @@ impl PopupRoot {
                     );
                     let layout = ui.home_card_layout(provider);
                     let has_limits = cards.iter().any(Card::has_limits);
-                    let mut body = self.render_home_cards(&cards, layout, window, cx);
+                    let mut body = self.render_home_cards(provider, &cards, layout, window, cx);
                     let heading = body.drain(..1.min(body.len())).collect::<Vec<_>>();
                     // A changed layout fades in instead of popping.
                     let fade = self.fx.value(
@@ -234,16 +438,53 @@ impl PopupRoot {
                 continue;
             };
             placed[column] += 1;
-            let section = if can_reorder {
-                self.widget_drop_target(widget, section, two_columns.then_some(column), cx)
-            } else {
-                section
-            };
+            let section = self.widget_drop_target(
+                widget,
+                section,
+                two_columns.then_some(column),
+                can_reorder,
+                cx,
+            );
             columns[column].push(section);
         }
 
         if !two_columns {
-            let [single, _] = columns;
+            let [mut single, _] = columns;
+            let drop_reveal = self.fx.toggle(
+                fx::key("single-col-gallery-drop-reveal"),
+                has_gallery_drag && !single.is_empty(),
+                fx::FAST,
+            );
+            if drop_reveal >= 0.001 {
+                let palette = &self.palette;
+                let highlight = self.fx.toggle(
+                    fx::key("single-col-gallery-drop"),
+                    gallery_target_empty,
+                    fx::FASTER,
+                );
+                single.push(
+                    div()
+                        .h(px(34.0 * drop_reveal))
+                        .overflow_hidden()
+                        .opacity(drop_reveal)
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(
+                            palette
+                                .accent
+                                .alpha(drop_reveal * (0.55 + 0.45 * highlight)),
+                        )
+                        .bg(palette.accent.alpha(0.08 * highlight))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(caption(
+                            crate::i18n::tr("home-widget-drop-to-add"),
+                            palette.text_tertiary.alpha(drop_reveal),
+                        ))
+                        .into_any_element(),
+                );
+            }
             return vec![self.measured_column(None, single).into_any_element()];
         }
         let [left, right] = columns;
@@ -363,25 +604,44 @@ impl PopupRoot {
         mut sections: Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let dragging = self.widget_drag.is_some();
-        if dragging || sections.is_empty() {
+        let widget_dragging = self.widget_drag.is_some();
+        let gallery_dragging = self.gallery_drag_over.is_some();
+        let dragging = widget_dragging || gallery_dragging;
+        let reveal = self
+            .fx
+            .toggle(fx::key(("drop-zone", column)), dragging, fx::FAST);
+        if sections.is_empty() || reveal >= 0.001 {
             let palette = self.palette.clone();
-            let over = self.widget_drop.as_ref()
+            let widget_over = self.widget_drop.as_ref()
                 == self
                     .widget_drag
                     .as_ref()
                     .map(|widget| (widget.clone(), Some(column)))
                     .as_ref();
-            let reveal = self
-                .fx
-                .toggle(fx::key(("drop-zone", column)), dragging, fx::FAST);
+            let gallery_over = self.gallery_drag_over.as_ref().is_some_and(|hover| {
+                hover.target_widget.is_none() && hover.target_column == Some(column)
+            });
+            let over = widget_over || gallery_over;
             let highlight = self
                 .fx
                 .toggle(fx::key(("drop-zone-over", column)), over, fx::FASTER);
+            let label = if gallery_dragging {
+                crate::i18n::tr("home-widget-drop-to-add")
+            } else if widget_dragging {
+                crate::i18n::tr("drop-here")
+            } else {
+                ""
+            };
+            let height = if sections.is_empty() {
+                80.0
+            } else {
+                32.0 * reveal
+            };
             sections.push(
                 div()
                     .id(eid(format!("column-drop-{column}")))
-                    .h(px(if sections.is_empty() { 80.0 } else { 32.0 }))
+                    .h(px(height))
+                    .overflow_hidden()
                     .rounded(px(6.0))
                     .border_1()
                     .border_color(palette.accent.alpha(reveal * (0.55 + 0.45 * highlight)))
@@ -389,17 +649,12 @@ impl PopupRoot {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(caption(
-                        if dragging {
-                            crate::i18n::tr("drop-here")
-                        } else {
-                            ""
-                        },
-                        palette.text_tertiary.alpha(reveal),
-                    ))
+                    .child(caption(label, palette.text_tertiary.alpha(reveal)))
                     .on_drag_move(cx.listener(
                         move |this, event: &DragMoveEvent<WidgetDrag>, _, cx| {
-                            if event.bounds.contains(&event.event.position) {
+                            if event.bounds.contains(&event.event.position)
+                                && !super::drag_bridge::is_over_gallery()
+                            {
                                 let next = Some((event.drag(cx).widget.clone(), Some(column)));
                                 if this.widget_drop != next {
                                     this.widget_drop = next;
@@ -427,13 +682,19 @@ impl PopupRoot {
         widget: HomeWidgetId,
         section: AnyElement,
         column: Option<usize>,
+        can_reorder: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = self.palette.clone();
         let active = self.widget_drag.as_ref() == Some(&widget);
-        let over = self.widget_drag.is_some()
+        let widget_over = self.widget_drag.is_some()
             && !active
             && self.widget_drop.as_ref().map(|(target, _)| target) == Some(&widget);
+        let gallery_over = self
+            .gallery_drag_over
+            .as_ref()
+            .is_some_and(|hover| hover.target_widget.as_ref() == Some(&widget));
+        let over = widget_over || gallery_over;
         let outline = self
             .fx
             .toggle(fx::key(("widget-outline", widget.id())), over, fx::FASTER);
@@ -468,21 +729,26 @@ impl PopupRoot {
                 )
                 .absolute()
                 .inset_0(),
-            )
-            .on_drag_move(
-                cx.listener(move |this, event: &DragMoveEvent<WidgetDrag>, _, cx| {
-                    if event.bounds.contains(&event.event.position) {
-                        let next = Some((hover_widget.clone(), column));
-                        if this.widget_drop != next {
-                            this.widget_drop = next;
-                            cx.notify();
+            );
+        if can_reorder {
+            element = element
+                .on_drag_move(
+                    cx.listener(move |this, event: &DragMoveEvent<WidgetDrag>, _, cx| {
+                        if event.bounds.contains(&event.event.position)
+                            && !super::drag_bridge::is_over_gallery()
+                        {
+                            let next = Some((hover_widget.clone(), column));
+                            if this.widget_drop != next {
+                                this.widget_drop = next;
+                                cx.notify();
+                            }
                         }
-                    }
-                }),
-            )
-            .on_drop(cx.listener(move |this, drag: &WidgetDrag, _, cx| {
-                this.commit_widget_drop(drag.widget.clone(), widget.clone(), column, cx);
-            }));
+                    }),
+                )
+                .on_drop(cx.listener(move |this, drag: &WidgetDrag, _, cx| {
+                    this.commit_widget_drop(drag.widget.clone(), widget.clone(), column, cx);
+                }));
+        }
         if outline > 0.001 {
             element = element.child(
                 div()
@@ -494,6 +760,179 @@ impl PopupRoot {
             );
         }
         element.into_any_element()
+    }
+
+    fn resolve_gallery_drop_target(
+        &self,
+        position: Point<Pixels>,
+    ) -> (Option<HomeWidgetId>, Option<usize>) {
+        let measured = self.widget_bounds.borrow();
+        let two_columns = self.two_columns();
+        let target_column = two_columns.then(|| {
+            if let Some(right) = measured.columns[1]
+                && position.x >= right.origin.x
+            {
+                return 1;
+            }
+            if let (Some(left), Some(right)) = (measured.columns[0], measured.columns[1]) {
+                let mid =
+                    (f32::from(left.origin.x + left.size.width) + f32::from(right.origin.x)) * 0.5;
+                if f32::from(position.x) >= mid {
+                    return 1;
+                }
+            }
+            0
+        });
+        let top_y = f32::from(self.capsule_origin.y)
+            + if self.host.placement.top {
+                self.chrome_height()
+            } else {
+                0.0
+            };
+        let bottom_y = f32::from(self.capsule_origin.y) + self.capsule_size.1
+            - if self.host.placement.top {
+                0.0
+            } else {
+                self.chrome_height()
+            };
+        let in_content_viewport =
+            f32::from(position.y) >= top_y && f32::from(position.y) <= bottom_y;
+        let target_widget = in_content_viewport
+            .then(|| {
+                measured
+                    .widgets
+                    .iter()
+                    .find(|(_, bounds)| bounds.contains(&position))
+                    .map(|(widget, _)| widget.clone())
+            })
+            .flatten();
+        let resolved_column = if let (Some(target), true) = (&target_widget, two_columns) {
+            let show_spend = show_total_spend(&self.ui) && self.show_provider_tabs();
+            let right = home_widget_right_column(&self.ui, show_spend);
+            Some(usize::from(right.contains(target)))
+        } else {
+            target_column
+        };
+        (target_widget, resolved_column)
+    }
+
+    pub(crate) fn set_gallery_drag_hover(
+        &mut self,
+        hover: Option<(home_gallery::HomeCatalogItem, SharedString, Point<Pixels>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = hover.map(|(item, label, position)| {
+            let (target_widget, target_column) = self.resolve_gallery_drop_target(position);
+            GalleryDropHover {
+                item,
+                label,
+                position,
+                target_widget,
+                target_column,
+            }
+        });
+        let changed = match (&self.gallery_drag_over, &next) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                a.item != b.item
+                    || a.position != b.position
+                    || a.target_widget != b.target_widget
+                    || a.target_column != b.target_column
+            }
+            _ => true,
+        };
+        if changed {
+            self.gallery_drag_over = next;
+            cx.notify();
+        }
+    }
+
+    fn apply_gallery_mutation(&mut self, cx: &mut Context<Self>, edit: impl Fn(&mut Settings)) {
+        let mut preview = (*self.ui.settings).clone();
+        edit(&mut preview);
+        preview.normalize_all();
+        let show_spend = preview.usage_stats_enabled
+            && preview.show_total_spend_on_all_tab
+            && preview
+                .instances
+                .iter()
+                .filter(|instance| {
+                    instance.enabled
+                        && instance.in_usage_overview
+                        && crate::providers::registry::descriptor(instance.driver)
+                            .include_in_total_spend
+                        && self.ui.usage_stats_provider_enabled(instance.provider_id())
+                })
+                .count()
+                > 1
+            && show_provider_tabs_for_settings(&preview);
+        let order = home_widget_order_for_settings(&preview);
+        let right = home_widget_right_column_for_settings(&preview, show_spend);
+        self.animate_widget_reflow(&order, &right);
+        self.persist(cx, edit);
+    }
+
+    pub(crate) fn commit_gallery_drop(
+        &mut self,
+        item: home_gallery::HomeCatalogItem,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.gallery_drag_over = None;
+        let (target_widget, target_column) = self.resolve_gallery_drop_target(position);
+        let limits = match &item {
+            home_gallery::HomeCatalogItem::Brick { provider, .. } => {
+                Some(self.limits.get(*provider).clone())
+            }
+            _ => None,
+        };
+        self.apply_gallery_mutation(cx, move |settings| {
+            home_gallery::add_catalog_item_to_home(
+                settings,
+                limits.as_ref(),
+                &item,
+                target_widget.as_ref(),
+                target_column,
+            );
+        });
+    }
+
+    pub(crate) fn add_gallery_item(
+        &mut self,
+        item: home_gallery::HomeCatalogItem,
+        cx: &mut Context<Self>,
+    ) {
+        self.gallery_drag_over = None;
+        let limits = match &item {
+            home_gallery::HomeCatalogItem::Brick { provider, .. } => {
+                Some(self.limits.get(*provider).clone())
+            }
+            _ => None,
+        };
+        self.apply_gallery_mutation(cx, move |settings| {
+            home_gallery::add_catalog_item_to_home(settings, limits.as_ref(), &item, None, None);
+        });
+    }
+
+    pub(crate) fn remove_home_brick(
+        &mut self,
+        provider: ProviderId,
+        brick_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.brick_drag = None;
+        let snapshot = self.limits.get(provider).clone();
+        self.apply_gallery_mutation(cx, move |settings| {
+            home_gallery::remove_brick_from_home(settings, Some(&snapshot), provider, &brick_id);
+        });
+    }
+
+    pub(crate) fn remove_home_section(&mut self, widget: HomeWidgetId, cx: &mut Context<Self>) {
+        self.widget_drag = None;
+        self.widget_drop = None;
+        self.apply_gallery_mutation(cx, move |settings| {
+            home_gallery::remove_section_from_home(settings, &widget);
+        });
     }
 
     fn commit_widget_drop(
@@ -669,9 +1108,13 @@ impl PopupRoot {
             .items_center()
             .gap(px(4.0))
             .child(selector);
-        if can_reorder {
-            trailing = self.with_widget_grip(trailing, HomeWidgetId::total_spend(), cx);
-        }
+        trailing = self.with_widget_grip(
+            trailing,
+            HomeWidgetId::total_spend(),
+            can_reorder,
+            window,
+            cx,
+        );
         // Same row as provider headings so the drag grips line up.
         let heading = components::split_row(title, trailing)
             .px(px(4.0))

@@ -103,6 +103,10 @@ impl Host {
                 self.root
                     .update(cx, |root, cx| root.set_home_editing(true, cx));
             }
+            PopupCommand::StopHomeEditing => {
+                self.root
+                    .update(cx, |root, cx| root.set_home_editing(false, cx));
+            }
             PopupCommand::AppearanceChanged => {
                 // Portal refreshes finish off-thread. Repaint Settings and
                 // onboarding too, so their next frame uses the new preference.

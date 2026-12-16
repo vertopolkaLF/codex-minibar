@@ -3146,3 +3146,14 @@ show-group-on-home = ホームにグループ概要を表示
 show-group-on-home-hint = このグループ内のすべてのアカウントの合計上限をホームタブに表示します。
 show-account-individually-on-home = このアカウントをホームに個別表示
 show-account-individually-on-home-hint = グループ概要と並べて、または代わりにこのアカウントの個別カードをホームに追加します。
+
+home-widgets = ホームウィジェット
+home-widgets-hint = ウィジェットをホームへドラッグして追加、またはここへ戻して削除します。
+home-widgets-hint-wayland = ウィジェットをクリックしてホームに追加、またはホーム上の × で削除します。
+home-widget-added = 追加済み
+home-widget-remove = ホームから削除
+home-widget-drop-to-add = ここにドロップしてホームに追加
+home-widget-drop-to-remove = ここにドロップしてホームから削除
+home-widget-sample = サンプル
+home-empty-title = ホームは空です
+home-empty-hint = ホームを編集して、有効なプロバイダーのウィジェットを追加します。

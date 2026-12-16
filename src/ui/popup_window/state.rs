@@ -312,7 +312,7 @@ impl UiState {
         self.usage_errors.remove(&provider);
     }
 
-    pub(super) fn usage_stats_provider_enabled(&self, provider: ProviderId) -> bool {
+    pub(crate) fn usage_stats_provider_enabled(&self, provider: ProviderId) -> bool {
         self.usage_stats_providers.contains(&provider)
     }
 

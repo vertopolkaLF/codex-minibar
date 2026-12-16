@@ -27,17 +27,18 @@ use windows_sys::Win32::{
         Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
-            EVENT_SYSTEM_FOREGROUND, FindWindowExW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
-            GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT, HWND_TOPMOST,
-            IDC_SIZENS, LoadCursorW, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
-            SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-            WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CAPTURECHANGED, WM_DISPLAYCHANGE,
-            WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP,
-            WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-            WM_SETCURSOR, WM_SETTINGCHANGE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED,
-            WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+            EVENT_SYSTEM_FOREGROUND, FindWindowExW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
+            GetClassNameW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT,
+            HWND_TOPMOST, IDC_SIZENS, LoadCursorW, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+            SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+            SetWindowTextW, ShowWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+            WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE,
+            WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_SETCURSOR, WM_SETTINGCHANGE, WS_CAPTION,
+            WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+            WS_THICKFRAME, WindowFromPoint,
         },
     },
 };
@@ -410,6 +411,10 @@ unsafe extern "system" fn foreground_changed(
     // SetWindowPos re-enters GPUI; defer to the foreground command task.
     if crate::ui::popup::is_visible() {
         if !crate::ui::popup::is_pinned() {
+            // Do not dismiss the popup while the Home widget gallery is open.
+            if crate::ui::popup_window::ui::gallery::is_open() {
+                return;
+            }
             // The tray owns its toggle. Closing here first can make the tray
             // click interpret the closing popup as a request to reopen it.
             let mut class = [0u16; 64];
@@ -422,9 +427,44 @@ unsafe extern "system" fn foreground_changed(
                 return;
             }
             crate::ui::popup::hide();
-        } else {
+        } else if !crate::ui::popup_window::ui::gallery::is_open()
+            || hwnd
+                != crate::ui::popup_window::ui::drag_bridge::gallery_hwnd()
+                    .unwrap_or(std::ptr::null_mut())
+        {
             crate::ui::popup_window::send_command(crate::ui::popup_window::PopupCommand::Raise);
         }
+    }
+}
+
+pub(crate) fn cursor_screen_pos() -> (i32, i32) {
+    let mut point = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut point) };
+    (point.x, point.y)
+}
+
+pub(crate) fn window_at_point(x: i32, y: i32) -> HWND {
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.is_null() {
+            return std::ptr::null_mut();
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if root.is_null() { hwnd } else { root }
+    }
+}
+
+pub(crate) fn set_topmost(hwnd: HWND) {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
     }
 }
 
@@ -694,6 +734,22 @@ pub(crate) fn place_keep_order(hwnd: HWND, rect: Rect) {
             rect.width().max(1),
             rect.height().max(1),
             SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+}
+
+/// Positions a window at exact physical screen coordinates in the topmost band
+/// without stealing activation.
+pub(crate) fn place_topmost(hwnd: HWND, rect: Rect) {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            rect.left,
+            rect.top,
+            rect.width().max(1),
+            rect.height().max(1),
+            SWP_NOACTIVATE,
         );
     }
 }

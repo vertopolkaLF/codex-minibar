@@ -2268,3 +2268,14 @@ show-group-on-home = Mostrar resumen del grupo en Inicio
 show-group-on-home-hint = Muestra los límites combinados de todas las cuentas de este grupo en la pestaña Inicio.
 show-account-individually-on-home = Mostrar esta cuenta por separado en Inicio
 show-account-individually-on-home-hint = Añade una tarjeta individual para esta cuenta en Inicio junto al resumen del grupo o en su lugar.
+
+home-widgets = Widgets de Inicio
+home-widgets-hint = Arrastra widgets a Inicio para añadirlos o arrástralos de vuelta aquí para quitarlos.
+home-widgets-hint-wayland = Haz clic en un widget para añadirlo a Inicio, o haz clic en × en Inicio para quitarlo.
+home-widget-added = Añadido
+home-widget-remove = Quitar de Inicio
+home-widget-drop-to-add = Suelta aquí para añadir a Inicio
+home-widget-drop-to-remove = Suelta aquí para quitar de Inicio
+home-widget-sample = Muestra
+home-empty-title = Inicio está vacío
+home-empty-hint = Edita Inicio para añadir widgets de tus proveedores habilitados.

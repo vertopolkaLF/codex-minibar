@@ -258,6 +258,7 @@ fn bridge_surface_active() -> bool {
     (popup::is_visible() && !popup::is_pinned())
         || popup::is_closing()
         || crate::ui::settings_window::is_open()
+        || crate::ui::popup_window::ui::gallery::is_open()
 }
 
 /// Idle tick is short enough for the 250 ms system-theme check, stream deck
@@ -836,10 +837,16 @@ impl Bridge {
             }
         }
 
-        // Settings are a live editor for this surface. Treat the separate
-        // settings window as part of the popup interaction so navigating or
-        // toggling a setting cannot dismiss the preview beneath it.
-        if !crate::ui::settings_window::is_open()
+        // Settings and the Home widget gallery are live editors for the popup:
+        // clicks outside the capsule must not dismiss it while either is open.
+        if crate::ui::popup_window::ui::gallery::is_open() {
+            let _ = popup::clicked_outside();
+            if !popup::is_closing() && popup::escape_pressed() {
+                crate::ui::popup_window::send_command(
+                    crate::ui::popup_window::PopupCommand::StopHomeEditing,
+                );
+            }
+        } else if !crate::ui::settings_window::is_open()
             && !popup::is_closing()
             && (popup::clicked_outside() || popup::escape_pressed())
         {

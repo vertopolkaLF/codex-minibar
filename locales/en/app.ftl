@@ -3166,3 +3166,14 @@ show-group-on-home = Show group overview on Home
 show-group-on-home-hint = Displays combined limits for all accounts in this group on the Home tab.
 show-account-individually-on-home = Show this account separately on Home
 show-account-individually-on-home-hint = Adds an individual card for this account on Home alongside or instead of the group overview.
+
+home-widgets = Home widgets
+home-widgets-hint = Drag widgets onto Home to add them, or drag them back here to remove.
+home-widgets-hint-wayland = Click a widget to add it to Home, or click × on Home to remove it.
+home-widget-added = Added
+home-widget-remove = Remove from Home
+home-widget-drop-to-add = Drop here to add to Home
+home-widget-drop-to-remove = Drop here to remove from Home
+home-widget-sample = Sample
+home-empty-title = Home is empty
+home-empty-hint = Edit Home to add widgets from your enabled providers.
