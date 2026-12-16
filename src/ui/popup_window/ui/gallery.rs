@@ -59,7 +59,15 @@ const GALLERY_MIN_SIZE: (f32, f32) = (420.0, 360.0);
 const GALLERY_MAX_SIZE: (f32, f32) = (960.0, 900.0);
 const TITLEBAR_HEIGHT: f32 = 38.0;
 const TILE_WIDTH: f32 = 196.0;
-const SHELF_SCROLL_STEP: f32 = 208.0;
+const SHELF_GAP: f32 = 8.0;
+const SHELF_SCROLL_STEP: f32 = TILE_WIDTH + SHELF_GAP;
+
+fn nudge_shelf(handle: &ScrollHandle, delta_x: f32) {
+    let offset = handle.offset();
+    let max = f32::from(handle.max_offset().x).max(0.0);
+    let next_x = (f32::from(offset.x) + delta_x).clamp(-max, 0.0);
+    handle.set_offset(point(px(next_x), offset.y));
+}
 
 static GALLERY_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -514,7 +522,14 @@ impl GalleryWindow {
         let total_count = row.entries.len();
         let shelf_id = format!("gallery-shelf-{row_key}");
         let shelf_handle = self.row_scroll(&row_key);
-        let scrollable = total_count > 2;
+        let offset_x = f32::from(shelf_handle.offset().x);
+        let max_x = f32::from(shelf_handle.max_offset().x).max(0.0);
+        let measured = f32::from(shelf_handle.bounds().size.width) > 1.0;
+        let scrollable = if measured {
+            max_x > 0.5
+        } else {
+            total_count > 2
+        };
 
         let mut header_left = div()
             .flex()
@@ -542,6 +557,8 @@ impl GalleryWindow {
                 },
             ));
         if scrollable {
+            let can_left = offset_x < -0.5;
+            let can_right = !measured || offset_x > -max_x + 0.5;
             let left_handle = shelf_handle.clone();
             let right_handle = shelf_handle.clone();
             let left_id = fx::key(("shelf-left", &row_key));
@@ -551,11 +568,10 @@ impl GalleryWindow {
                     left_id,
                     format!("{shelf_id}-left"),
                     true,
+                    can_left,
                     palette,
                     cx.listener(move |_, _, _, cx| {
-                        let offset = left_handle.offset();
-                        let next_x = (f32::from(offset.x) + SHELF_SCROLL_STEP).min(0.0);
-                        left_handle.set_offset(point(px(next_x), offset.y));
+                        nudge_shelf(&left_handle, SHELF_SCROLL_STEP);
                         cx.notify();
                     }),
                     cx,
@@ -564,12 +580,10 @@ impl GalleryWindow {
                     right_id,
                     format!("{shelf_id}-right"),
                     false,
+                    can_right,
                     palette,
                     cx.listener(move |_, _, _, cx| {
-                        let offset = right_handle.offset();
-                        let max = f32::from(right_handle.max_offset().x).max(0.0);
-                        let next_x = (f32::from(offset.x) - SHELF_SCROLL_STEP).max(-max);
-                        right_handle.set_offset(point(px(next_x), offset.y));
+                        nudge_shelf(&right_handle, -SHELF_SCROLL_STEP);
                         cx.notify();
                     }),
                     cx,
@@ -602,20 +616,22 @@ impl GalleryWindow {
             })
             .collect::<Vec<_>>();
 
+        // Tiles are direct flex children. A row stretched to the shelf reports
+        // no overflow, so the arrows, Shift-scroll and the touchpad cannot move.
+        // Vertical wheel stays on the page: the platform puts Shift-scroll and
+        // horizontal touchpad gestures on X, and the axis lock keeps them there.
         let shelf = div()
             .id(eid(shelf_id))
             .w_full()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .gap(px(SHELF_GAP))
+            .pb(px(4.0))
             .overflow_x_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&shelf_handle)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_stretch()
-                    .gap(px(8.0))
-                    .pb(px(4.0))
-                    .children(tiles),
-            );
+            .children(tiles);
 
         div()
             .flex()
@@ -633,13 +649,14 @@ impl GalleryWindow {
         fx_id: u64,
         element_id: String,
         left: bool,
+        enabled: bool,
         palette: &Palette,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let hover = self.fx.toggle(
             fx::key(("shelf-btn-fx", fx_id)),
-            self.hovered == Some(fx_id),
+            enabled && self.hovered == Some(fx_id),
             fx::FASTER,
         );
         let angle = if left {
@@ -647,26 +664,33 @@ impl GalleryWindow {
         } else {
             -std::f32::consts::FRAC_PI_2
         };
-        div()
+        let mut button = div()
             .id(eid(element_id))
             .size(px(22.0))
             .rounded(px(palette.control_radius))
-            .bg(palette.subtle_fill.opacity(hover))
             .flex()
             .items_center()
             .justify_center()
-            .cursor_pointer()
-            .on_hover(self.hover_listener(fx_id, cx))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |event, window, cx| {
-                cx.stop_propagation();
-                on_click(event, window, cx);
-            })
+            .opacity(if enabled { 1.0 } else { 0.35 });
+        if enabled {
+            button = button
+                .bg(palette.subtle_fill.opacity(hover))
+                .cursor_pointer()
+                .on_hover(self.hover_listener(fx_id, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |event, window, cx| {
+                    cx.stop_propagation();
+                    on_click(event, window, cx);
+                });
+        }
+        button
             .child(
                 icon(
                     "fluent-chevron-down",
                     12.0,
-                    palette.text_tertiary.mix(palette.text_primary, hover),
+                    palette
+                        .text_tertiary
+                        .mix(palette.text_primary, if enabled { hover } else { 0.0 }),
                 )
                 .with_transformation(Transformation::rotate(radians(angle))),
             )
@@ -954,6 +978,7 @@ impl Render for GalleryWindow {
                 .id("gallery-rows-scroll")
                 .size_full()
                 .overflow_y_scroll()
+                .restrict_scroll_to_axis()
                 .track_scroll(&self.scroll)
                 .pr(px(10.0))
                 .flex()

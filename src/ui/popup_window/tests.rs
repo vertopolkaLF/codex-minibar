@@ -1401,7 +1401,10 @@ fn every_enabled_instance_combination_has_matching_tabs() {
             // Every enabled instance is shown by exactly one tab, and the
             // tab points at that instance's own snapshot.
             for provider in &enabled {
-                let showing = tabs.iter().filter(|tab| tab.shows(*provider)).count();
+                let showing = tabs
+                    .iter()
+                    .filter(|tab| tab_members(&ui.settings.instances, **tab).contains(provider))
+                    .count();
                 assert_eq!(showing, 1, "mask={mask} {mode:?} {provider:?}");
                 let tab = tab_for_provider(&ui, *provider).unwrap();
                 assert!(tab_members(&ui.settings.instances, tab).contains(provider));
@@ -1631,43 +1634,58 @@ fn home_instances_move_independently_and_restore_hidden_positions() {
     for instance in &mut settings.instances {
         instance.enabled = matches!(instance.driver, ProviderKind::Claude | ProviderKind::Cursor);
     }
+    let work_id = ProviderId::new(ProviderKind::Claude, "claude-work");
+    settings
+        .instance_mut(work_id)
+        .unwrap()
+        .show_individually_on_home = true;
     let primary = HomeWidgetId::provider(id(ProviderKind::Claude));
     let work = HomeWidgetId("claude-work".into());
+    let group = HomeWidgetId::group(ProviderKind::Claude, None);
     let cursor = HomeWidgetId::provider(id(ProviderKind::Cursor));
     let mut ui = ui_from(&settings);
     assert_ne!(primary, work);
     let initial = home_widget_order(&ui);
-    let primary_was_right = home_widget_right_column(&ui, false).contains(&primary);
+    let visible = visible_home_widgets(&ui, false);
+    assert!(visible.contains(&work));
+    assert!(visible.contains(&group));
+    assert!(initial.contains(&primary));
+    assert!(!visible.contains(&primary));
+    let group_was_right = home_widget_right_column(&ui, false).contains(&group);
     let (order, right) = home_widget_drop_layout(&ui, &work, &cursor, Some(1), false).unwrap();
     assert_eq!(
         order.iter().position(|w| w == &primary),
         initial.iter().position(|w| w == &primary)
     );
+    assert_eq!(
+        order.iter().position(|w| w == &group),
+        initial.iter().position(|w| w == &group)
+    );
     assert!(right.contains(&work));
-    assert_eq!(right.contains(&primary), primary_was_right);
+    assert_eq!(right.contains(&group), group_was_right);
     settings.popup_home_order = order;
     settings.popup_home_right_column = Some(right);
     let restored: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
     assert_eq!(restored.popup_home_order, settings.popup_home_order);
     ui = ui_from(&restored);
-    // Hiding an instance from Home keeps its slot.
+    // Hiding an individual account from a group keeps its slot.
     settings
-        .instance_mut(ProviderId::new(ProviderKind::Claude, "claude-work"))
+        .instance_mut(work_id)
         .unwrap()
-        .show_on_home = false;
+        .show_individually_on_home = false;
     ui.set_settings(settings.clone());
     assert!(!visible_home_widgets(&ui, false).contains(&work));
     let hidden_slot = home_widget_order(&ui)
         .iter()
         .position(|w| w == &work)
         .unwrap();
-    let (order, _) = home_widget_drop_layout(&ui, &primary, &cursor, None, false).unwrap();
+    let (order, _) = home_widget_drop_layout(&ui, &group, &cursor, None, false).unwrap();
     assert_eq!(order.iter().position(|w| w == &work), Some(hidden_slot));
     settings.popup_home_order = order;
     settings
-        .instance_mut(ProviderId::new(ProviderKind::Claude, "claude-work"))
+        .instance_mut(work_id)
         .unwrap()
-        .show_on_home = true;
+        .show_individually_on_home = true;
     ui.set_settings(settings.clone());
     assert!(visible_home_widgets(&ui, false).contains(&work));
     assert!(home_widget_right_column(&ui, false).contains(&work));
@@ -1689,8 +1707,14 @@ fn new_instances_join_home_after_their_driver() {
         .iter()
         .position(|w| w == &HomeWidgetId::provider(id(ProviderKind::Claude)))
         .unwrap();
-    assert_eq!(order[claude + 1], HomeWidgetId("claude-work".into()));
-    assert_eq!(visible_home_widgets(&ui, false).len(), 3);
+    let group = HomeWidgetId::group(ProviderKind::Claude, None);
+    assert_eq!(order[claude + 1], group);
+    assert_eq!(order[claude + 2], HomeWidgetId("claude-work".into()));
+    let visible = visible_home_widgets(&ui, false);
+    assert_eq!(visible.len(), 2);
+    assert!(visible.contains(&group));
+    assert!(visible.contains(&HomeWidgetId::provider(id(ProviderKind::Cursor))));
+    assert!(!visible.contains(&HomeWidgetId("claude-work".into())));
     assert_eq!(
         home_widget_right_column(&ui, false),
         visible_home_widgets(&ui, false)
