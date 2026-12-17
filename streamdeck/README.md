@@ -10,12 +10,12 @@ outage does not blank the keys. Countdowns still repaint locally every second.
 With no visible keys, snapshot polling pauses. The Property Inspector requests
 the provider catalog on opening and every 30 seconds while open.
 
-Each key selects one provider instance. The Property Inspector lists the
-enabled instances reported by Minibar (plus any instance a key already
+Each key selects one provider instance or an account group (Shared or named). The Property Inspector lists the
+enabled instances and account groups reported by Minibar (plus any target a key already
 references, marked disabled or unavailable); while Minibar is not running it
-falls back to the built-in providers. A removed or disabled instance stays
+falls back to the built-in providers. A removed, disbanded, or disabled target stays
 unavailable instead of showing another instance's quota. When a driver has
-several enabled instances, logo watermarks carry the instance badge.
+several enabled instances, logo watermarks carry the instance badge (and named groups carry their group badge).
 
 Keys saved before provider instances migrate automatically: a Claude/Codex
 key on the Default account selects the primary instance (the driver id) and

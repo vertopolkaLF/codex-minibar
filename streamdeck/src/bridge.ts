@@ -16,7 +16,10 @@ export interface MetricInfo {
   label: string;
 }
 
-/** One provider instance. The primary instance keeps the driver id. */
+/**
+ * One provider instance or account group. The primary instance keeps the
+ * driver id; account groups use `group:<driver>` or `group:<driver>:<name>`.
+ */
 export interface ProviderInfo {
   id: string;
   kind: string;
@@ -32,6 +35,9 @@ export interface WindowSnapshot {
   remaining_percent: number | null;
   resets_at: string | null;
   duration_minutes: number | null;
+  used_total?: number | null;
+  remaining_total?: number | null;
+  capacity?: number | null;
 }
 
 export interface AdditionalSnapshot {
@@ -49,7 +55,10 @@ export interface MetricSnapshot {
 }
 
 export interface ProviderSnapshot {
-  /** Provider instance id; the primary instance keeps the driver id. */
+  /**
+   * Provider instance id or account group id (`group:<driver>` or
+   * `group:<driver>:<name>`); the primary instance keeps the driver id.
+   */
   id: string;
   /** Driver id shared by every instance of a driver, e.g. `claude`. */
   kind: string;

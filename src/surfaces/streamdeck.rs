@@ -5,6 +5,7 @@
 //! Minibar for sanitized quota snapshots or popup actions.
 
 use std::{
+    collections::HashSet,
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -24,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     app::AppState,
     providers::instances::ProviderId,
-    providers::registry,
+    providers::registry::{self, ProviderKind},
+    quota::limits::ProviderLimits,
     quota::widget_data::{self, ProviderSnapshot},
 };
 
@@ -84,6 +86,13 @@ const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Popup page requested by a Stream Deck key press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopupTarget {
+    Provider(ProviderId),
+    Accounts(ProviderId),
+}
+
 /// Commands that must be executed by the existing tray/UI bridge thread.
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -92,7 +101,7 @@ pub enum Command {
         provider: ProviderId,
     },
     OpenPopup {
-        provider: Option<ProviderId>,
+        target: Option<PopupTarget>,
     },
     RefreshData,
     #[cfg(not(windows))]
@@ -469,19 +478,19 @@ fn handle_request(
             },
         },
         Request::OpenPopup { provider, .. } => {
-            let provider = match provider {
-                Some(id) => match ProviderId::lookup(&id) {
-                    Some(provider) => Some(provider),
-                    None => {
-                        return Response::Error {
-                            ok: false,
-                            error: format!("unknown provider: {id}"),
-                        };
+            let target = match provider {
+                Some(id) => {
+                    let entries = published_entries();
+                    match resolve_popup_target(&entries, &id) {
+                        Ok(target) => target,
+                        Err(error) => {
+                            return Response::Error { ok: false, error };
+                        }
                     }
-                },
+                }
                 None => None,
             };
-            match commands_tx.send(Command::OpenPopup { provider }) {
+            match commands_tx.send(Command::OpenPopup { target }) {
                 Ok(()) => Response::Accepted { ok: true },
                 Err(error) => Response::Error {
                     ok: false,
@@ -492,32 +501,167 @@ fn handle_request(
     }
 }
 
+#[derive(Clone, Debug)]
+struct PublishedEntry {
+    provider: ProviderId,
+    enabled: bool,
+    group: Option<String>,
+    standalone: bool,
+}
+
+impl PublishedEntry {
+    fn in_group(&self, driver: ProviderKind, group_name: &str) -> bool {
+        self.provider.kind() == driver
+            && if group_name.is_empty() {
+                !self.standalone && self.group.is_none()
+            } else {
+                self.group.as_deref() == Some(group_name)
+            }
+    }
+}
+
+fn published_entries() -> Vec<PublishedEntry> {
+    let enabled = crate::providers::instances::published_enabled_providers();
+    crate::providers::instances::published_providers()
+        .into_iter()
+        .map(|provider| PublishedEntry {
+            provider,
+            enabled: enabled.contains(&provider),
+            group: provider.account_group(),
+            standalone: provider.is_standalone(),
+        })
+        .collect()
+}
+
+fn group_members(
+    entries: &[PublishedEntry],
+    driver: ProviderKind,
+    group_name: &str,
+    enabled_only: bool,
+) -> Vec<ProviderId> {
+    entries
+        .iter()
+        .filter(|entry| (!enabled_only || entry.enabled) && entry.in_group(driver, group_name))
+        .map(|entry| entry.provider)
+        .collect()
+}
+
+fn named_group_names(entries: &[PublishedEntry], driver: ProviderKind) -> Vec<String> {
+    let mut names = entries
+        .iter()
+        .filter(|entry| entry.provider.kind() == driver)
+        .filter_map(|entry| entry.group.clone())
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn resolve_popup_target(
+    entries: &[PublishedEntry],
+    id: &str,
+) -> Result<Option<PopupTarget>, String> {
+    if let Some((driver, group_name)) = widget_data::parse_group_id(id) {
+        let members = group_members(entries, driver, group_name, true);
+        return Ok(members.first().copied().map(PopupTarget::Accounts));
+    }
+    ProviderId::lookup(id)
+        .map(|provider| Some(PopupTarget::Provider(provider)))
+        .ok_or_else(|| format!("unknown provider: {id}"))
+}
+
 fn build_catalog(state: &AppState) -> Vec<ProviderInfo> {
     let limits = state
         .limits
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let enabled = crate::providers::instances::published_enabled_providers();
-    crate::providers::instances::published_providers()
-        .into_iter()
-        .map(|provider| {
-            let kind = provider.kind();
-            let descriptor = registry::descriptor(kind);
-            let metrics = widget_data::metric_catalog(kind, limits.get(provider))
-                .into_iter()
-                .map(|(id, label)| MetricInfo { id, label })
-                .collect();
-            ProviderInfo {
-                id: provider.id().into(),
-                kind: descriptor.id.into(),
-                name: provider.qualified_name(),
-                badge: provider.badge().map(|badge| badge.text),
-                enabled: enabled.contains(&provider),
-                icon: registry::icon(kind).into(),
-                metrics,
+    let entries = published_entries();
+    build_catalog_for(&entries, &limits)
+}
+
+fn build_catalog_for(entries: &[PublishedEntry], limits: &ProviderLimits) -> Vec<ProviderInfo> {
+    let mut catalog = Vec::new();
+    let mut seen_drivers = HashSet::new();
+
+    for entry in entries {
+        let driver = entry.provider.kind();
+        let descriptor = registry::descriptor(driver);
+        if seen_drivers.insert(driver) {
+            let all_shared = group_members(entries, driver, "", false);
+            if all_shared.len() >= 2 {
+                let enabled_shared = group_members(entries, driver, "", true);
+                let metric_members = if enabled_shared.is_empty() {
+                    &all_shared
+                } else {
+                    &enabled_shared
+                };
+                catalog.push(group_provider_info(
+                    driver,
+                    "",
+                    None,
+                    enabled_shared.len() >= 2,
+                    metric_members,
+                    limits,
+                ));
             }
-        })
-        .collect()
+            for name in named_group_names(entries, driver) {
+                let all_named = group_members(entries, driver, &name, false);
+                let enabled_named = group_members(entries, driver, &name, true);
+                let metric_members = if enabled_named.is_empty() {
+                    &all_named
+                } else {
+                    &enabled_named
+                };
+                catalog.push(group_provider_info(
+                    driver,
+                    &name,
+                    Some(crate::providers::instances::badge_text("", &name)),
+                    !enabled_named.is_empty(),
+                    metric_members,
+                    limits,
+                ));
+            }
+        }
+
+        let metrics = widget_data::metric_catalog(driver, limits.get(entry.provider))
+            .into_iter()
+            .map(|(id, label)| MetricInfo { id, label })
+            .collect();
+        catalog.push(ProviderInfo {
+            id: entry.provider.id().into(),
+            kind: descriptor.id.into(),
+            name: entry.provider.qualified_name(),
+            badge: entry.provider.badge().map(|badge| badge.text),
+            enabled: entry.enabled,
+            icon: registry::icon(driver).into(),
+            metrics,
+        });
+    }
+    catalog
+}
+
+fn group_provider_info(
+    driver: ProviderKind,
+    group_name: &str,
+    badge: Option<String>,
+    enabled: bool,
+    metric_members: &[ProviderId],
+    limits: &ProviderLimits,
+) -> ProviderInfo {
+    let descriptor = registry::descriptor(driver);
+    let metrics = widget_data::group_metric_catalog(driver, metric_members, limits)
+        .into_iter()
+        .map(|(id, label)| MetricInfo { id, label })
+        .collect();
+    ProviderInfo {
+        id: widget_data::group_id(driver, group_name),
+        kind: descriptor.id.into(),
+        name: crate::surfaces::taskbar::model::group_title(driver, group_name),
+        badge,
+        enabled,
+        icon: registry::icon(driver).into(),
+        metrics,
+    }
 }
 
 /// The report `codex-minibar status` and the Linux D-Bus service publish.
@@ -537,19 +681,61 @@ fn build_snapshot(state: &AppState) -> Response {
         .limits
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entries = published_entries();
+    let now = Utc::now();
     Response::Snapshot {
         ok: true,
         protocol: PROTOCOL_VERSION,
-        observed_at: Utc::now(),
+        observed_at: now,
         executable: std::env::current_exe()
             .ok()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        providers: crate::providers::instances::published_providers()
-            .into_iter()
-            .map(|provider| widget_data::snapshot(provider, &limits))
-            .collect(),
+        providers: build_snapshot_providers(&entries, &limits, now),
     }
+}
+
+fn build_snapshot_providers(
+    entries: &[PublishedEntry],
+    limits: &ProviderLimits,
+    now: DateTime<Utc>,
+) -> Vec<ProviderSnapshot> {
+    let mut providers = Vec::new();
+    let mut seen_drivers = HashSet::new();
+
+    for entry in entries {
+        let driver = entry.provider.kind();
+        if seen_drivers.insert(driver) {
+            let driver_count = entries
+                .iter()
+                .filter(|other| other.provider.kind() == driver)
+                .count();
+            let enabled_shared = group_members(entries, driver, "", true);
+            if driver_count >= 2 && !enabled_shared.is_empty() {
+                providers.push(widget_data::group_snapshot(
+                    driver,
+                    "",
+                    &enabled_shared,
+                    limits,
+                    now,
+                ));
+            }
+            for name in named_group_names(entries, driver) {
+                let enabled_named = group_members(entries, driver, &name, true);
+                if !enabled_named.is_empty() {
+                    providers.push(widget_data::group_snapshot(
+                        driver,
+                        &name,
+                        &enabled_named,
+                        limits,
+                        now,
+                    ));
+                }
+            }
+        }
+        providers.push(widget_data::snapshot(entry.provider, limits));
+    }
+    providers
 }
 
 fn write_response(stream: &mut TcpStream, response: &Response) -> io::Result<()> {
@@ -776,5 +962,217 @@ mod tests {
                 descriptor.id
             );
         }
+    }
+
+    fn entry(
+        kind: ProviderKind,
+        id: &str,
+        enabled: bool,
+        group: Option<&str>,
+        standalone: bool,
+    ) -> PublishedEntry {
+        PublishedEntry {
+            provider: ProviderId::new(kind, id),
+            enabled,
+            group: group.map(str::to_owned),
+            standalone,
+        }
+    }
+
+    #[test]
+    fn catalog_and_snapshots_expose_shared_and_named_groups_in_driver_order() {
+        let a1 = ProviderId::primary(ProviderKind::Antigravity);
+        let a2 = ProviderId::new(ProviderKind::Antigravity, "antigravity-2");
+        let a_work = ProviderId::new(ProviderKind::Antigravity, "antigravity-work");
+        let a_solo = ProviderId::new(ProviderKind::Antigravity, "antigravity-solo");
+        let codex = ProviderId::primary(ProviderKind::Codex);
+
+        let entries = vec![
+            entry(ProviderKind::Codex, "codex", true, None, false),
+            entry(ProviderKind::Antigravity, "antigravity", true, None, false),
+            entry(
+                ProviderKind::Antigravity,
+                "antigravity-2",
+                true,
+                None,
+                false,
+            ),
+            entry(
+                ProviderKind::Antigravity,
+                "antigravity-work",
+                true,
+                Some("Work"),
+                false,
+            ),
+            entry(
+                ProviderKind::Antigravity,
+                "antigravity-solo",
+                true,
+                None,
+                true,
+            ),
+        ];
+
+        let mut limits = ProviderLimits::default();
+        limits.get_mut(a1).primary.used_percent = Some(20);
+        limits.get_mut(a2).primary.used_percent = Some(40);
+        limits.get_mut(a_work).primary.used_percent = Some(90);
+        limits.get_mut(a_solo).primary.used_percent = Some(10);
+        limits.get_mut(codex).primary.used_percent = Some(50);
+
+        let catalog = build_catalog_for(&entries, &limits);
+        let catalog_ids = catalog
+            .iter()
+            .map(|item| (item.id.as_str(), item.enabled, item.badge.as_deref()))
+            .collect::<Vec<_>>();
+        // Single-account Codex gets no group; Antigravity groups precede its instances.
+        assert_eq!(
+            catalog_ids,
+            vec![
+                ("codex", true, None),
+                ("group:antigravity", true, None),
+                ("group:antigravity:Work", true, Some("WO")),
+                ("antigravity", true, None),
+                ("antigravity-2", true, None),
+                ("antigravity-work", true, None),
+                ("antigravity-solo", true, None),
+            ]
+        );
+
+        let now = Utc::now();
+        let snapshots = build_snapshot_providers(&entries, &limits, now);
+        let shared = snapshots
+            .iter()
+            .find(|item| item.id == "group:antigravity")
+            .unwrap();
+        assert_eq!(shared.primary.remaining_total, Some(140));
+        assert_eq!(shared.primary.capacity, Some(200));
+
+        let work = snapshots
+            .iter()
+            .find(|item| item.id == "group:antigravity:Work")
+            .unwrap();
+        assert_eq!(work.primary.remaining_total, Some(10));
+        assert_eq!(work.primary.capacity, Some(100));
+        assert_eq!(work.badge.as_deref(), Some("WO"));
+
+        // Standalone account was excluded from Shared.
+        assert!(!snapshots.iter().any(|item| item.id == "group:codex"));
+    }
+
+    #[test]
+    fn partially_disabled_shared_group_keeps_snapshot_while_all_disabled_drops_it() {
+        let a1 = ProviderId::primary(ProviderKind::Antigravity);
+        let a2 = ProviderId::new(ProviderKind::Antigravity, "antigravity-2");
+        let a_work = ProviderId::new(ProviderKind::Antigravity, "antigravity-work");
+
+        let partial = vec![
+            entry(ProviderKind::Antigravity, "antigravity", true, None, false),
+            entry(
+                ProviderKind::Antigravity,
+                "antigravity-2",
+                false,
+                None,
+                false,
+            ),
+            entry(
+                ProviderKind::Antigravity,
+                "antigravity-work",
+                false,
+                Some("Work"),
+                false,
+            ),
+        ];
+
+        let mut limits = ProviderLimits::default();
+        limits.get_mut(a1).primary.used_percent = Some(25);
+        limits.get_mut(a2).primary.used_percent = Some(90);
+        limits.get_mut(a_work).primary.used_percent = Some(10);
+
+        let catalog = build_catalog_for(&partial, &limits);
+        let shared_info = catalog
+            .iter()
+            .find(|item| item.id == "group:antigravity")
+            .unwrap();
+        assert!(!shared_info.enabled);
+        let work_info = catalog
+            .iter()
+            .find(|item| item.id == "group:antigravity:Work")
+            .unwrap();
+        assert!(!work_info.enabled);
+
+        let now = Utc::now();
+        let snapshots = build_snapshot_providers(&partial, &limits, now);
+        let shared = snapshots
+            .iter()
+            .find(|item| item.id == "group:antigravity")
+            .expect("shared snapshot stays alive while one shared member is enabled");
+        assert_eq!(shared.primary.remaining_total, Some(75));
+        assert_eq!(shared.primary.capacity, Some(100));
+        assert!(
+            !snapshots
+                .iter()
+                .any(|item| item.id == "group:antigravity:Work"),
+            "all-disabled named group must not emit a snapshot"
+        );
+
+        let all_disabled = vec![
+            entry(ProviderKind::Antigravity, "antigravity", false, None, false),
+            entry(
+                ProviderKind::Antigravity,
+                "antigravity-2",
+                false,
+                None,
+                false,
+            ),
+        ];
+        assert!(
+            !build_snapshot_providers(&all_disabled, &limits, now)
+                .iter()
+                .any(|item| item.id == "group:antigravity")
+        );
+    }
+
+    #[test]
+    fn popup_target_resolves_groups_disabled_groups_and_unknown_ids() {
+        let a1 = ProviderId::primary(ProviderKind::Antigravity);
+        let a2 = ProviderId::new(ProviderKind::Antigravity, "antigravity-2");
+        let a_work = ProviderId::new(ProviderKind::Antigravity, "antigravity-work");
+        let entries = vec![
+            entry(ProviderKind::Antigravity, "antigravity", false, None, false),
+            entry(
+                ProviderKind::Antigravity,
+                "antigravity-2",
+                true,
+                None,
+                false,
+            ),
+            entry(
+                ProviderKind::Antigravity,
+                "antigravity-work",
+                false,
+                Some("Work"),
+                false,
+            ),
+        ];
+
+        assert_eq!(
+            resolve_popup_target(&entries, "group:antigravity"),
+            Ok(Some(PopupTarget::Accounts(a2)))
+        );
+        assert_eq!(
+            resolve_popup_target(&entries, "group:antigravity:Work"),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_popup_target(&entries, "antigravity"),
+            Ok(Some(PopupTarget::Provider(a1)))
+        );
+        assert_eq!(
+            resolve_popup_target(&entries, "antigravity-work"),
+            Ok(Some(PopupTarget::Provider(a_work)))
+        );
+        assert!(resolve_popup_target(&entries, "group:unknown").is_err());
+        assert!(resolve_popup_target(&entries, "no-such-provider").is_err());
     }
 }

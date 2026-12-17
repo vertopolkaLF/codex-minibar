@@ -719,11 +719,17 @@ impl Bridge {
                     crate::ui::popup_window::request_view(PendingPopupView::Provider(provider));
                     crate::ui::popup_window::ensure_shown(Origin::PrimaryMonitor);
                 }
-                crate::surfaces::streamdeck::Command::OpenPopup { provider } => {
-                    crate::ui::popup_window::toggle(
-                        Origin::PrimaryMonitor,
-                        Some(provider.map_or(PendingPopupView::Home, PendingPopupView::Provider)),
-                    );
+                crate::surfaces::streamdeck::Command::OpenPopup { target } => {
+                    let view = match target {
+                        None => PendingPopupView::Home,
+                        Some(crate::surfaces::streamdeck::PopupTarget::Provider(provider)) => {
+                            PendingPopupView::Provider(provider)
+                        }
+                        Some(crate::surfaces::streamdeck::PopupTarget::Accounts(anchor)) => {
+                            PendingPopupView::Accounts(anchor)
+                        }
+                    };
+                    crate::ui::popup_window::toggle(Origin::PrimaryMonitor, Some(view));
                 }
                 crate::surfaces::streamdeck::Command::OpenCommandPaletteSettings => {
                     crate::ui::settings_window::open_command_palette();

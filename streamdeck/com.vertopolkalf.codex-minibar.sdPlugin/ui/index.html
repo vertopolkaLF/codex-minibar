@@ -154,10 +154,21 @@
     function catalogEntry(id) {
       return catalog?.find(provider => provider.id === id);
     }
+    function parseGroupId(id) {
+      if (typeof id !== "string" || !id.startsWith("group:")) return null;
+      const rest = id.slice("group:".length);
+      const colon = rest.indexOf(":");
+      const driver = colon === -1 ? rest : rest.slice(0, colon);
+      if (!fallbackProviders[driver]) return null;
+      const name = colon === -1 ? "" : rest.slice(colon + 1).trim();
+      return { driver, name };
+    }
     // Instance ids are the driver id (primary) or `<driver>-…` (added later).
     function kindOf(id) {
       const live = catalogEntry(id);
       if (live) return live.kind;
+      const group = parseGroupId(id);
+      if (group) return group.driver;
       if (fallbackProviders[id]) return id;
       return Object.keys(fallbackProviders)
         .filter(kind => id.startsWith(`${kind}-`))
@@ -169,6 +180,12 @@
       return fallbackProviders[kindOf(id)]?.metrics ?? [];
     }
     function unavailableLabel(id) {
+      const group = parseGroupId(id);
+      if (group) {
+        const driverName = fallbackProviders[group.driver].name;
+        const groupLabel = `${driverName} · ${group.name || "Shared (default)"}`;
+        return catalog ? `Unavailable (${groupLabel})` : groupLabel;
+      }
       const kindName = fallbackProviders[kindOf(id)]?.name;
       if (!catalog && fallbackProviders[id]) return fallbackProviders[id].name;
       if (!catalog) return kindName ? `${kindName} (${id})` : id;

@@ -146,3 +146,126 @@ test("unknown provider icons omit the logo watermark rather than showing codex",
   assert.ok(!svg.includes("<g transform="));
   assert.match(svg, />UP</);
 });
+
+const groupSnapshot = {
+  providers: [
+    {
+      id: "group:antigravity",
+      kind: "antigravity",
+      source_id: "group:antigravity",
+      name: "Antigravity",
+      badge: null,
+      badge_rgb: null,
+      icon: "antigravity",
+      brand_rgb: [66, 133, 244],
+      account_name: null,
+      plan_type: null,
+      primary: { used_percent: 23, remaining_percent: 77, resets_at: null, duration_minutes: null, used_total: 70, remaining_total: 230, capacity: 300 },
+      secondary: { used_percent: 0, remaining_percent: 100, resets_at: null, duration_minutes: null, used_total: 0, remaining_total: 300, capacity: 300 },
+      additional: [],
+      metrics: [
+        {
+          id: "antigravity.gemini",
+          label: "Gemini 5h",
+          window: { used_percent: 23, remaining_percent: 77, resets_at: null, duration_minutes: null, used_total: 70, remaining_total: 230, capacity: 300 },
+        },
+        {
+          id: "antigravity.thirdParty",
+          label: "Claude + GPT 5h",
+          window: { used_percent: 50, remaining_percent: 50, resets_at: null, duration_minutes: null, used_total: 600, remaining_total: 600, capacity: 1200 },
+        },
+      ],
+    },
+    {
+      id: "group:antigravity:Work",
+      kind: "antigravity",
+      source_id: "group:antigravity:Work",
+      name: "Antigravity · Work",
+      badge: "WO",
+      badge_rgb: null,
+      icon: "antigravity",
+      brand_rgb: [66, 133, 244],
+      account_name: null,
+      plan_type: null,
+      primary: { used_percent: 0, remaining_percent: 100, resets_at: null, duration_minutes: null, used_total: 0, remaining_total: 1200, capacity: 1200 },
+      secondary: { used_percent: 0, remaining_percent: 100, resets_at: null, duration_minutes: null, used_total: 0, remaining_total: 1200, capacity: 1200 },
+      additional: [],
+      metrics: [
+        {
+          id: "antigravity.gemini",
+          label: "Gemini 5h",
+          window: { used_percent: 0, remaining_percent: 100, resets_at: null, duration_minutes: null, used_total: 0, remaining_total: 1200, capacity: 1200 },
+        },
+      ],
+    },
+    instance("codex", "codex", 10),
+  ],
+};
+
+test("group snapshots render summed totals while normalizing fills to capacity", () => {
+  const base = { provider: "group:antigravity", singleMetricId: "antigravity.gemini", resetDisplay: "hidden" };
+
+  const ring = decodeURIComponent(renderIndicator(groupSnapshot, normalizeSettings({ ...base, presentation: "rings" }), true));
+  assert.match(ring, />230%</);
+  // 230/300 = 76.67% fill (< 100%), so it must NOT render the solid 100% single-circle path.
+  assert.match(ring, /stroke-dasharray=/);
+
+  const usedRing = decodeURIComponent(renderIndicator(groupSnapshot, normalizeSettings({ ...base, presentation: "rings", valueMode: "used" }), true));
+  assert.match(usedRing, />70%</);
+
+  const bars = decodeURIComponent(renderIndicator(groupSnapshot, normalizeSettings({ ...base, presentation: "bars" }), true));
+  assert.match(bars, /width="92"/);
+
+  const horiz = decodeURIComponent(renderIndicator(groupSnapshot, normalizeSettings({ ...base, presentation: "progress_horizontal" }), true));
+  assert.match(horiz, />230%</);
+  assert.match(horiz, /width="110\.40"/);
+
+  const vert = decodeURIComponent(renderIndicator(groupSnapshot, normalizeSettings({ ...base, presentation: "progress_vertical" }), true));
+  assert.match(vert, />230%</);
+  assert.match(vert, /height="110\.40"/);
+
+  const rail = decodeURIComponent(renderIndicator(groupSnapshot, normalizeSettings({ ...base, presentation: "progress_rail" }), true));
+  assert.match(rail, />230%</);
+  assert.match(rail, /height="110\.40"/);
+});
+
+test("four-digit group sums fit inside numbers and rings", () => {
+  const workRing = decodeURIComponent(renderIndicator(groupSnapshot, normalizeSettings({
+    provider: "group:antigravity:Work",
+    singleMetricId: "antigravity.gemini",
+    presentation: "rings",
+    providerMark: "logo",
+  }), true));
+  assert.match(workRing, />1200%</);
+  assert.match(workRing, /font-size="26"/);
+  assert.match(workRing, />WO</);
+
+  const sharedRing = decodeURIComponent(renderIndicator(groupSnapshot, normalizeSettings({
+    provider: "group:antigravity",
+    singleMetricId: "antigravity.gemini",
+    presentation: "rings",
+    providerMark: "logo",
+  }), true));
+  assert.doesNotMatch(sharedRing, />WO</);
+
+  const numbers = decodeURIComponent(renderIndicator(groupSnapshot, normalizeSettings({
+    provider: "group:antigravity:Work",
+    singleMetricId: "antigravity.gemini",
+    presentation: "numbers",
+    resetDisplay: "hidden",
+  }), true));
+  assert.match(numbers, />1200%</);
+  assert.doesNotMatch(numbers, /font-size="72"/);
+});
+
+test("missing or disbanded groups stay unavailable and cycling supports group ids", () => {
+  assert.equal(selectedProvider(groupSnapshot, normalizeSettings({ provider: "group:antigravity:Gone" })), null);
+
+  const cycling = normalizeSettings({
+    clickAction: "cycle_provider",
+    cycleProviders: ["group:antigravity", "codex"],
+    cycleIndex: 0,
+  });
+  assert.equal(selectedProvider(groupSnapshot, cycling).id, "group:antigravity");
+  assert.equal(selectedProvider(groupSnapshot, { ...cycling, cycleIndex: 1 }).id, "codex");
+});

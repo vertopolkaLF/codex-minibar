@@ -523,7 +523,18 @@ export function watchedMetrics(provider: ProviderSnapshot, settings: ActionSetti
 }
 
 function displayedValue(row: MetricRow, settings: ActionSettings): number | null {
-  return settings.valueMode === "used" ? row.window.used_percent : row.window.remaining_percent;
+  return settings.valueMode === "used"
+    ? (row.window.used_total ?? row.window.used_percent)
+    : (row.window.remaining_total ?? row.window.remaining_percent);
+}
+
+function fillPercent(row: MetricRow, settings: ActionSettings): number | null {
+  if (row.window.capacity != null && row.window.capacity > 0) {
+    const total = settings.valueMode === "used" ? row.window.used_total : row.window.remaining_total;
+    return total == null ? null : Math.max(0, Math.min(100, (total / row.window.capacity) * 100));
+  }
+  const raw = settings.valueMode === "used" ? row.window.used_percent : row.window.remaining_percent;
+  return raw == null ? null : Math.max(0, Math.min(100, raw));
 }
 
 /** Even-burn marker, matching Minibar's `LimitWindow::pace_tip`. Indicator only — no copy. */
@@ -553,6 +564,7 @@ function formatPercent(value: number | null, settings: ActionSettings): string {
 }
 
 function fittedFontSize(text: string, base: number): number {
+  if (text.length >= 5) return Math.max(15, base - 10);
   if (text.length >= 4) return Math.max(18, base - 6);
   if (text.length >= 3) return Math.max(20, base - 2);
   return base;
@@ -659,7 +671,8 @@ function renderNumbers(rows: MetricRow[], settings: ActionSettings): string {
   const numbers = rows.map((row, index) => {
     const value = displayedValue(row, settings);
     const text = formatPercent(value, settings);
-    return `<text x="72" y="${positions[index]}" text-anchor="middle" font-family="${font}" font-size="${fontSize}" font-weight="700" fill="${statusColor(row.window.remaining_percent)}">${text}</text>`;
+    const rowFontSize = text.length >= 4 ? fillFittedSize(text, fontSize) : fontSize;
+    return `<text x="72" y="${positions[index]}" text-anchor="middle" font-family="${font}" font-size="${rowFontSize}" font-weight="700" fill="${statusColor(row.window.remaining_percent)}">${text}</text>`;
   }).join("");
   const reset = settings.showCountdown ? formatCountdown(nearestReset(rows)) : null;
   const footer = reset ? `<text x="72" y="140" text-anchor="middle" font-family="${font}" font-size="12" fill="#8490a3">${escapeXml(reset)}</text>` : "";
@@ -672,7 +685,7 @@ function renderBars(rows: MetricRow[], settings: ActionSettings): string {
   const totalHeight = rows.length * barHeight + (rows.length - 1) * gap;
   const firstY = (112 - totalHeight) / 2;
   const bars = rows.map((row, index) => {
-    const value = Math.max(0, Math.min(100, displayedValue(row, settings) ?? 0));
+    const value = fillPercent(row, settings) ?? 0;
     const y = firstY + index * (barHeight + gap);
     const color = statusColor(row.window.remaining_percent);
     const pace = rowPaceMarkup(row, settings, percent => horizontalFillPace(12, y, 120, barHeight, percent, "full"));
@@ -803,13 +816,13 @@ function renderProgress(rows: MetricRow[], settings: ActionSettings, provider: P
   if (rows.length === 1) {
     const row = rows[0];
     const color = statusColor(row.window.remaining_percent);
-    const value = displayedValue(row, settings);
-    const percent = formatPercent(value, settings);
-    const textColor = progressTextColor(value, color, orientation);
+    const fillVal = fillPercent(row, settings);
+    const percent = formatPercent(displayedValue(row, settings), settings);
+    const textColor = progressTextColor(fillVal, color, orientation);
     const reset = resetCopy(row.window, settings.resetDisplay);
     const overlay = fillCanvasOverlay(settings, provider, percent, reset, textColor, mark === "text");
     const track = `<rect width="144" height="144" fill="${darkenStatusColor(color)}"/>`;
-    const fill = progressFill(value, color, orientation);
+    const fill = progressFill(fillVal, color, orientation);
     const pace = rowPaceMarkup(row, settings, p => orientation === "horizontal"
       ? horizontalFillPace(0, 0, 144, 144, p, "small")
       : verticalFillPace(0, 0, 144, 144, p, "small"));
@@ -819,8 +832,8 @@ function renderProgress(rows: MetricRow[], settings: ActionSettings, provider: P
   const segmentSize = 144 / rows.length;
   const body = rows.map((row, index) => {
     const color = statusColor(row.window.remaining_percent);
-    const value = displayedValue(row, settings);
-    const percent = formatPercent(value, settings);
+    const fillVal = fillPercent(row, settings);
+    const percent = formatPercent(displayedValue(row, settings), settings);
     const reset = resetCopy(row.window, settings.resetDisplay);
     const showReset = reset !== null && rows.length === 2 && orientation === "horizontal";
     const slotWidth = orientation === "vertical" ? segmentSize : 144;
@@ -835,16 +848,16 @@ function renderProgress(rows: MetricRow[], settings: ActionSettings, provider: P
         ? y + segmentSize / 2 + fontSize * 0.22
         : y + segmentSize / 2 + fontSize * 0.36;
       const resetMarkup = showReset && reset
-        ? `<text x="72" y="${(y + segmentSize - 10).toFixed(1)}" text-anchor="middle" font-family="${font}" font-size="15" font-weight="600" fill="${progressTextColor(value, color, orientation)}">${escapeXml(reset.value)}</text>`
+        ? `<text x="72" y="${(y + segmentSize - 10).toFixed(1)}" text-anchor="middle" font-family="${font}" font-size="15" font-weight="600" fill="${progressTextColor(fillVal, color, orientation)}">${escapeXml(reset.value)}</text>`
         : "";
       const pace = rowPaceMarkup(row, settings, p => horizontalFillPace(0, y, 144, segmentSize, p, "small"));
-      return `<rect x="0" y="${y}" width="144" height="${segmentSize}" fill="${darkenStatusColor(color)}"/>${progressFill(value, color, orientation, 0, y, 144, segmentSize)}${pace}<text x="72" y="${textY.toFixed(1)}" text-anchor="middle" font-family="${font}" font-size="${fontSize}" font-weight="700" fill="${progressTextColor(value, color, orientation)}">${escapeXml(percent)}</text>${resetMarkup}`;
+      return `<rect x="0" y="${y}" width="144" height="${segmentSize}" fill="${darkenStatusColor(color)}"/>${progressFill(fillVal, color, orientation, 0, y, 144, segmentSize)}${pace}<text x="72" y="${textY.toFixed(1)}" text-anchor="middle" font-family="${font}" font-size="${fontSize}" font-weight="700" fill="${progressTextColor(fillVal, color, orientation)}">${escapeXml(percent)}</text>${resetMarkup}`;
     }
     const x = segmentSize * index;
     const textX = x + segmentSize / 2;
     const textY = 72 + fontSize * 0.36;
     const pace = rowPaceMarkup(row, settings, p => verticalFillPace(x, 0, segmentSize, 144, p, "small"));
-    return `<rect x="${x}" y="0" width="${segmentSize}" height="144" fill="${darkenStatusColor(color)}"/>${progressFill(value, color, orientation, x, 0, segmentSize, 144)}${pace}<text x="${textX}" y="${textY}" text-anchor="middle" font-family="${font}" font-size="${fontSize}" font-weight="700" fill="${progressTextColor(value, color, orientation)}">${escapeXml(percent)}</text>`;
+    return `<rect x="${x}" y="0" width="${segmentSize}" height="144" fill="${darkenStatusColor(color)}"/>${progressFill(fillVal, color, orientation, x, 0, segmentSize, 144)}${pace}<text x="${textX}" y="${textY}" text-anchor="middle" font-family="${font}" font-size="${fontSize}" font-weight="700" fill="${progressTextColor(fillVal, color, orientation)}">${escapeXml(percent)}</text>`;
   }).join("");
   return svg(`${body}${watermark}`);
 }
@@ -860,8 +873,8 @@ function renderProgressRail(rows: MetricRow[], settings: ActionSettings, provide
   if (rows.length === 1) {
     const row = rows[0];
     const color = statusColor(row.window.remaining_percent);
-    const value = displayedValue(row, settings);
-    const percent = formatPercent(value, settings);
+    const fillVal = fillPercent(row, settings);
+    const percent = formatPercent(displayedValue(row, settings), settings);
     const reset = resetCopy(row.window, settings.resetDisplay);
     const percentSize = fillFittedSize(percent, reset ? 40 : 46, textMax);
     const percentY = Math.round(72 + percentSize * 0.36);
@@ -873,7 +886,7 @@ function renderProgressRail(rows: MetricRow[], settings: ActionSettings, provide
       ? `<text x="${textX}" y="128" text-anchor="start" font-family="${font}" font-size="22" font-weight="600" fill="#ececec">${escapeXml(reset.value)}</text>`
       : "";
     const track = `<rect x="0" y="0" width="${railWidth}" height="144" fill="${darkenStatusColor(color)}"/>`;
-    const fill = progressFill(value, color, "vertical", 0, 0, railWidth, 144);
+    const fill = progressFill(fillVal, color, "vertical", 0, 0, railWidth, 144);
     const pace = rowPaceMarkup(row, settings, p => verticalFillPace(0, 0, railWidth, 144, p, "full"));
     return svg(`<rect width="144" height="144" fill="#000"/>${track}${fill}${pace}${watermark}${name}<text x="${textX}" y="${percentY}" text-anchor="start" font-family="${font}" font-size="${percentSize}" font-weight="700" fill="${color}">${escapeXml(percent)}</text>${resetMarkup}`);
   }
@@ -881,8 +894,8 @@ function renderProgressRail(rows: MetricRow[], settings: ActionSettings, provide
   const bandHeight = 144 / rows.length;
   const body = rows.map((row, index) => {
     const color = statusColor(row.window.remaining_percent);
-    const value = displayedValue(row, settings);
-    const percent = formatPercent(value, settings);
+    const fillVal = fillPercent(row, settings);
+    const percent = formatPercent(displayedValue(row, settings), settings);
     const reset = resetCopy(row.window, settings.resetDisplay);
     const showReset = reset !== null && rows.length === 2;
     const fontSize = fillFittedSize(percent, showReset ? 24 : rows.length === 2 ? 30 : 22, textMax);
@@ -894,7 +907,7 @@ function renderProgressRail(rows: MetricRow[], settings: ActionSettings, provide
       ? `<text x="${textX}" y="${(y + bandHeight - 10).toFixed(1)}" text-anchor="start" font-family="${font}" font-size="16" font-weight="600" fill="#ececec">${escapeXml(reset.value)}</text>`
       : "";
     const pace = rowPaceMarkup(row, settings, p => verticalFillPace(0, y, railWidth, bandHeight, p, "full"));
-    return `<rect x="0" y="${y}" width="${railWidth}" height="${bandHeight}" fill="${darkenStatusColor(color)}"/>${progressFill(value, color, "vertical", 0, y, railWidth, bandHeight)}${pace}<text x="${textX}" y="${textY.toFixed(1)}" text-anchor="start" font-family="${font}" font-size="${fontSize}" font-weight="700" fill="${color}">${escapeXml(percent)}</text>${resetMarkup}`;
+    return `<rect x="0" y="${y}" width="${railWidth}" height="${bandHeight}" fill="${darkenStatusColor(color)}"/>${progressFill(fillVal, color, "vertical", 0, y, railWidth, bandHeight)}${pace}<text x="${textX}" y="${textY.toFixed(1)}" text-anchor="start" font-family="${font}" font-size="${fontSize}" font-weight="700" fill="${color}">${escapeXml(percent)}</text>${resetMarkup}`;
   }).join("");
   return svg(`<rect width="144" height="144" fill="#000"/>${watermark}${body}`);
 }
@@ -953,9 +966,9 @@ function fadedRingArc(cx: number, cy: number, radius: number, value: number, col
 }
 
 function renderSingleRing(row: MetricRow, settings: ActionSettings, provider: ProviderSnapshot): string {
-  const rawValue = displayedValue(row, settings);
-  const value = rawValue === null ? -1 : Math.max(0, Math.min(100, rawValue));
-  const percent = formatPercent(rawValue, settings);
+  const fillVal = fillPercent(row, settings);
+  const value = fillVal === null ? -1 : fillVal;
+  const percent = formatPercent(displayedValue(row, settings), settings);
   const fontSize = fittedFontSize(percent, 36);
   const color = statusColor(row.window.remaining_percent);
   const reset = resetCopy(row.window, settings.resetDisplay);
@@ -977,10 +990,10 @@ function renderSingleRing(row: MetricRow, settings: ActionSettings, provider: Pr
 }
 
 function ringValue(row: MetricRow, settings: ActionSettings): { value: number; percent: string; color: string } {
-  const rawValue = displayedValue(row, settings);
+  const fillVal = fillPercent(row, settings);
   return {
-    value: rawValue === null ? -1 : Math.max(0, Math.min(100, rawValue)),
-    percent: formatPercent(rawValue, settings),
+    value: fillVal === null ? -1 : fillVal,
+    percent: formatPercent(displayedValue(row, settings), settings),
     color: statusColor(row.window.remaining_percent),
   };
 }

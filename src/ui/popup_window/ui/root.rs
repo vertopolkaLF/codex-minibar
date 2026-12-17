@@ -730,13 +730,25 @@ impl PopupRoot {
         cx.notify();
     }
 
+    fn accounts_view(&mut self, anchor: ProviderId) -> Option<PopupView> {
+        self.account_selection.remove(&anchor);
+        let view = PopupView::Accounts(anchor);
+        if self.view_available(view) {
+            Some(view)
+        } else {
+            model::tab_for_provider(&self.ui, anchor)
+        }
+    }
+
     /// Opens a page. An instance inside a grouped tab opens its group with
     /// that instance selected in the switcher.
     pub(crate) fn select_view(&mut self, view: PopupView, cx: &mut Context<Self>) {
         let view = match view {
             PopupView::Accounts(anchor) => {
-                self.account_selection.remove(&anchor);
-                view
+                let Some(resolved) = self.accounts_view(anchor) else {
+                    return;
+                };
+                resolved
             }
             PopupView::Provider(provider) => {
                 let Some(tab) = model::tab_for_provider(&self.ui, provider) else {
@@ -1061,10 +1073,7 @@ impl PopupRoot {
     fn open_requested_view(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = take_popup_view_request() {
             let view = match view {
-                PendingPopupView::Accounts(id) => {
-                    self.account_selection.remove(&id);
-                    Some(PopupView::Accounts(id))
-                }
+                PendingPopupView::Accounts(id) => self.accounts_view(id),
                 PendingPopupView::Home => Some(PopupView::Home),
                 PendingPopupView::Provider(provider) => self.provider_view(provider, cx),
                 PendingPopupView::Nearest(provider) => self.nearest_view(provider, cx),

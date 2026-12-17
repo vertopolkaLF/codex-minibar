@@ -122,6 +122,26 @@ pub struct WindowSnapshot {
     pub remaining_percent: Option<u8>,
     pub resets_at: Option<DateTime<Utc>>,
     pub duration_minutes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<usize>,
+}
+
+impl WindowSnapshot {
+    fn empty() -> Self {
+        Self {
+            used_percent: None,
+            remaining_percent: None,
+            resets_at: None,
+            duration_minutes: None,
+            used_total: None,
+            remaining_total: None,
+            capacity: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -268,6 +288,42 @@ fn codex_five_hour_reserve_override<'a>(
     limits.luna_reserve().map(|reserve| &reserve.window)
 }
 
+/// Canonical widget/bridge identity of one driver's account group
+/// (`group:<driver>` for the shared default group, `group:<driver>:<name>` for a named group).
+pub fn group_id(driver: ProviderKind, group_name: &str) -> String {
+    let trimmed = group_name.trim();
+    if trimmed.is_empty() {
+        format!("group:{}", driver.id())
+    } else {
+        format!("group:{}:{trimmed}", driver.id())
+    }
+}
+
+/// Parses a group identity produced by [`group_id`], returning `(driver, group_name)`
+/// where `""` denotes the shared default group.
+pub fn parse_group_id(id: &str) -> Option<(ProviderKind, &str)> {
+    let rest = id.strip_prefix("group:")?;
+    let (driver_id, name) = match rest.split_once(':') {
+        Some((driver_id, name)) => (driver_id, name.trim()),
+        None => (rest, ""),
+    };
+    let driver = ProviderKind::from_id(driver_id)?;
+    Some((driver, name))
+}
+
+fn append_additional_metrics(
+    provider: ProviderKind,
+    limits: &RateLimits,
+    catalog: &mut Vec<(String, String)>,
+) {
+    for additional in &limits.additional_limits {
+        let id = registry::additional_limit_brick_id(provider, &additional.id);
+        if catalog.iter().all(|(known, _)| *known != id) {
+            catalog.push((id, registry::additional_label(additional)));
+        }
+    }
+}
+
 /// Every metric a provider offers, as `(id, label)`: its declared metrics,
 /// then the additional windows it reported.
 pub fn metric_catalog(provider: ProviderKind, limits: &RateLimits) -> Vec<(String, String)> {
@@ -276,11 +332,23 @@ pub fn metric_catalog(provider: ProviderKind, limits: &RateLimits) -> Vec<(Strin
         .iter()
         .map(|metric| (metric.id.to_owned(), metric.localized_label().to_owned()))
         .collect::<Vec<_>>();
-    for additional in &limits.additional_limits {
-        let id = registry::additional_limit_brick_id(provider, &additional.id);
-        if catalog.iter().all(|(known, _)| *known != id) {
-            catalog.push((id, registry::additional_label(additional)));
-        }
+    append_additional_metrics(provider, limits, &mut catalog);
+    catalog
+}
+
+/// Every metric an account group offers across its members, as `(id, label)`.
+pub fn group_metric_catalog(
+    driver: ProviderKind,
+    members: &[ProviderId],
+    limits: &ProviderLimits,
+) -> Vec<(String, String)> {
+    let mut catalog = registry::descriptor(driver)
+        .metrics
+        .iter()
+        .map(|metric| (metric.id.to_owned(), metric.localized_label().to_owned()))
+        .collect::<Vec<_>>();
+    for &member in members {
+        append_additional_metrics(driver, limits.get(member), &mut catalog);
     }
     catalog
 }
@@ -400,6 +468,140 @@ pub(crate) fn window_snapshot(window: &LimitWindow) -> WindowSnapshot {
         remaining_percent: window.remaining_percent(),
         resets_at: window.resets_at,
         duration_minutes: window.duration_minutes,
+        used_total: None,
+        remaining_total: None,
+        capacity: None,
+    }
+}
+
+fn group_window_snapshot(
+    quota: &crate::quota::groups::Quota,
+    now: DateTime<Utc>,
+) -> WindowSnapshot {
+    let capacity = quota.capacity();
+    let remaining_total = quota.remaining();
+    let used_total = capacity.saturating_sub(remaining_total);
+    let used_percent = (capacity > 0).then(|| ((used_total * 100) / capacity).min(100) as u8);
+    let remaining_percent = used_percent.map(|used| 100u8.saturating_sub(used));
+    WindowSnapshot {
+        used_percent,
+        remaining_percent,
+        resets_at: quota.next_reset(now).map(|(at, _)| at),
+        // Accounts reset independently, so a group has no single pace cadence.
+        duration_minutes: None,
+        used_total: Some(used_total),
+        remaining_total: Some(remaining_total),
+        capacity: Some(capacity),
+    }
+}
+
+/// Sanitized snapshot of one driver's shared or named account group.
+pub fn group_snapshot(
+    driver: ProviderKind,
+    group_name: &str,
+    members: &[ProviderId],
+    limits: &ProviderLimits,
+    now: DateTime<Utc>,
+) -> ProviderSnapshot {
+    let trimmed = group_name.trim();
+    let id = group_id(driver, trimmed);
+    let descriptor = registry::descriptor(driver);
+    let name = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(descriptor.display_name) {
+        descriptor.display_name.to_owned()
+    } else {
+        format!("{} \u{00b7} {trimmed}", descriptor.display_name)
+    };
+    let badge = (!trimmed.is_empty()).then(|| crate::providers::instances::badge_text("", trimmed));
+    let sampled_at = members
+        .iter()
+        .map(|&member| limits.get(member).sampled_at)
+        .max()
+        .unwrap_or(now);
+
+    let metrics: Vec<MetricSnapshot> = group_metric_catalog(driver, members, limits)
+        .into_iter()
+        .map(|(metric_id, fallback_label)| {
+            let source_id = format!("{id}:metric:{metric_id}");
+            match crate::quota::groups::quota(members, limits, &metric_id) {
+                Some(quota) => MetricSnapshot {
+                    source_id,
+                    id: metric_id,
+                    label: quota.label.clone(),
+                    window: group_window_snapshot(&quota, now),
+                },
+                None => MetricSnapshot {
+                    source_id,
+                    id: metric_id,
+                    label: fallback_label,
+                    window: WindowSnapshot::empty(),
+                },
+            }
+        })
+        .collect();
+
+    let find_source = |source: registry::MetricSource| {
+        descriptor
+            .metrics
+            .iter()
+            .find(|metric| metric.source == source)
+            .and_then(|descriptor_metric| {
+                metrics
+                    .iter()
+                    .find(|snapshot| snapshot.id == descriptor_metric.id)
+                    .map(|snapshot| snapshot.window.clone())
+            })
+            .unwrap_or_else(WindowSnapshot::empty)
+    };
+
+    let mut additional_ids: Vec<(String, String)> = Vec::new();
+    for metric in descriptor.metrics {
+        if let registry::MetricSource::Additional(raw_id) = metric.source
+            && !additional_ids.iter().any(|(known, _)| known == raw_id)
+        {
+            additional_ids.push((raw_id.to_owned(), metric.id.to_owned()));
+        }
+    }
+    for &member in members {
+        for item in &limits.get(member).additional_limits {
+            if !additional_ids.iter().any(|(known, _)| known == &item.id) {
+                let metric_id = registry::additional_limit_brick_id(driver, &item.id);
+                additional_ids.push((item.id.clone(), metric_id));
+            }
+        }
+    }
+    let additional = additional_ids
+        .into_iter()
+        .filter_map(|(raw_id, metric_id)| {
+            let snapshot = metrics.iter().find(|snapshot| snapshot.id == metric_id)?;
+            Some(AdditionalSnapshot {
+                id: raw_id,
+                metric_id,
+                label: snapshot.label.clone(),
+                window: snapshot.window.clone(),
+            })
+        })
+        .collect();
+
+    ProviderSnapshot {
+        id: id.clone(),
+        kind: descriptor.id.into(),
+        source_id: id,
+        name,
+        badge,
+        badge_rgb: None,
+        icon: registry::icon(driver).into(),
+        brand_rgb: [
+            descriptor.brand_rgb.0,
+            descriptor.brand_rgb.1,
+            descriptor.brand_rgb.2,
+        ],
+        account_name: None,
+        plan_type: None,
+        sampled_at,
+        primary: find_source(registry::MetricSource::Primary),
+        secondary: find_source(registry::MetricSource::Secondary),
+        additional,
+        metrics,
     }
 }
 
@@ -664,5 +866,104 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn group_id_round_trips_shared_named_and_rejects_invalid() {
+        assert_eq!(group_id(ProviderKind::Antigravity, ""), "group:antigravity");
+        assert_eq!(
+            group_id(ProviderKind::Antigravity, "  Work "),
+            "group:antigravity:Work"
+        );
+        assert_eq!(
+            parse_group_id("group:antigravity"),
+            Some((ProviderKind::Antigravity, ""))
+        );
+        assert_eq!(
+            parse_group_id("group:antigravity:"),
+            Some((ProviderKind::Antigravity, ""))
+        );
+        assert_eq!(
+            parse_group_id("group:antigravity:Work"),
+            Some((ProviderKind::Antigravity, "Work"))
+        );
+        assert_eq!(
+            parse_group_id("group:antigravity:Work:Sub"),
+            Some((ProviderKind::Antigravity, "Work:Sub"))
+        );
+        assert_eq!(parse_group_id("group:unknown:Work"), None);
+        assert_eq!(parse_group_id("antigravity"), None);
+        assert_eq!(parse_group_id(""), None);
+    }
+
+    #[test]
+    fn group_snapshot_sums_quotas_and_preserves_fractional_remaining() {
+        let a1 = ProviderId::primary(ProviderKind::Antigravity);
+        let a2 = ProviderId::new(ProviderKind::Antigravity, "antigravity-2");
+        let a3 = ProviderId::new(ProviderKind::Antigravity, "antigravity-3");
+        let now = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        let soon = now + chrono::Duration::minutes(30);
+        let later = now + chrono::Duration::minutes(90);
+
+        let mut limits = ProviderLimits::default();
+        // 100% used, 100% used, 99% used -> 1% remaining out of 300% capacity.
+        limits.get_mut(a1).primary = LimitWindow {
+            used_percent: Some(100),
+            resets_at: Some(later),
+            duration_minutes: Some(300),
+        };
+        limits.get_mut(a2).primary = LimitWindow {
+            used_percent: Some(100),
+            resets_at: Some(soon),
+            duration_minutes: Some(300),
+        };
+        limits.get_mut(a3).primary = LimitWindow {
+            used_percent: Some(99),
+            resets_at: Some(later),
+            duration_minutes: Some(300),
+        };
+        limits.get_mut(a1).sampled_at = now - chrono::Duration::seconds(20);
+        limits.get_mut(a2).sampled_at = now;
+
+        let shared = group_snapshot(ProviderKind::Antigravity, "", &[a1, a2, a3], &limits, now);
+        assert_eq!(shared.id, "group:antigravity");
+        assert_eq!(shared.kind, "antigravity");
+        assert_eq!(shared.name, "Antigravity");
+        assert_eq!(shared.badge, None);
+        assert_eq!(shared.sampled_at, now);
+        assert_eq!(shared.primary.remaining_total, Some(1));
+        assert_eq!(shared.primary.used_total, Some(299));
+        assert_eq!(shared.primary.capacity, Some(300));
+        assert_eq!(shared.primary.used_percent, Some(99));
+        assert_eq!(shared.primary.remaining_percent, Some(1));
+        assert_eq!(shared.primary.resets_at, Some(soon));
+        assert_eq!(shared.primary.duration_minutes, None);
+
+        // Unreported metrics stay present with empty windows.
+        let weekly = shared
+            .metrics
+            .iter()
+            .find(|metric| metric.id == "antigravity.geminiWeekly")
+            .unwrap();
+        assert_eq!(weekly.window.used_percent, None);
+        assert_eq!(weekly.window.remaining_percent, None);
+        assert_eq!(weekly.window.capacity, None);
+
+        let named = group_snapshot(
+            ProviderKind::Antigravity,
+            "Work",
+            &[a1, a2, a3],
+            &limits,
+            now,
+        );
+        assert_eq!(named.id, "group:antigravity:Work");
+        assert_eq!(named.name, "Antigravity \u{00b7} Work");
+        assert_eq!(named.badge.as_deref(), Some("WO"));
+
+        // Single-instance window snapshot omits group totals.
+        let single = snapshot(a1, &limits);
+        assert_eq!(single.primary.used_total, None);
+        assert_eq!(single.primary.remaining_total, None);
+        assert_eq!(single.primary.capacity, None);
     }
 }

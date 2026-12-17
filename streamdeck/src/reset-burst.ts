@@ -92,6 +92,14 @@ function antigravityWindowReset(previous: WindowSnapshot, metric: MetricSnapshot
   return Date.parse(next.resets_at) > sampledAt;
 }
 
+function antigravityGroupReset(previous: WindowSnapshot, next: WindowSnapshot, sampledAt: number): boolean {
+  if (previous.remaining_total == null || next.remaining_total == null || next.remaining_total <= previous.remaining_total) {
+    return false;
+  }
+  if (!previous.resets_at || !(Date.parse(previous.resets_at) <= sampledAt)) return false;
+  return next.resets_at === null || Date.parse(next.resets_at) > sampledAt;
+}
+
 export function didLimitsReset(previous: WatchedLimits, next: WatchedLimits): boolean {
   if (previous.provider.id !== next.provider.id || previous.provider.kind !== next.provider.kind) return false;
   const antigravity = next.provider.kind === "antigravity";
@@ -101,6 +109,14 @@ export function didLimitsReset(previous: WatchedLimits, next: WatchedLimits): bo
   return next.metrics.some(metric => {
     const before = previous.metrics.find(item => item.id === metric.id);
     if (!before) return false;
+    if ((before.window.capacity ?? null) !== (metric.window.capacity ?? null)) return false;
+    if (metric.window.capacity != null) {
+      if (antigravity) return antigravityGroupReset(before.window, metric.window, sampledAt);
+      return (before.window.remaining_total != null
+        && metric.window.remaining_total != null
+        && metric.window.remaining_total - before.window.remaining_total >= 35)
+        || windowReset(before.window, metric.window);
+    }
     return antigravity
       ? antigravityWindowReset(before.window, metric, next.provider, sampledAt)
       : windowReset(before.window, metric.window);

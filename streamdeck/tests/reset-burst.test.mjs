@@ -92,3 +92,51 @@ test("Codex still detects an early reset by a large balance increase", () => {
   const replenished = observation(AFTER, [metric(id, 0, NEXT_SESSION)], [id], "codex");
   assert.equal(didLimitsReset(before, replenished), true);
 });
+
+function groupMetric(id, remainingTotal, capacity, reset, duration = null) {
+  const usedTotal = capacity - remainingTotal;
+  const used = Math.floor((usedTotal * 100) / capacity);
+  return {
+    id,
+    label: id,
+    window: {
+      used_percent: used,
+      remaining_percent: 100 - used,
+      resets_at: reset,
+      duration_minutes: duration,
+      used_total: usedTotal,
+      remaining_total: remainingTotal,
+      capacity,
+    },
+  };
+}
+
+test("Antigravity group reset triggers only when remaining_total rises after an expired reset", () => {
+  const before = observation(BEFORE, [groupMetric(GEMINI, 120, 200, DEADLINE)], [GEMINI], "antigravity", "group:antigravity");
+  const refilled = observation(AFTER, [groupMetric(GEMINI, 200, 200, null)], [GEMINI], "antigravity", "group:antigravity");
+  const partialNext = observation(AFTER, [groupMetric(GEMINI, 180, 200, NEXT_SESSION)], [GEMINI], "antigravity", "group:antigravity");
+  const early = observation("2026-12-08T11:55:00Z", [groupMetric(GEMINI, 200, 200, NEXT_SESSION)], [GEMINI], "antigravity", "group:antigravity");
+  const idle = observation(AFTER, [groupMetric(GEMINI, 120, 200, NEXT_SESSION)], [GEMINI], "antigravity", "group:antigravity");
+  assert.equal(didLimitsReset(before, refilled), true);
+  assert.equal(didLimitsReset(before, partialNext), true);
+  assert.equal(didLimitsReset(before, early), false);
+  assert.equal(didLimitsReset(before, idle), false);
+});
+
+test("capacity changes never trigger a group reset burst", () => {
+  const before = observation(BEFORE, [groupMetric(GEMINI, 100, 200, DEADLINE)], [GEMINI], "antigravity", "group:antigravity");
+  const addedMember = observation(AFTER, [groupMetric(GEMINI, 200, 300, NEXT_SESSION)], [GEMINI], "antigravity", "group:antigravity");
+  assert.equal(didLimitsReset(before, addedMember), false);
+
+  const codexBefore = observation(BEFORE, [groupMetric("codex.session", 100, 200, DEADLINE)], ["codex.session"], "codex", "group:codex");
+  const codexAdded = observation(AFTER, [groupMetric("codex.session", 200, 300, NEXT_SESSION)], ["codex.session"], "codex", "group:codex");
+  assert.equal(didLimitsReset(codexBefore, codexAdded), false);
+});
+
+test("non-Antigravity group reset triggers when a single member refills in a large group", () => {
+  const id = "codex.session";
+  const before = observation(BEFORE, [groupMetric(id, 200, 400, DEADLINE)], [id], "codex", "group:codex");
+  // +100 remaining_total is only +25% normalized, so it relies on remaining_total >= 35.
+  const oneAccountReset = observation(AFTER, [groupMetric(id, 300, 400, NEXT_SESSION)], [id], "codex", "group:codex");
+  assert.equal(didLimitsReset(before, oneAccountReset), true);
+});
