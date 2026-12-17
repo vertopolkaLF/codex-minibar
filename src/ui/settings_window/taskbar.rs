@@ -68,6 +68,7 @@ struct WidgetToggle {
 /// A row or group of rows in the editor's Content card.
 enum WidgetOption {
     Toggle(WidgetToggle),
+    AccountCount(WidgetToggle),
     PacePercentage(WidgetToggle),
     PaceOptions {
         color: WidgetToggle,
@@ -131,6 +132,14 @@ fn widget_options(widget: &TaskbarWidget) -> Vec<WidgetOption> {
             set: |widget, value| widget.show_labels = value,
         }));
     }
+    // Keep in the list so it animates smoothly when the group or style changes.
+    options.push(WidgetOption::AccountCount(WidgetToggle {
+        id: "account-count",
+        title: "taskbar-show-account-count",
+        description: "taskbar-show-account-count-description",
+        value: widget.show_account_count,
+        set: |widget, value| widget.show_account_count = value,
+    }));
     if style.has_reset() {
         options.push(WidgetOption::Reset(widget.reset));
     }
@@ -666,6 +675,7 @@ impl SettingsWindow {
         let options = widget_options(&widget);
         let widget_id = &widget.id;
         let supports_pace = widget.supports_pace_percentage();
+        let supports_account_count = widget.supports_account_count();
         let toggle_row = |k: &mut Kit, toggle: WidgetToggle| {
             kit::toggle_row(
                 k,
@@ -707,6 +717,12 @@ impl SettingsWindow {
                 .into_iter()
                 .filter_map(|option| match option {
                     WidgetOption::Toggle(toggle) => Some(toggle_row(k, toggle)),
+                    WidgetOption::AccountCount(toggle) => kit::collapsible(
+                        k,
+                        fx::key(("taskbar-account-count", widget_id)),
+                        supports_account_count,
+                        |k| toggle_row(k, toggle),
+                    ),
                     WidgetOption::PacePercentage(toggle) => kit::collapsible(
                         k,
                         fx::key(("taskbar-pace-percentage", widget_id)),

@@ -2000,6 +2000,10 @@ pub struct TaskbarWidget {
     /// Writes the quota percentages.
     #[serde(default = "default_true")]
     pub show_values: bool,
+    /// Writes how many accounts in a combined or grouped quota still have
+    /// quota left (`2/3`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub show_account_count: bool,
     /// Writes when each quota resets.
     #[serde(default)]
     pub reset: TaskbarResetDisplay,
@@ -2042,6 +2046,7 @@ impl TaskbarWidget {
             show_icon: true,
             show_labels: true,
             show_values: true,
+            show_account_count: true,
             reset: TaskbarResetDisplay::Countdown,
             show_pace: true,
             show_pace_percentage: false,
@@ -2124,6 +2129,18 @@ impl TaskbarWidget {
                 .filter(|indicator| indicator.account_group.is_none())
                 .filter_map(TrayIndicator::provider)
                 .any(|provider| provider.kind() != ProviderKind::OpenCodeGo)
+    }
+
+    /// Whether this widget can show how many accounts in a combined or grouped
+    /// quota still have quota left (`2/3`). Dials have no room for it.
+    pub(crate) fn supports_account_count(&self) -> bool {
+        self.style.has_reset()
+            && (self.combines_accounts()
+                || self
+                    .indicators
+                    .iter()
+                    .take(self.style.max_indicators())
+                    .any(|indicator| indicator.account_group.is_some()))
     }
 
     /// The instance a click opens: the first indicator's.
@@ -4706,6 +4723,53 @@ enabled = true
         assert!(!mixed.is_visible_for(&[codex.clone()]));
         codex.enabled = true;
         assert!(mixed.is_visible_for(&[codex]));
+    }
+
+    #[test]
+    fn show_account_count_defaults_true_and_supports_grouped_styles() {
+        let agy = ProviderId::primary(ProviderKind::Antigravity);
+        let codex = ProviderId::primary(ProviderKind::Codex);
+
+        let plain = TaskbarWidget::for_provider(agy);
+        assert!(plain.show_account_count);
+        assert!(!plain.supports_account_count());
+        let encoded_default = toml::to_string(&plain).unwrap();
+        assert!(!encoded_default.contains("show_account_count"));
+
+        let legacy: TaskbarWidget = toml::from_str(&encoded_default).unwrap();
+        assert!(legacy.show_account_count);
+
+        let mut all_accounts = plain.clone();
+        all_accounts.all_accounts = true;
+        assert!(all_accounts.supports_account_count());
+
+        let mut shared_group = plain.clone();
+        shared_group.account_group = Some((ProviderKind::Antigravity, String::new()));
+        assert!(shared_group.supports_account_count());
+
+        let mut named_group = plain.clone();
+        named_group.account_group = Some((ProviderKind::Antigravity, "Work".into()));
+        assert!(named_group.supports_account_count());
+
+        let mut dials = shared_group.clone();
+        dials.style = TaskbarWidgetStyle::Dials;
+        assert!(!dials.supports_account_count());
+
+        let mixed = TaskbarWidget {
+            indicators: vec![
+                TrayIndicator::new(codex, "codex.session"),
+                TrayIndicator::for_group(ProviderKind::Antigravity, "", "antigravity.gemini"),
+            ],
+            ..TaskbarWidget::for_provider(codex)
+        };
+        assert!(mixed.supports_account_count());
+
+        let mut disabled = shared_group;
+        disabled.show_account_count = false;
+        let saved = toml::to_string(&disabled).unwrap();
+        assert!(saved.contains("show_account_count = false"));
+        let restored: TaskbarWidget = toml::from_str(&saved).unwrap();
+        assert!(!restored.show_account_count);
     }
 
     #[test]

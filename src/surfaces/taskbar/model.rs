@@ -211,6 +211,7 @@ pub(crate) struct WidgetView {
     pub(crate) rows: Vec<Row>,
     pub(crate) show_labels: bool,
     pub(crate) show_values: bool,
+    pub(crate) show_account_count: bool,
     /// Marks the pace on the widget's graphics; the hover card always does.
     pub(crate) show_pace: bool,
     pub(crate) show_pace_percentage: bool,
@@ -291,7 +292,7 @@ impl WidgetView {
         let mut view = self.clone();
         let graphic = view.style.has_graphic();
         if level >= 1 {
-            let keeps_count = level < 4 && view.style.has_reset();
+            let keeps_count = view.show_account_count && level < 4 && view.style.has_reset();
             for row in &mut view.rows {
                 row.reset = row
                     .accounts
@@ -783,6 +784,7 @@ fn resolve_with_cards(
         TaskbarResetDisplay::Off
     };
     let indicators = widget.indicators.iter().take(style.max_indicators());
+    let show_account_count = widget.show_account_count && style.has_reset();
     let show_pace_percentage = widget.show_pace_percentage && widget.supports_pace_percentage();
     let mut rows = match accounts {
         Some(accounts) => combined_rows(widget, indicators, accounts, limits, appearance, now),
@@ -807,15 +809,14 @@ fn resolve_with_cards(
                 TaskbarResetDisplay::Countdown => Some(crate::format::countdown(at, now)),
                 TaskbarResetDisplay::Clock => Some(crate::format::reset_clock(at)),
             });
-        // A combined quota always says how many accounts have some left,
+        // A combined quota says how many accounts have some left when enabled,
         // then when the next spent one is back.
         row.reset = match row.accounts {
-            Some(count) if style.has_reset() => Some(match when {
+            Some(count) if show_account_count => Some(match when {
                 Some(when) => format!("{} \u{00b7} {when}", count.short()),
                 None => count.short(),
             }),
-            Some(_) => None,
-            None => when,
+            Some(_) | None => when,
         };
     }
     let (named_group, provider, icon) = match accounts {
@@ -894,6 +895,7 @@ fn resolve_with_cards(
         // reset time stands in for it.
         show_values: widget.show_values
             || (!style.has_graphic() && reset == TaskbarResetDisplay::Off),
+        show_account_count,
         show_pace: widget.show_pace,
         show_pace_percentage,
         color_pace: widget.color_pace,
@@ -2623,5 +2625,82 @@ mod tests {
         );
         assert_eq!(view.rows.len(), 1);
         assert_eq!(view.rows[0].value, "120%");
+    }
+
+    #[test]
+    fn hiding_account_count_omits_fraction_from_taskbar_and_compaction_while_keeping_card_breakdown()
+     {
+        let codex = ProviderId::primary(ProviderKind::Codex);
+        let maria = ProviderId::new(ProviderKind::Antigravity, "antigravity-maria");
+        let emilio = ProviderId::new(ProviderKind::Antigravity, "antigravity-emilio");
+        let stacy = ProviderId::new(ProviderKind::Antigravity, "antigravity-stacy");
+        let enabled = [codex, maria, emilio, stacy];
+
+        let mut limits = limits(79, 46);
+        let now = Utc::now();
+        let soon = now + chrono::Duration::minutes(40);
+        let later = now + chrono::Duration::minutes(120);
+        limits.get_mut(maria).primary = gemini_session(20, later).primary;
+        limits.get_mut(emilio).primary = gemini_session(50, later).primary;
+        limits.get_mut(stacy).primary = gemini_session(100, soon).primary;
+
+        // 1) Widget-level grouped widget with show_account_count = false.
+        let mut grouped = TaskbarWidget {
+            account_group: Some((ProviderKind::Antigravity, String::new())),
+            show_account_count: false,
+            reset: TaskbarResetDisplay::Countdown,
+            indicators: vec![TrayIndicator::new(maria, "antigravity.gemini")],
+            ..TaskbarWidget::for_provider(maria)
+        };
+        let settings = crate::settings::TaskbarSettings {
+            widgets: vec![grouped.clone()],
+            ..Default::default()
+        };
+        let view = resolve_visible(&settings, &enabled, &limits, appearance(false)).remove(0);
+        assert!(!view.show_account_count);
+        assert_eq!(
+            view.rows[0].accounts,
+            Some(AccountCount { free: 2, total: 3 })
+        );
+        let reset = view.rows[0].reset.as_deref().expect("reset countdown");
+        assert!(!reset.contains('/'), "{reset}");
+        assert!(view.compacted(1).rows[0].reset.is_none());
+        assert!(view.compacted(3).rows[0].reset.is_none());
+        assert_eq!(view.card[0].rows[0].segments.len(), 3);
+        assert_eq!(view.card[0].rows[0].notes.len(), 3);
+
+        grouped.reset = TaskbarResetDisplay::Off;
+        let off_settings = crate::settings::TaskbarSettings {
+            widgets: vec![grouped],
+            ..Default::default()
+        };
+        let off_view =
+            resolve_visible(&off_settings, &enabled, &limits, appearance(false)).remove(0);
+        assert_eq!(off_view.rows[0].reset, None);
+
+        // 2) Mixed widget with per-indicator group and show_account_count = false.
+        let mixed = TaskbarWidget {
+            show_account_count: false,
+            reset: TaskbarResetDisplay::Countdown,
+            indicators: vec![
+                TrayIndicator::new(codex, "codex.session"),
+                TrayIndicator::for_group(ProviderKind::Antigravity, "", "antigravity.gemini"),
+            ],
+            ..TaskbarWidget::for_provider(codex)
+        };
+        let mixed_settings = crate::settings::TaskbarSettings {
+            widgets: vec![mixed],
+            ..Default::default()
+        };
+        let mixed_view =
+            resolve_visible(&mixed_settings, &enabled, &limits, appearance(false)).remove(0);
+        let agy_reset = mixed_view.rows[1]
+            .reset
+            .as_deref()
+            .expect("agy reset countdown");
+        assert!(!agy_reset.contains('/'), "{agy_reset}");
+        assert!(mixed_view.compacted(1).rows[1].reset.is_none());
+        assert_eq!(mixed_view.card[1].rows[0].segments.len(), 3);
+        assert_eq!(mixed_view.card[1].rows[0].notes.len(), 3);
     }
 }

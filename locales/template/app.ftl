@@ -4044,6 +4044,14 @@ taskbar-show-values = { "" }
 taskbar-show-values-description = { "" }
 
 # English source:
+# taskbar-show-account-count = Show available accounts
+taskbar-show-account-count = { "" }
+
+# English source:
+# taskbar-show-account-count-description = How many accounts in a group still have quota left (for example, 2/3).
+taskbar-show-account-count-description = { "" }
+
+# English source:
 # taskbar-show-pace = Show pace
 taskbar-show-pace = { "" }
 

@@ -302,6 +302,8 @@ impl SettingsWindow {
                 |widget, value| widget.show_labels = value,
             ),
         ];
+        let supports_account_count = widget.supports_account_count();
+        let show_account_count = widget.show_account_count;
         let reset = widget.reset;
         body.push(kit::card_of(k, |k| {
             let mut rows = toggles
@@ -323,6 +325,27 @@ impl SettingsWindow {
                     )
                 })
                 .collect::<Vec<_>>();
+            rows.extend(kit::collapsible(
+                k,
+                crate::ui::gui::fx::key(("dock-account-count", &widget_id)),
+                supports_account_count,
+                |k| {
+                    kit::toggle_row(
+                        k,
+                        format!("dock-{widget_id}-account-count"),
+                        crate::i18n::tr("taskbar-show-account-count"),
+                        Some(crate::i18n::tr("taskbar-show-account-count-description").into()),
+                        show_account_count,
+                        Self::h(cx, move |this, value: bool, _, cx| {
+                            this.update_widgets::<Dock>(cx, |widgets| {
+                                if let Some(widget) = widgets.get_mut(index) {
+                                    widget.show_account_count = value;
+                                }
+                            })
+                        }),
+                    )
+                },
+            ));
             rows.push(kit::dropdown_row(
                 k,
                 &format!("dock-{widget_id}-reset"),
