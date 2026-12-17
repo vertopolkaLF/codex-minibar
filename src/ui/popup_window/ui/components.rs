@@ -623,17 +623,53 @@ pub(crate) fn progress_track_with(
         track = track.child(ticks);
     }
     if let Some(pace) = pace {
-        track = track.child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(relative(pace.clamp(0.0, 100.0) / 100.0))
-                .w(px(2.0))
-                .bg(palette.pace_marker),
-        );
+        track = track.child(pace_tick(pace, palette.pace_marker));
     }
     track
+}
+
+/// Diameter of the even-burn dot on a 6px group bar. It sits a pixel proud of
+/// the track so it stays readable on both the fill and the empty rail.
+const PACE_DOT: f32 = 8.0;
+
+/// Round even-burn marker, centered on `percent` of a [`PROGRESS_TRACK_HEIGHT`] track.
+pub(crate) fn pace_dot(percent: f32, color: Hsla) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(relative(percent.clamp(0.0, 100.0) / 100.0))
+        .w(px(0.0))
+        .child(
+            div()
+                .absolute()
+                .top(px((PROGRESS_TRACK_HEIGHT - PACE_DOT) / 2.0))
+                .left(px(-PACE_DOT / 2.0))
+                .size(px(PACE_DOT))
+                .rounded_full()
+                .bg(color),
+        )
+}
+
+/// Ink for [`pace_dot`]: yellow when more is used than an even burn, green when
+/// less is used, neutral when the burn matches the window.
+pub(crate) fn pace_dot_color(palette: &Palette, pace: crate::quota::limits::PaceTip) -> Hsla {
+    use crate::quota::limits::PaceTrend;
+    match pace.trend() {
+        PaceTrend::Deficit => palette.caution,
+        PaceTrend::Reserve => palette.positive,
+        PaceTrend::OnPace => palette.pace_marker,
+    }
+}
+
+fn pace_tick(pace: f32, color: Hsla) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(relative(pace.clamp(0.0, 100.0) / 100.0))
+        .w(px(2.0))
+        .bg(color)
 }
 
 /// Full-card quota layer for compact cards: the unfilled card surface is the

@@ -2,7 +2,7 @@
 //! LimitWindow (which is bounded to 100 and has only one reset).
 use super::{
     history::{Cycle, Series},
-    limits::ProviderLimits,
+    limits::{PaceTip, ProviderLimits},
     widget_data,
 };
 use crate::{
@@ -16,6 +16,8 @@ pub(crate) struct Segment {
     pub provider: ProviderId,
     pub remaining: u8,
     pub reset: Option<DateTime<Utc>>,
+    /// Even-burn marker on the remaining bar. Missing until the window has moved.
+    pub pace: Option<PaceTip>,
 }
 
 pub(crate) struct Quota {
@@ -66,6 +68,8 @@ pub(crate) fn quota(members: &[ProviderId], limits: &ProviderLimits, id: &str) -
                 provider,
                 remaining,
                 reset: metric.window.resets_at,
+                // Group bars always draw remaining, so the marker uses that scale.
+                pace: metric.window.pace_tip(false, Utc::now()),
             })
         })
         .collect();
@@ -302,7 +306,25 @@ mod tests {
         assert_eq!((q.remaining(), q.capacity()), (150, 300));
         assert_eq!(q.next_reset(now), Some((at, 130)));
         assert_eq!(q.segments[2].remaining, 20);
+        assert!(q.segments.iter().all(|segment| segment.pace.is_none()));
         assert!(quota(&members, &limits, "codex.weekly").is_none());
+    }
+
+    #[test]
+    fn segment_pace_marks_expected_remaining() {
+        let member = ProviderInstance::new(ProviderKind::Codex, "Main").provider_id();
+        let now = Utc::now();
+        let mut limits = ProviderLimits::default();
+        let window = &mut limits.get_mut(member).primary;
+        window.used_percent = Some(40);
+        window.resets_at = Some(now + chrono::Duration::hours(1));
+        window.duration_minutes = Some(300);
+        let pace = quota(&[member], &limits, "codex.session").unwrap().segments[0]
+            .pace
+            .expect("an open window has a pace");
+        // One hour of five is left: the remaining marker sits at 20%.
+        assert!((pace.percent - 20.0).abs() < 1.0, "{}", pace.percent);
+        assert!(pace.delta_percent < 0.0);
     }
 
     #[test]

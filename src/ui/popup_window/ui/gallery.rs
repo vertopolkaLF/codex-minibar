@@ -1255,28 +1255,36 @@ fn preview_total_spend(
         .into_any_element()
 }
 
-fn mini_segmented_bars(palette: &Palette, segments: &[u8]) -> AnyElement {
+fn mini_segmented_bars(
+    palette: &Palette,
+    segments: &[(u8, Option<crate::quota::limits::PaceTip>)],
+) -> AnyElement {
     let count = segments.len().max(1);
     let spacing = 4.0_f32.min(120.0 / count as f32);
     let mut row = div().flex().flex_row().gap(px(spacing)).w_full();
-    for &remaining in segments {
+    for &(remaining, pace) in segments {
         let ratio = f32::from(remaining).clamp(0.0, 100.0) / 100.0;
-        row = row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .h(px(6.0))
-                .rounded(px(3.0))
-                .bg(palette.divider)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .w(relative(ratio))
-                        .rounded(px(3.0))
-                        .bg(bar_fill(palette, remaining)),
-                ),
-        );
+        let mut track = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h(px(6.0))
+            .rounded(px(3.0))
+            .bg(palette.divider)
+            .child(
+                div()
+                    .h_full()
+                    .w(relative(ratio))
+                    .rounded(px(3.0))
+                    .bg(bar_fill(palette, remaining)),
+            );
+        if let Some(pace) = pace {
+            track = track.child(super::components::pace_dot(
+                pace.percent as f32,
+                super::components::pace_dot_color(palette, pace),
+            ));
+        }
+        row = row.child(track);
     }
     row.into_any_element()
 }
@@ -1315,10 +1323,11 @@ fn preview_group_brick(
             Some(quota) => {
                 let remaining = quota.remaining();
                 let capacity = quota.capacity();
+                let show_pace = ui.settings.show_usage_pace;
                 let segments = quota
                     .segments
                     .iter()
-                    .map(|segment| segment.remaining)
+                    .map(|segment| (segment.remaining, segment.pace.filter(|_| show_pace)))
                     .collect::<Vec<_>>();
                 (remaining, capacity, segments, true)
             }
@@ -1326,9 +1335,9 @@ fn preview_group_brick(
                 let samples = [68_u8, 42, 82];
                 let count = members.len().max(2);
                 let segments = (0..count)
-                    .map(|idx| samples[idx % samples.len()])
+                    .map(|idx| (samples[idx % samples.len()], None))
                     .collect::<Vec<_>>();
-                let remaining: usize = segments.iter().map(|v| usize::from(*v)).sum();
+                let remaining: usize = segments.iter().map(|(value, _)| usize::from(*value)).sum();
                 (remaining, count * 100, segments, false)
             }
         };

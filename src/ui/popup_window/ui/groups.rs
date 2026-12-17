@@ -1,6 +1,8 @@
 //! Named account groups use the same per-account snapshots as individual tabs.
 use super::{
-    components::{body_strong, caption, card, hover_layer, nowrap, split_row},
+    components::{
+        self, body_strong, caption, card, hover_layer, nowrap, pace_dot, pace_dot_color, split_row,
+    },
     root::{PopupRoot, eid},
     theme::Palette,
 };
@@ -9,7 +11,11 @@ use crate::{
         instances::ProviderId,
         registry::{history_brick_id, usage_brick_id},
     },
-    quota::{groups::Quota, limits::RateLimits, widget_data},
+    quota::{
+        groups::Quota,
+        limits::{PaceTip, RateLimits},
+        widget_data,
+    },
     settings::{HomeWidgetId, PopupSurface},
     ui::{
         gui::{color::HslaExt, fx, mark::icon},
@@ -24,14 +30,15 @@ use gpui::{
     StatefulInteractiveElement, Styled, Transformation, Window, div, px, radians, relative,
 };
 
-fn bar(p: &Palette, remaining: u8) -> Div {
+fn bar(p: &Palette, remaining: u8, pace: Option<PaceTip>) -> Div {
     let color = match remaining {
         0 => p.critical,
         1..=20 => p.caution,
         _ => p.accent,
     };
-    div()
-        .h(px(6.))
+    let mut track = div()
+        .relative()
+        .h(px(components::PROGRESS_TRACK_HEIGHT))
         .w_full()
         .rounded(px(3.))
         .bg(p.divider)
@@ -41,7 +48,11 @@ fn bar(p: &Palette, remaining: u8) -> Div {
                 .w(relative(f32::from(remaining) / 100.))
                 .rounded(px(3.))
                 .bg(color),
-        )
+        );
+    if let Some(pace) = pace {
+        track = track.child(pace_dot(pace.percent as f32, pace_dot_color(p, pace)));
+    }
+    track
 }
 
 impl PopupRoot {
@@ -367,7 +378,13 @@ impl PopupRoot {
                 .map_or_else(|| id.display_name(), |i| i.display_name());
             let reset = crate::format::format_reset_in(segment.reset);
             let amount = format!("{}%", segment.remaining);
-            let tip = format!("{name} · {amount} · {reset}");
+            let pace = segment.pace.filter(|_| self.ui.settings.show_usage_pace);
+            let mut tip = format!("{name} · {amount} · {reset}");
+            if let Some(pace) = pace {
+                tip.push_str(" · ");
+                tip.push_str(&pace.summary());
+            }
+            let tip: gpui::SharedString = tip.into();
             let part = format!("{key}-{}", id.id());
             segments = segments.child(
                 div()
@@ -375,24 +392,26 @@ impl PopupRoot {
                     .flex_1()
                     .min_w_0()
                     .py(px(4.))
-                    .child(bar(&p, segment.remaining))
-                    .on_hover(self.hover_listener(fx::key(&part), Some(tip.into()), cx)),
+                    .child(bar(&p, segment.remaining, pace))
+                    .on_hover(self.hover_listener(fx::key(&part), Some(tip.clone()), cx)),
             );
             details = details.child(
                 div()
+                    .id(eid(format!("{part}-detail")))
                     .flex()
                     .items_center()
                     .flex_none()
                     .h(px(26.))
                     .gap(px(8.))
                     .child(nowrap(caption(name, p.text_secondary)).w(px(88.)))
-                    .child(div().flex_1().child(bar(&p, segment.remaining)))
+                    .child(div().flex_1().child(bar(&p, segment.remaining, pace)))
                     .child(caption(amount, p.text_primary).w(px(36.)).text_right())
                     .child(
                         nowrap(caption(reset, p.text_tertiary))
                             .w(px(80.))
                             .text_right(),
-                    ),
+                    )
+                    .on_hover(self.hover_listener(fx::key((&part, "detail")), Some(tip), cx)),
             );
         }
         let header = div()
