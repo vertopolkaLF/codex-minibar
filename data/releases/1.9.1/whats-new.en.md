@@ -5,3 +5,7 @@
 **One row in Usage.** Combine a group so the Home Usage widget and the Usage tab show a single total.
 
 **Taskbar account count.** Hide the 2/3 count on a grouped widget. Hover still lists every account.
+
+**Pace dots on group bars.** Shared and named group bars mark an even burn: yellow if you're ahead of it, green if you're behind.
+
+**Stream Deck 0.1.0.13.** A key can follow a shared or named group and show the summed quota. Pressing it opens that group's accounts.
