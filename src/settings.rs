@@ -1943,8 +1943,7 @@ impl TaskbarWidget {
 
     /// Dials have no space beside the value and combined accounts reset separately.
     pub(crate) fn supports_pace_percentage(&self) -> bool {
-        self.show_values
-            && self.style != TaskbarWidgetStyle::Dials
+        self.style != TaskbarWidgetStyle::Dials
             && !self.combines_accounts()
             && self
                 .indicators

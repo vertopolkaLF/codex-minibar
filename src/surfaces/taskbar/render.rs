@@ -621,7 +621,12 @@ impl Renderer {
         font: f32,
         weight: Weight,
     ) -> windows::core::Result<Runs> {
-        let mut runs = vec![(self.line(&row.value, font, weight)?, Self::value_tone(row))];
+        let mut runs = Vec::with_capacity(2);
+        // With the values hidden, the signed pace stands alone. A widget with
+        // no pace to show anywhere keeps the value as its fallback.
+        if view.show_values || !view.shows_pace_text() {
+            runs.push((self.line(&row.value, font, weight)?, Self::value_tone(row)));
+        }
         if let Some(percentage) = view.pace_percentage(row) {
             runs.push(self.pace_run(view, percentage, font, weight)?);
         }
@@ -661,7 +666,8 @@ impl Renderer {
                 Tone::Secondary,
             ));
         }
-        if view.show_values || (runs.is_empty() && row.reset.is_none() && !view.style.has_graphic())
+        if view.has_value_text()
+            || (runs.is_empty() && row.reset.is_none() && !view.style.has_graphic())
         {
             runs.extend(self.value_runs(view, row, font, value_weight)?);
         }
@@ -684,7 +690,7 @@ impl Renderer {
     ) -> windows::core::Result<Vec<Runs>> {
         let label = view.show_labels.then(|| truncate(&row.label));
         let mut caption = Vec::new();
-        let headline = if view.show_values {
+        let headline = if view.has_value_text() {
             caption.extend(label);
             caption.extend(row.reset.clone());
             self.value_runs(view, row, font, weight)?
@@ -809,7 +815,7 @@ impl Renderer {
             } else {
                 Some(self.line(&caption.join(" \u{00b7} "), font - 1.0, Weight::Regular)?)
             };
-            let value = if view.show_values {
+            let value = if view.has_value_text() {
                 self.value_runs(view, row, font, Weight::Semibold)?
             } else {
                 Vec::new()
@@ -853,7 +859,7 @@ impl Renderer {
             } else {
                 None
             };
-            let value = if view.show_values {
+            let value = if view.has_value_text() {
                 self.value_runs(view, row, font, Weight::Semibold)?
             } else {
                 Vec::new()
@@ -1199,7 +1205,7 @@ impl Renderer {
             || (matches!(
                 style,
                 TaskbarWidgetStyle::Nested | TaskbarWidgetStyle::Meters
-            ) && (view.show_values || view.row_icons()));
+            ) && (view.has_value_text() || view.row_icons()));
         match style {
             TaskbarWidgetStyle::Rings | TaskbarWidgetStyle::Dials => {
                 let diameter = if style == TaskbarWidgetStyle::Dials {
@@ -1252,7 +1258,7 @@ impl Renderer {
                         });
                     }
                     y += diameter + 3.0;
-                    if view.show_values {
+                    if view.has_value_text() {
                         y += self.centered(view, row, font, middle, room, y, &mut prims)? + 3.0;
                     }
                     y += 3.0;
@@ -1300,7 +1306,7 @@ impl Renderer {
             TaskbarWidgetStyle::Bars => {
                 let width = room;
                 for (index, row) in view.rows.iter().enumerate() {
-                    if view.show_values || view.row_icons() {
+                    if view.has_value_text() || view.row_icons() {
                         y += self.centered(view, row, font, middle, room, y, &mut prims)? + 3.0;
                     }
                     prims.push(Prim::Bar {
@@ -1362,12 +1368,19 @@ impl Renderer {
         };
         let room = room - icon_width;
         // Preserve the original layout when even the bare value and pace
-        // cannot fit together. The pace run always follows its quota.
-        if let Some(i) = runs.windows(2).position(|pair| {
-            matches!(pair[1].1, Tone::Pace { .. })
-                && pair[0].0.width + LABEL_GAP + pair[1].0.width > room
-        }) {
-            runs.remove(i + 1);
+        // cannot fit together. The pace run always follows its quota, or
+        // stands alone when the values are hidden (a label is dropped instead).
+        if let Some(i) = runs
+            .iter()
+            .position(|(_, tone)| matches!(tone, Tone::Pace { .. }))
+        {
+            let lead = match i.checked_sub(1).map(|prev| &runs[prev]) {
+                Some((line, tone)) if !matches!(tone, Tone::Secondary) => line.width + LABEL_GAP,
+                _ => 0.0,
+            };
+            if lead + runs[i].0.width > room {
+                runs.remove(i);
+            }
         }
         // Too wide for the taskbar: drop the label, then the reset time.
         if runs.len() > 1 && view.show_labels && runs_width(&runs) > room {

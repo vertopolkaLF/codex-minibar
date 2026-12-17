@@ -241,10 +241,22 @@ pub(crate) struct CardSection {
 
 impl WidgetView {
     pub(crate) fn pace_percentage(&self, row: &Row) -> Option<PacePercentage> {
-        if !self.show_pace_percentage || !self.show_values {
+        if !self.show_pace_percentage {
             return None;
         }
         row.pace.map(PacePercentage::from_tip)
+    }
+
+    /// Whether any row writes a signed pace, with or without its value.
+    pub(crate) fn shows_pace_text(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| self.pace_percentage(row).is_some())
+    }
+
+    /// Whether a value or its signed pace is written beside the graphic.
+    pub(crate) fn has_value_text(&self) -> bool {
+        self.show_values || self.shows_pace_text()
     }
 
     /// Mixed instances need their own mark beside each indicator.
@@ -258,7 +270,7 @@ impl WidgetView {
 
     /// Whether anything is written beside or under the graphic.
     pub(crate) fn has_text(&self) -> bool {
-        self.show_values || self.show_labels || self.rows.iter().any(|row| row.reset.is_some())
+        self.has_value_text() || self.show_labels || self.rows.iter().any(|row| row.reset.is_some())
     }
 
     /// The widget with detail given up to keep its place on a crowded
@@ -1563,7 +1575,7 @@ mod tests {
     }
 
     #[test]
-    fn pace_percentage_requires_a_visible_value_and_a_pace() {
+    fn pace_percentage_needs_a_pace_but_not_a_visible_value() {
         let mut widget = codex_with_pace();
         let missing = resolve(&widget, &ProviderLimits::default(), appearance(false));
         assert_eq!(missing.pace_percentage(&missing.rows[0]), None);
@@ -1581,7 +1593,11 @@ mod tests {
         assert!(!with_data(&widget).show_pace_percentage);
         widget.style = TaskbarWidgetStyle::Rings;
         widget.show_values = false;
-        assert!(!with_data(&widget).show_pace_percentage);
+        let view = with_data(&widget);
+        assert!(view.show_pace_percentage);
+        assert!(!view.show_values);
+        assert!(view.pace_percentage(&view.rows[0]).is_some());
+        assert!(view.has_value_text());
         widget.show_values = true;
         assert!(with_data(&widget).show_pace_percentage);
         widget.all_accounts = true;

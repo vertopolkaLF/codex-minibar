@@ -121,7 +121,7 @@ See spending per key and manage OpenRouter API keys from the popup's OpenRouter 
   more than expected. **Pace sign** lets you use + for a reserve instead. **Color pace indicator**
   adds a red mark for a deficit or green for a reserve. The hover card explains the difference
   for each visible quota even when the taskbar is too crowded to show the extra number.
-  The option requires **Show percentages** and is unavailable for dials, widgets that combine
+  The option works with or without **Show percentages** and is unavailable for dials, widgets that combine
   accounts and OpenCode Go-only widgets. OpenCode Go reports a reset time but no window length.
   With several accounts of one provider, **Combine all accounts** turns a widget into their
   total: each quota shows the average left and how many accounts still have some, and the
