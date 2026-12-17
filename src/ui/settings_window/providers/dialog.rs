@@ -1457,9 +1457,6 @@ impl SettingsWindow {
                             let removed = settings.remove_instance(provider).ok_or_else(|| {
                                 anyhow::anyhow!(crate::i18n::tr("this-provider-no-longer-exists"))
                             })?;
-                            crate::providers::antigravity::t3_sync::exclude_removed_profile(
-                                settings, &removed,
-                            );
                             Ok(removed)
                         })
                         .map_err(|error| {

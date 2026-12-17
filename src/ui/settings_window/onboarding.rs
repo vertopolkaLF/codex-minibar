@@ -21,17 +21,52 @@ use crate::ui::gui::fx;
 use crate::ui::gui::input::{HasInputs, Inputs};
 use crate::ui::gui::kit::{self, Button, Kit, Row};
 use crate::ui::gui::theme::{Fonts, Theme};
+use gpui::prelude::FluentBuilder;
 
 const DRIVERS: usize = ProviderKind::ALL.len();
+
+/// A linked account has its own row. Only offer a generic driver when it
+/// has a separate local instance or is absent altogether.
+fn offer_driver(settings: &Settings, driver: ProviderKind) -> bool {
+    let mut instances = settings
+        .instances
+        .iter()
+        .filter(|i| i.driver == driver)
+        .peekable();
+    instances.peek().is_none() || instances.any(|i| i.t3_id.is_none())
+}
+
+/// Only default newly discovered accounts to on. A later settings commit
+/// or badge refresh must not undo a switch the user just turned off.
+fn enable_new_accounts(settings: &mut Settings, previous: Option<&Settings>) -> bool {
+    if settings.onboarding_completed {
+        return false;
+    }
+    let mut changed = false;
+    for i in &mut settings.instances {
+        if i.t3_id.is_some()
+            && previous
+                .and_then(|s| s.instance_by_id(&i.id))
+                .is_none_or(|old| old.t3_id != i.t3_id)
+        {
+            i.enabled = true;
+            changed = true;
+        }
+    }
+    changed
+}
 
 /// Whether each driver (in [`ProviderKind::ALL`] order) is installed, using
 /// the paths of its first instance.
 fn detected_providers(settings: &Settings) -> [bool; DRIVERS] {
     ProviderKind::ALL.map(|driver| {
+        if !offer_driver(settings, driver) {
+            return false;
+        }
         let instance = settings
             .instances
             .iter()
-            .find(|instance| instance.driver == driver)
+            .find(|instance| instance.driver == driver && instance.t3_id.is_none())
             .cloned()
             .unwrap_or_else(|| ProviderInstance::primary(driver));
         crate::providers::drivers::detect(&instance).ready()
@@ -50,7 +85,7 @@ fn enabled_providers(settings: &Settings) -> [bool; DRIVERS] {
         settings
             .instances
             .iter()
-            .find(|instance| instance.driver == driver)
+            .find(|instance| instance.driver == driver && instance.t3_id.is_none())
             .is_some_and(|instance| instance.enabled)
     })
 }
@@ -64,10 +99,13 @@ fn apply_onboarding_choices(
     automatic: Option<bool>,
 ) {
     for (driver, enabled) in ProviderKind::ALL.into_iter().zip(enabled) {
+        if !offer_driver(settings, driver) {
+            continue;
+        }
         let provider = match settings
             .instances
             .iter()
-            .find(|instance| instance.driver == driver)
+            .find(|instance| instance.driver == driver && instance.t3_id.is_none())
         {
             Some(instance) => instance.provider_id(),
             None if enabled => {
@@ -91,7 +129,6 @@ fn apply_onboarding_choices(
 /// and tray widgets are handled by the callers.
 fn copy_choices(from: &Settings, to: &mut Settings) {
     to.language = from.language;
-    to.follow_t3_code_accounts = from.follow_t3_code_accounts;
     to.start_at_login = from.start_at_login;
     to.usage_refresh_interval = from.usage_refresh_interval;
     to.show_used_percentage = from.show_used_percentage;
@@ -116,22 +153,12 @@ fn default_tray_widgets(settings: &Settings) -> Vec<TrayWidget> {
 
 /// Puts back what onboarding changed: its choices, the providers it added
 /// or toggled, and the tray widgets. Returns the providers it removed.
-///
-/// `followed` tells T3 Code accounts apart. When following was already on,
-/// an account imported while the window was open was not added by
-/// onboarding, so it stays; when onboarding turned following on, dismissing
-/// turns it off and takes its accounts back out.
-fn restore(
-    original: &Settings,
-    settings: &mut Settings,
-    followed: impl Fn(&ProviderInstance) -> bool,
-) -> Vec<ProviderInstance> {
+fn restore(original: &Settings, settings: &mut Settings) -> Vec<ProviderInstance> {
     copy_choices(original, settings);
     let added = settings
         .instances
         .iter()
         .filter(|instance| original.instance_by_id(&instance.id).is_none())
-        .filter(|instance| !(original.follow_t3_code_accounts && followed(instance)))
         .map(ProviderInstance::provider_id)
         .collect::<Vec<_>>();
     let removed = added
@@ -198,8 +225,6 @@ pub(crate) struct OnboardingWindow {
     inputs: Inputs<Self>,
     detected: [bool; DRIVERS],
     enabled: [bool; DRIVERS],
-    /// Antigravity accounts signed in to T3 Code when the window opened.
-    t3_accounts: usize,
     automatic: bool,
     step: Step,
     kit: Kit,
@@ -257,13 +282,8 @@ impl OnboardingWindow {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut settings = crate::settings::store::read();
         let detected = detected_providers(&settings);
-        let t3_accounts = crate::providers::antigravity::t3_sync::current_accounts().len();
         let original = settings.clone();
-        // Like detected providers, accounts found in T3 Code start followed
-        // on the first setup.
-        if t3_accounts > 0 && !settings.onboarding_completed {
-            settings.follow_t3_code_accounts = true;
-        }
+        let linked_changed = enable_new_accounts(&mut settings, None);
         let automatic = settings
             .instances
             .iter()
@@ -291,7 +311,6 @@ impl OnboardingWindow {
             inputs: Inputs::default(),
             detected,
             enabled: detected,
-            t3_accounts,
             automatic,
             step: Step::Providers,
             kit: Kit::default(),
@@ -300,22 +319,23 @@ impl OnboardingWindow {
             _subscriptions: subscriptions,
         };
         // Detected providers start on; show them in the popup right away.
-        if onboarding.enabled != enabled_providers(&onboarding.settings)
-            || onboarding.settings.follow_t3_code_accounts
-                != onboarding.original.follow_t3_code_accounts
-        {
+        if linked_changed || onboarding.enabled != enabled_providers(&onboarding.settings) {
             onboarding.publish();
         }
         onboarding
     }
 
     /// Keep the wizard's snapshot current with commits from other surfaces.
-    pub(crate) fn apply_sync(&mut self, settings: Settings, cx: &mut Context<Self>) {
+    pub(crate) fn apply_sync(&mut self, mut settings: Settings, cx: &mut Context<Self>) {
         if crate::settings::store::has_pending() || self.settled || self.finishing {
             return;
         }
+        let linked_changed = enable_new_accounts(&mut settings, Some(&self.settings));
         self.enabled = enabled_providers(&settings);
         self.settings = settings;
+        if linked_changed {
+            self.publish();
+        }
         cx.refresh_windows();
         cx.notify();
     }
@@ -329,6 +349,13 @@ impl OnboardingWindow {
         let enabled = self.enabled;
         crate::settings::store::queue(move |settings| {
             copy_choices(&choices, settings);
+            for i in settings.instances.iter_mut().filter(|i| i.t3_id.is_some()) {
+                if let Some(choice) = choices.instance_by_id(&i.id)
+                    && choice.t3_id == i.t3_id
+                {
+                    i.enabled = choice.enabled;
+                }
+            }
             apply_onboarding_choices(settings, enabled, None);
             settings.tray_widgets = default_tray_widgets(settings);
         });
@@ -353,8 +380,7 @@ impl OnboardingWindow {
         }
         let original = self.original.clone();
         crate::settings::store::queue(move |settings| {
-            let followed = crate::providers::antigravity::t3_sync::reads_t3_profile;
-            for instance in restore(&original, settings, followed) {
+            for instance in restore(&original, settings) {
                 crate::providers::drivers::forget_secrets(&instance);
             }
         });
@@ -432,6 +458,9 @@ impl OnboardingWindow {
             ProviderKind::ALL.into_iter().enumerate().collect();
         order.sort_by_key(|(index, _)| !self.detected[*index]);
         for (index, driver) in order {
+            if !offer_driver(&self.settings, driver) {
+                continue;
+            }
             let theme = &k.theme;
             let on = self.enabled[index];
             let mark = div()
@@ -476,20 +505,67 @@ impl OnboardingWindow {
             });
             rows.push(row.trailing(switch).on_click(toggle_row).render(k));
         }
-        let mut cards = vec![kit::card(k, rows)];
-        if self.t3_accounts > 0 {
-            cards.push(kit::card_of(k, |k| {
-                vec![kit::toggle_row(
-                    k,
-                    "onboarding-follow-t3-code",
-                    crate::i18n::tr("follow-t3-code-accounts"),
-                    Some(crate::i18n::tr("follow-t3-code-accounts-description").into()),
-                    self.settings.follow_t3_code_accounts,
-                    Self::h(cx, |this, value: bool, _, cx| {
-                        this.edit(cx, move |settings| settings.follow_t3_code_accounts = value);
-                    }),
-                )]
-            }));
+        let mut cards = Vec::new();
+        let mut linked = Vec::new();
+        for instance in self.settings.instances.iter().filter(|i| i.t3_id.is_some()) {
+            let id = instance.provider_id();
+            let driver = instance.driver;
+            let on = instance.enabled;
+            let change = Self::h(cx, move |this, value: bool, _, cx| {
+                this.edit(cx, move |settings| {
+                    if let Some(i) = settings.instance_mut(id) {
+                        i.enabled = value;
+                        settings.tray_widgets = default_tray_widgets(settings);
+                    }
+                });
+                crate::ui::popup_window::request_view(
+                    crate::ui::popup_window::PendingPopupView::Home,
+                );
+            });
+            let toggle = kit::toggle(
+                k,
+                format!("onboarding-t3-switch-{id}"),
+                on,
+                false,
+                change.clone(),
+            );
+            let mark = crate::ui::gui::mark::provider_mark(
+                crate::providers::registry::icon(driver),
+                22.0,
+                if on {
+                    crate::ui::gui::color::brand(driver, k.theme.dark)
+                } else {
+                    k.theme.glyph()
+                },
+                Some(&instance.badge()),
+                k.theme.plate(),
+            )
+            .into_any_element();
+            let row = Row::new(format!("onboarding-t3-{id}"), instance.display_name())
+                .icon(mark)
+                .description(k, driver.display_name())
+                .trailing(toggle)
+                .on_click(kit::handler(move |(), window, cx| change(!on, window, cx)))
+                .render(k);
+            linked.push(row);
+        }
+        if let Some(section) =
+            kit::collapsible(k, fx::key("onboarding-t3"), !linked.is_empty(), |k| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(kit::section_heading(k, "T3 Code"))
+                    .child(kit::card(k, linked))
+                    .when(!rows.is_empty(), |el| {
+                        el.child(kit::section_heading(k, crate::i18n::tr("providers")))
+                    })
+                    .into_any_element()
+            })
+        {
+            cards.push(section);
+        }
+        if !rows.is_empty() {
+            cards.push(kit::card(k, rows));
         }
         cards
     }
@@ -979,7 +1055,7 @@ mod tests {
                 .any(|instance| instance.driver == *driver && instance.enabled)
         }));
 
-        restore(&original, &mut settings, |_| false);
+        restore(&original, &mut settings);
 
         assert_eq!(settings.theme, original.theme);
         assert_eq!(settings.show_usage_pace, original.show_usage_pace);
@@ -995,29 +1071,52 @@ mod tests {
     }
 
     #[test]
-    fn dismissing_keeps_accounts_imported_by_following_that_was_already_on() {
-        let account =
-            |name: &str| ProviderInstance::new(ProviderKind::Antigravity, name.to_owned());
-        let followed = |instance: &ProviderInstance| instance.name.starts_with("t3");
-        let mut original = Settings {
-            follow_t3_code_accounts: true,
-            ..Settings::default()
+    fn linked_accounts_start_on_once_and_keep_independent_switches() {
+        let driver = ProviderKind::Antigravity;
+        let mut settings = Settings {
+            instances: Vec::new(),
+            ..Default::default()
         };
-        let mut settings = original.clone();
-        let imported = settings.add_instance(account("t3 work"));
-        let imported = settings.instance_mut(imported).unwrap().id.clone();
-        restore(&original, &mut settings, followed);
-        assert!(settings.instance_by_id(&imported).is_some());
+        let add = |s: &mut Settings, name: &str| {
+            let mut i = s.new_instance(driver, name);
+            i.t3_id = Some(name.into());
+            i.enabled = false;
+            s.add_instance(i)
+        };
+        let first = add(&mut settings, "S");
+        let second = add(&mut settings, "M");
+        assert!(enable_new_accounts(&mut settings, None));
+        assert!(settings.instance(second).unwrap().enabled);
+        assert!(!offer_driver(&settings, driver));
+        let previous = settings.clone();
+        settings.instance_mut(second).unwrap().enabled = false;
+        let third = add(&mut settings, "E");
+        assert!(enable_new_accounts(&mut settings, Some(&previous)));
+        let previous = settings.clone();
+        settings.instance_mut(second).unwrap().t3_accent = Some(0x8d4ec5);
+        assert!(!enable_new_accounts(&mut settings, Some(&previous)));
+        apply_onboarding_choices(&mut settings, [false; DRIVERS], Some(false));
+        assert!(settings.instance(first).unwrap().enabled);
+        assert!(!settings.instance(second).unwrap().enabled);
+        assert!(settings.instance(third).unwrap().enabled);
+        settings.onboarding_completed = true;
+        assert!(!enable_new_accounts(&mut settings, None));
+        let local = settings.add_instance(ProviderInstance::new(driver, "local"));
+        assert!(offer_driver(&settings, driver));
+        apply_onboarding_choices(&mut settings, [false; DRIVERS], None);
+        assert!(!settings.instance(local).unwrap().enabled);
+        assert!(settings.instance(first).unwrap().enabled);
+    }
 
-        // Following that onboarding turned on is undone with its accounts.
-        original.follow_t3_code_accounts = false;
+    #[test]
+    fn dismissing_keeps_synced_accounts() {
+        let original = Settings::default();
         let mut settings = original.clone();
-        settings.follow_t3_code_accounts = true;
-        let imported = settings.add_instance(account("t3 work"));
-        let imported = settings.instance_mut(imported).unwrap().id.clone();
-        restore(&original, &mut settings, followed);
-        assert!(!settings.follow_t3_code_accounts);
-        assert!(settings.instance_by_id(&imported).is_none());
+        let mut account = ProviderInstance::new(ProviderKind::Antigravity, "S");
+        account.t3_id = Some("antigravity".into());
+        let id = settings.add_instance(account);
+        restore(&original, &mut settings);
+        assert!(settings.instance(id).is_some());
     }
 
     #[test]

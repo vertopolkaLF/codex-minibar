@@ -7,8 +7,6 @@ mod profile;
 mod renew;
 mod usage;
 
-pub mod t3_sync;
-
 use std::{
     env,
     path::{Path, PathBuf},
@@ -163,8 +161,15 @@ impl AntigravityClient {
     }
 }
 
-/// The default sign-in's account, best effort: the quota comes from
-/// `agy usage`, so an unreadable credential only hides the account name.
+/// Best-effort local identity for matching a separate login with T3 Code.
+pub(super) fn profile_email(folder: Option<&Path>) -> Option<String> {
+    let Some(folder) = folder else {
+        return default_session_email();
+    };
+    let blob = std::fs::read(folder.join("antigravity-acp/antigravity-oauth-token")).ok()?;
+    parse_credential_blob(&blob).ok()?.email
+}
+
 fn default_session_email() -> Option<String> {
     credential_blob()
         .and_then(|blob| parse_credential_blob(&blob))
@@ -352,7 +357,7 @@ fn cli_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
 /// `T3CODE_HOME` trimmed, or `~/.t3` when it is unset or blank. T3 Code
 /// resolves a relative `T3CODE_HOME` against its own working folder, which
 /// Minibar cannot know, so that gives `None` rather than another install.
-fn t3_code_home() -> Option<PathBuf> {
+pub(super) fn t3_code_home() -> Option<PathBuf> {
     t3_code_home_from(env::var_os("T3CODE_HOME"), || {
         directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
     })

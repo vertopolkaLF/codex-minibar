@@ -16,6 +16,7 @@ pub mod registry;
 pub mod scheduler;
 pub mod status;
 pub(crate) mod support;
+pub mod t3_sync;
 pub mod workbuddy;
 pub mod worker;
 

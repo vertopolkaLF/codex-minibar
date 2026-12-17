@@ -154,20 +154,15 @@ pub(crate) fn first_provider_page(instances: &[ProviderInstance]) -> Page {
     first_provider_in_order(instances).map_or(Page::NoProviders, Page::Provider)
 }
 
-/// Provider pane order: enabled instances first, then disabled ones. Both
-/// blocks keep the shared instance order, so instances of one driver stay
-/// adjacent.
+/// Synced accounts always have full rows, including disabled ones.
 pub(crate) fn provider_nav_order(
     instances: &[ProviderInstance],
-) -> (Vec<&ProviderInstance>, Vec<&ProviderInstance>) {
-    (
-        instances
-            .iter()
-            .filter(|instance| instance.enabled)
-            .collect(),
-        instances
-            .iter()
-            .filter(|instance| !instance.enabled)
-            .collect(),
-    )
+) -> (
+    Vec<&ProviderInstance>,
+    Vec<&ProviderInstance>,
+    Vec<&ProviderInstance>,
+) {
+    let (local, synced): (Vec<_>, Vec<_>) = instances.iter().partition(|i| i.t3_id.is_none());
+    let (enabled, disabled) = local.into_iter().partition(|i| i.enabled);
+    (enabled, disabled, synced)
 }

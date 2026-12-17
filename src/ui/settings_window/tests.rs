@@ -65,7 +65,8 @@ fn provider_nav_keeps_identity_and_order_for_every_enabled_combination() {
         let count = instances(0, extra_claude).len();
         for mask in 0..(1_u32 << count) {
             let instances = instances(mask, extra_claude);
-            let (enabled, disabled) = provider_nav_order(&instances);
+            let (enabled, disabled, synced) = provider_nav_order(&instances);
+            assert!(synced.is_empty());
             let expected: Vec<_> = instances
                 .iter()
                 .filter(|i| i.enabled)
@@ -85,6 +86,20 @@ fn provider_nav_keeps_identity_and_order_for_every_enabled_combination() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn t3_rows_keep_identity_when_disabled() {
+    let mut items = instances(0, true);
+    items[0].t3_id = Some("work".into());
+    items[1].t3_id = Some("codex".into());
+    for mask in 0..4 {
+        items[0].enabled = mask & 1 != 0;
+        items[1].enabled = mask & 2 != 0;
+        let (enabled, disabled, synced) = provider_nav_order(&items);
+        assert_eq!(synced, [&items[0], &items[1]]);
+        assert!(enabled.iter().chain(&disabled).all(|i| i.t3_id.is_none()));
     }
 }
 

@@ -4,7 +4,7 @@ pub mod runtime;
 use std::{
     collections::BTreeMap,
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicU8, Ordering},
 };
 
@@ -2307,12 +2307,6 @@ pub struct Settings {
     /// Provider instances in the user's order for the Settings sidebar and
     /// popup tabs. Each one is an independent provider.
     pub instances: Vec<ProviderInstance>,
-    /// Adds an Antigravity instance for each account signed in to T3 Code
-    /// that no instance reads yet.
-    pub follow_t3_code_accounts: bool,
-    /// Antigravity profile folders explicitly removed from Minibar.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) excluded_t3_code_profiles: Vec<PathBuf>,
     /// Separate tabs per instance, or one tab per driver.
     pub popup_tab_mode: PopupTabMode,
     /// Driver id -> instance id selected in a grouped tab's switcher.
@@ -2437,8 +2431,6 @@ impl Default for Settings {
                 .into_iter()
                 .map(ProviderInstance::primary)
                 .collect(),
-            follow_t3_code_accounts: false,
-            excluded_t3_code_profiles: Vec::new(),
             popup_tab_mode: PopupTabMode::default(),
             grouped_tab_selection: BTreeMap::new(),
             popup_two_columns: false,
@@ -3069,6 +3061,9 @@ impl Settings {
             .instances
             .iter()
             .position(|instance| instance.id == provider.id())?;
+        if self.instances[index].t3_id.is_some() {
+            return None;
+        }
         let removed = self.instances.remove(index);
         let id = removed.id.as_str();
         self.popup_home_order.retain(|widget| widget.id() != id);

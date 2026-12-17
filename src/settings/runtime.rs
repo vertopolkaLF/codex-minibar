@@ -41,7 +41,7 @@ pub fn start(settings: &Settings, bridge: Sender<Settings>) {
     });
     // Jobs that commit on their own start only once the listener is in
     // place, so their first commit reaches the workers and the popup.
-    start_background_writers(settings);
+    start_background_writers();
 }
 
 /// The process-wide values the windows read while painting or dismissing
@@ -87,15 +87,13 @@ fn apply_presentation(before: Option<&Settings>, settings: &Settings) {
 /// Everything settings drive outside the windows' own snapshots.
 pub fn apply(settings: &Settings) {
     apply_effects(settings);
-    start_background_writers(settings);
+    start_background_writers();
 }
 
 /// Jobs that commit settings on their own.
-fn start_background_writers(settings: &Settings) {
+fn start_background_writers() {
     // The sandbox must not adopt the real T3 Code accounts.
-    crate::providers::antigravity::t3_sync::apply(
-        settings.follow_t3_code_accounts && !crate::platform::paths::fake_sandbox(),
-    );
+    crate::providers::t3_sync::apply(!crate::platform::paths::fake_sandbox());
 }
 
 fn apply_effects(settings: &Settings) {

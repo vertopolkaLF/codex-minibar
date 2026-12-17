@@ -373,6 +373,12 @@ impl Default for InstanceSource {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderInstance {
+    /// T3 Code instance currently backed by this login. Local IDs stay stable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub t3_id: Option<String>,
+    /// External accent for Auto. Keep the user's color choice independent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub t3_accent: Option<u32>,
     pub id: String,
     pub driver: ProviderKind,
     pub name: String,
@@ -492,6 +498,8 @@ impl ProviderInstance {
 
     pub fn primary(driver: ProviderKind) -> Self {
         Self {
+            t3_id: None,
+            t3_accent: None,
             id: driver.id().into(),
             driver,
             name: driver.display_name().into(),
@@ -561,7 +569,10 @@ impl ProviderInstance {
     pub fn badge(&self) -> Badge {
         Badge {
             text: badge_text(&self.badge, &self.display_name()),
-            color: self.badge_color,
+            color: match (self.badge_color, self.t3_accent) {
+                (BadgeColor::Auto, Some(rgb)) => BadgeColor::Custom(rgb),
+                (color, _) => color,
+            },
         }
     }
 

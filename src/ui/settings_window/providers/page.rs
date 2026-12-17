@@ -352,15 +352,17 @@ impl SettingsWindow {
                         theme.text_secondary,
                     ))
                     .child(toggle)
-                    .child(
-                        Button::icon_only(
-                            format!("provider-delete-{}", provider.id()),
-                            "trash-fill",
+                    .when(instance.t3_id.is_none(), |el| {
+                        el.child(
+                            Button::icon_only(
+                                format!("provider-delete-{}", provider.id()),
+                                "trash-fill",
+                            )
+                            .tooltip(crate::i18n::tr("delete-provider"))
+                            .on_click(delete)
+                            .render(k),
                         )
-                        .tooltip(crate::i18n::tr("delete-provider"))
-                        .on_click(delete)
-                        .render(k),
-                    ),
+                    }),
             )
             .into_any_element()
     }
@@ -446,7 +448,12 @@ impl SettingsWindow {
             Row::new("provider-badge-color", crate::i18n::tr("badge-color"))
                 .description(
                     k,
-                    crate::i18n::tr("auto-uses-a-neutral-plate-that-follows-the-theme"),
+                    if instance.t3_accent.is_some() {
+                        format!("{} (T3 Code)", crate::i18n::tr("auto"))
+                    } else {
+                        crate::i18n::tr("auto-uses-a-neutral-plate-that-follows-the-theme")
+                            .to_owned()
+                    },
                 )
                 .detail(div().pt(px(12.0)).child(badge_color).into_any_element())
                 .render(k),
@@ -805,7 +812,8 @@ impl SettingsWindow {
         if !cards.is_empty() {
             out.push(kit::card(k, cards));
         }
-        if crate::providers::registry::descriptor(driver).config_folder {
+        if instance.t3_id.is_none() && crate::providers::registry::descriptor(driver).config_folder
+        {
             out.extend(self.source_settings(instance, &copy, k, window, cx));
         }
         if crate::providers::drivers::source_path_field(driver, InstallSource::App)

@@ -760,7 +760,7 @@ impl SettingsWindow {
 
     fn providers_sidebar(&mut self, k: &mut Kit, cx: &mut Context<Self>) -> AnyElement {
         let instances = self.settings.instances.clone();
-        let (enabled, disabled) = provider_nav_order(&instances);
+        let (enabled, disabled, synced) = provider_nav_order(&instances);
         let selected = match self.page {
             Page::Provider(provider) => Some(provider),
             _ => None,
@@ -798,6 +798,35 @@ impl SettingsWindow {
                         .children(tiles),
                 )
             });
+
+        let list = list.when(!synced.is_empty(), |el| {
+            let selected_index = synced
+                .iter()
+                .position(|i| Some(i.provider_id()) == selected);
+            let height = k.fx.value(
+                fx::key("t3-provider-height"),
+                synced.len() as f32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP) - NAV_ITEM_GAP,
+                fx::NORMAL,
+            );
+            let mut rows = div().relative().flex().flex_col().gap(px(NAV_ITEM_GAP));
+            for instance in synced {
+                rows = rows.child(self.provider_nav_item(k, instance, &instances, selected, cx));
+            }
+            el.child(div().h(px(1.0)).mx(px(14.0)).my(px(10.0)).bg(theme.divider))
+                .child(
+                    div()
+                        .mx(px(14.0))
+                        .mb(px(6.0))
+                        .text_size(px(13.0))
+                        .text_color(theme.text_secondary)
+                        .child("T3 Code"),
+                )
+                .child(
+                    div().h(px(height)).overflow_hidden().child(
+                        rows.children(Self::nav_indicator(k, "t3-providers", selected_index)),
+                    ),
+                )
+        });
 
         let back = Self::h(cx, |this, (), _, cx| this.leave_providers(cx));
         let back_enabled = self.provider_dialog.is_none();
@@ -1028,6 +1057,9 @@ impl SettingsWindow {
             trailing,
             on_click,
         );
+        if instance.t3_id.is_some() {
+            return item.into_any_element();
+        }
         // Drag within the same group to reorder.
         let dragged = DraggedProvider {
             id: instance.id.clone(),
@@ -1142,7 +1174,12 @@ impl SettingsWindow {
             let group: Vec<_> = settings
                 .provider_ids()
                 .into_iter()
-                .filter(|provider| settings.is_enabled(*provider) == enabled)
+                .filter(|provider| {
+                    settings.is_enabled(*provider) == enabled
+                        && settings
+                            .instance(*provider)
+                            .is_some_and(|i| i.t3_id.is_none())
+                })
                 .collect();
             settings.reorder_providers(from, to, &group);
         });
