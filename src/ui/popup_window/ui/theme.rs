@@ -742,10 +742,30 @@ impl Palette {
         self.instance_shade(provider, rgb8(rgb.pick(self.dark)))
     }
 
+    pub(crate) fn spend_color_for(&self, bucket: &crate::usage::overview::UsageBucket) -> Hsla {
+        match bucket {
+            crate::usage::overview::UsageBucket::Instance(provider) => self.spend_color(*provider),
+            crate::usage::overview::UsageBucket::Group { driver, group_name } => {
+                let rgb = crate::providers::registry::descriptor(*driver).spend_rgb;
+                self.group_shade(group_name.as_deref(), rgb8(rgb.pick(self.dark)))
+            }
+        }
+    }
+
     /// Area-chart series color of one instance on the Usage tab.
     pub(crate) fn series_color(&self, provider: crate::providers::instances::ProviderId) -> Hsla {
         let rgb = crate::providers::registry::descriptor(provider.kind()).series_rgb;
         self.instance_shade(provider, rgb8(rgb.pick(self.dark)))
+    }
+
+    pub(crate) fn series_color_for(&self, bucket: &crate::usage::overview::UsageBucket) -> Hsla {
+        match bucket {
+            crate::usage::overview::UsageBucket::Instance(provider) => self.series_color(*provider),
+            crate::usage::overview::UsageBucket::Group { driver, group_name } => {
+                let rgb = crate::providers::registry::descriptor(*driver).series_rgb;
+                self.group_shade(group_name.as_deref(), rgb8(rgb.pick(self.dark)))
+            }
+        }
     }
 
     fn instance_shade(
@@ -759,7 +779,18 @@ impl Palette {
         if let Some(rgb) = provider.badge().and_then(|badge| badge.color.rgb()) {
             return rgb8(rgb);
         }
-        let hash = provider.id().bytes().fold(0_u32, |hash, byte| {
+        self.hashed_shade(provider.id(), base)
+    }
+
+    fn group_shade(&self, group_name: Option<&str>, base: Hsla) -> Hsla {
+        match group_name.map(str::trim).filter(|name| !name.is_empty()) {
+            Some(name) => self.hashed_shade(name, base),
+            None => base,
+        }
+    }
+
+    fn hashed_shade(&self, key: &str, base: Hsla) -> Hsla {
+        let hash = key.bytes().fold(0_u32, |hash, byte| {
             hash.wrapping_mul(31).wrapping_add(u32::from(byte))
         });
         let amount = [0.3, 0.45, 0.6][(hash % 3) as usize];

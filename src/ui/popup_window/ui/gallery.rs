@@ -51,6 +51,7 @@ use crate::{
         },
         settings_window::backdrop::Backdrop,
     },
+    usage::overview::UsageBucket,
 };
 
 const GALLERY_WIDTH: f32 = 560.0;
@@ -490,7 +491,7 @@ impl GalleryWindow {
         row: &HomeCatalogRow,
         ui: &UiState,
         limits: &RateLimitsSnapshot<'_>,
-        spend_entries: &[(ProviderId, u64)],
+        spend_entries: &[(UsageBucket, u64)],
         palette: &Palette,
         window: &Window,
         cx: &mut Context<Self>,
@@ -726,7 +727,7 @@ impl GalleryWindow {
         entry: &HomeCatalogEntry,
         ui: &UiState,
         limits: &RateLimitsSnapshot<'_>,
-        spend_entries: &[(ProviderId, u64)],
+        spend_entries: &[(UsageBucket, u64)],
         palette: &Palette,
         window: &Window,
         cx: &mut Context<Self>,
@@ -888,7 +889,7 @@ impl GalleryWindow {
         item: &HomeCatalogItem,
         ui: &UiState,
         limits: &RateLimitsSnapshot<'_>,
-        spend_entries: &[(ProviderId, u64)],
+        spend_entries: &[(UsageBucket, u64)],
         palette: &Palette,
     ) -> AnyElement {
         match item {
@@ -938,12 +939,15 @@ impl Render for GalleryWindow {
             )
         };
         let accent = crate::ui::theme::accent_ramp(ui.settings.accent_color);
+        let combine_map = crate::usage::overview::usage_bucket_map(&ui.settings);
         let spend_entries = self
             .popup
             .read(cx)
             .snapshots
             .get(&SnapshotSlot::Spend)
-            .map(|cache| crate::usage::overview::spend_entries(&cache.value))
+            .map(|cache| {
+                crate::usage::overview::spend_entries_with_groups(&cache.value, &combine_map)
+            })
             .unwrap_or_default();
 
         self.backdrop.sync(palette.dark, window.appearance());
@@ -1188,7 +1192,7 @@ fn mini_progress_bar(palette: &Palette, used_percent: u8, remaining_percent: u8)
 
 fn preview_total_spend(
     ui: &UiState,
-    spend_entries: &[(ProviderId, u64)],
+    spend_entries: &[(UsageBucket, u64)],
     palette: &Palette,
 ) -> AnyElement {
     let providers = model::spend_providers(ui);
@@ -1199,7 +1203,7 @@ fn preview_total_spend(
 
     let bar = if total > 0 && !spend_entries.is_empty() {
         let mut row = div().flex().flex_row().gap(px(2.0)).h(px(8.0)).w_full();
-        for (provider, amount) in spend_entries {
+        for (bucket, amount) in spend_entries {
             if *amount == 0 {
                 continue;
             }
@@ -1209,24 +1213,35 @@ fn preview_total_spend(
                     .h_full()
                     .w(relative(frac))
                     .rounded(px(3.0))
-                    .bg(palette.spend_color(*provider)),
+                    .bg(palette.spend_color_for(bucket)),
             );
         }
         row
     } else {
-        let mut row = div().flex().flex_row().gap(px(2.0)).h(px(8.0)).w_full();
-        let count = providers.len().max(1);
+        let combine_map = crate::usage::overview::usage_bucket_map(&ui.settings);
+        let mut buckets = Vec::new();
         for provider in providers {
-            row = row.child(
-                div()
-                    .h_full()
-                    .flex_1()
-                    .rounded(px(3.0))
-                    .bg(palette.spend_color(provider)),
-            );
+            let bucket = combine_map
+                .get(&provider)
+                .cloned()
+                .unwrap_or(UsageBucket::Instance(provider));
+            if !buckets.contains(&bucket) {
+                buckets.push(bucket);
+            }
         }
-        if count == 0 {
+        let mut row = div().flex().flex_row().gap(px(2.0)).h(px(8.0)).w_full();
+        if buckets.is_empty() {
             row = row.child(div().h_full().flex_1().rounded(px(3.0)).bg(palette.accent));
+        } else {
+            for bucket in buckets {
+                row = row.child(
+                    div()
+                        .h_full()
+                        .flex_1()
+                        .rounded(px(3.0))
+                        .bg(palette.spend_color_for(&bucket)),
+                );
+            }
         }
         row
     };

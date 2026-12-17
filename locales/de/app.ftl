@@ -3172,6 +3172,8 @@ account-group-shared = Gemeinsam (Standard)
 account-group-standalone = Einzeln
 show-group-on-home = Gruppenübersicht auf Start anzeigen
 show-group-on-home-hint = Zeigt zusammengefasste Limits aller Konten dieser Gruppe auf der Start-Registerkarte an.
+combine-group-in-usage = Gruppe in der Nutzung zusammenfassen
+combine-group-in-usage-hint = Fasst die Konten dieser Gruppe im Nutzungs-Widget auf Start und auf der Registerkarte „Nutzung“ zu einem Eintrag zusammen.
 show-account-individually-on-home = Dieses Konto separat auf Start anzeigen
 show-account-individually-on-home-hint = Fügt auf Start zusätzlich oder statt der Gruppenübersicht eine eigene Karte für dieses Konto hinzu.
 

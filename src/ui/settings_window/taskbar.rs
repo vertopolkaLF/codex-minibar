@@ -183,8 +183,14 @@ fn widget_summary(widget: &TaskbarWidget) -> String {
         format!("{style} · {title}")
     } else {
         let mut providers: Vec<String> = Vec::new();
-        for provider in widget.indicators.iter().filter_map(TrayIndicator::provider) {
-            let name = provider.qualified_name();
+        for indicator in &widget.indicators {
+            let name = if let Some((driver, group_name)) = indicator.group() {
+                crate::surfaces::taskbar::model::group_title(driver, group_name)
+            } else if let Some(provider) = indicator.provider() {
+                provider.qualified_name()
+            } else {
+                continue;
+            };
             if !providers.contains(&name) {
                 providers.push(name);
             }
@@ -262,6 +268,7 @@ impl SettingsWindow {
             badges: widgets
                 .iter()
                 .flat_map(|widget| widget.indicators.iter())
+                .filter(|indicator| indicator.account_group.is_none())
                 .filter_map(TrayIndicator::provider)
                 .map(|provider| provider.badge())
                 .collect(),
@@ -577,11 +584,17 @@ impl SettingsWindow {
             crate::i18n::tr("taskbar-content"),
             crate::i18n::tr("taskbar-content-hint"),
         ));
+        let has_indicator_group = widget
+            .indicators
+            .iter()
+            .any(|indicator| indicator.account_group.is_some());
         let kind = widget
-            .provider()
-            .map(crate::providers::instances::ProviderId::kind);
+            .indicators
+            .iter()
+            .find_map(TrayIndicator::provider_kind);
         if let Some(driver) = kind
             && widget.single_provider()
+            && (!has_indicator_group || widget.account_group.is_some())
         {
             let shared_count = self
                 .settings

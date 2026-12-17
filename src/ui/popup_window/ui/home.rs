@@ -18,6 +18,7 @@ use crate::providers::registry::ProviderKind;
 use crate::settings::choice::Choice;
 use crate::ui::gui::{color::HslaExt, fx};
 use crate::ui::popup_window::{home_gallery, model::*, *};
+use crate::usage::overview::UsageBucket;
 
 pub(super) const COLUMN_GAP: f32 = 20.0;
 pub(super) const WIDGET_GRIP_WIDTH: f32 = 32.0;
@@ -1092,7 +1093,8 @@ impl PopupRoot {
             },
             cx,
         );
-        let entries = crate::usage::overview::spend_entries(&snapshot);
+        let combine_map = crate::usage::overview::usage_bucket_map(&self.ui.settings);
+        let entries = crate::usage::overview::spend_entries_with_groups(&snapshot, &combine_map);
         let total: u64 = entries
             .iter()
             .fold(0, |sum, (_, spend)| sum.saturating_add(*spend));
@@ -1217,7 +1219,7 @@ impl PopupRoot {
 
     fn spend_hero_content(
         &mut self,
-        entries: &[(ProviderId, u64)],
+        entries: &[(UsageBucket, u64)],
         total: u64,
         window: &Window,
     ) -> AnyElement {
@@ -1237,8 +1239,9 @@ impl PopupRoot {
         // Tiles sit on animated grid cells so a new ranking slides each
         // provider to its new place.
         let mut tiles = div().relative().w_full().h(px(height));
-        for ((provider, spend), (column, row)) in entries.iter().zip(slots) {
-            let amount = self.spend_amount(SCOPE, Some(*provider), *spend, 12.0, 16.0, window);
+        for ((bucket, spend), (column, row)) in entries.iter().zip(slots) {
+            let amount = self.spend_amount(SCOPE, Some(bucket), *spend, 12.0, 16.0, window);
+            let kind = bucket.kind();
             tiles = tiles.child(
                 div()
                     .absolute()
@@ -1257,14 +1260,14 @@ impl PopupRoot {
                             .items_center()
                             .gap(px(8.0))
                             .child(crate::ui::gui::mark::provider_mark(
-                                crate::providers::registry::icon(provider.kind()),
+                                crate::providers::registry::icon(kind),
                                 16.0,
-                                palette.provider_icon(provider.kind(), colored),
-                                provider.badge().as_ref(),
+                                palette.provider_icon(kind, colored),
+                                bucket.badge().as_ref(),
                                 palette.plate(),
                             ))
                             .child(nowrap(components::body_strong(
-                                provider.qualified_name(),
+                                bucket.label(),
                                 palette.text_primary,
                             ))),
                     )
@@ -1291,7 +1294,7 @@ impl PopupRoot {
 
     fn spend_donut_content(
         &mut self,
-        entries: &[(ProviderId, u64)],
+        entries: &[(UsageBucket, u64)],
         total: u64,
         window: &Window,
     ) -> AnyElement {
@@ -1333,8 +1336,9 @@ impl PopupRoot {
             fx::SETTLE,
         );
         let mut legend = div().relative().flex_1().min_w_0().h(px(height));
-        for ((provider, spend), (_, row)) in entries.iter().zip(slots) {
-            let amount = self.spend_amount(SCOPE, Some(*provider), *spend, 14.0, 20.0, window);
+        for ((bucket, spend), (_, row)) in entries.iter().zip(slots) {
+            let amount = self.spend_amount(SCOPE, Some(bucket), *spend, 14.0, 20.0, window);
+            let kind = bucket.kind();
             legend = legend.child(
                 div()
                     .absolute()
@@ -1347,10 +1351,10 @@ impl PopupRoot {
                     .items_center()
                     .gap(px(8.0))
                     .child(crate::ui::gui::mark::provider_mark(
-                        crate::providers::registry::icon(provider.kind()),
+                        crate::providers::registry::icon(kind),
                         16.0,
-                        palette.provider_icon(provider.kind(), colored),
-                        provider.badge().as_ref(),
+                        palette.provider_icon(kind, colored),
+                        bucket.badge().as_ref(),
                         palette.plate(),
                     ))
                     .child(
@@ -1358,7 +1362,7 @@ impl PopupRoot {
                             .flex_1()
                             .min_w_0()
                             .child(nowrap(components::body_strong(
-                                provider.qualified_name(),
+                                bucket.label(),
                                 palette.text_primary,
                             ))),
                     )
@@ -1377,9 +1381,9 @@ impl PopupRoot {
                 270.0,
             ));
         }
-        for (provider, start, end) in self.spend_spans(SCOPE, entries, total, false) {
+        for (bucket, start, end) in self.spend_spans(SCOPE, entries, total, false) {
             let (start, end) = donut_arc(start, end);
-            segments.push((palette.spend_color(provider), start, end));
+            segments.push((palette.spend_color_for(&bucket), start, end));
         }
         div()
             .flex()
@@ -1415,21 +1419,21 @@ impl PopupRoot {
     fn spend_slots(
         &mut self,
         scope: &'static str,
-        entries: &[(ProviderId, u64)],
+        entries: &[(UsageBucket, u64)],
         columns: usize,
     ) -> Vec<(f32, f32)> {
         entries
             .iter()
             .enumerate()
-            .map(|(index, (provider, _))| {
+            .map(|(index, (bucket, _))| {
                 (
                     self.fx.value(
-                        fx::key((scope, "column", *provider)),
+                        fx::key((scope, "column", bucket)),
                         (index % columns) as f32,
                         fx::SETTLE,
                     ),
                     self.fx.value(
-                        fx::key((scope, "row", *provider)),
+                        fx::key((scope, "row", bucket)),
                         (index / columns) as f32,
                         fx::SETTLE,
                     ),
@@ -1444,23 +1448,23 @@ impl PopupRoot {
     fn spend_spans(
         &mut self,
         scope: &'static str,
-        entries: &[(ProviderId, u64)],
+        entries: &[(UsageBucket, u64)],
         total: u64,
         even_when_empty: bool,
-    ) -> Vec<(ProviderId, f32, f32)> {
-        let order = self.enabled_spend();
+    ) -> Vec<(UsageBucket, f32, f32)> {
+        let order = self.enabled_spend_buckets();
         let mut entries = entries.to_vec();
-        entries.sort_by_key(|(provider, _)| order.iter().position(|id| id == provider));
+        entries.sort_by_key(|(bucket, _)| order.iter().position(|item| item == bucket));
         spend_spans(&entries, total, even_when_empty)
             .into_iter()
-            .map(|(provider, start, end)| {
+            .map(|(bucket, start, end)| {
                 let start = self
                     .fx
-                    .value(fx::key((scope, "start", provider)), start, fx::SETTLE);
+                    .value(fx::key((scope, "start", &bucket)), start, fx::SETTLE);
                 let end = self
                     .fx
-                    .value(fx::key((scope, "end", provider)), end, fx::SETTLE);
-                (provider, start, end.max(start))
+                    .value(fx::key((scope, "end", &bucket)), end, fx::SETTLE);
+                (bucket, start, end.max(start))
             })
             .collect()
     }
@@ -1469,7 +1473,7 @@ impl PopupRoot {
     fn spend_amount(
         &mut self,
         scope: &'static str,
-        provider: Option<ProviderId>,
+        bucket: Option<&UsageBucket>,
         spend: u64,
         size: f32,
         line: f32,
@@ -1477,7 +1481,7 @@ impl PopupRoot {
     ) -> gpui::Div {
         let color = self.palette.text_primary;
         self.rolling_label(
-            fx::key((scope, "amount", provider)),
+            fx::key((scope, "amount", bucket)),
             crate::format::currency::format(spend),
             spend,
             (size, line, gpui::FontWeight::SEMIBOLD, color),
@@ -1513,7 +1517,7 @@ impl PopupRoot {
     pub(super) fn share_bar(
         &mut self,
         scope: &'static str,
-        entries: &[(ProviderId, u64)],
+        entries: &[(UsageBucket, u64)],
         total: u64,
     ) -> gpui::Div {
         let mut segments = div()
@@ -1522,7 +1526,7 @@ impl PopupRoot {
             .bottom_0()
             .left(px(-2.0))
             .right(px(-2.0));
-        for (provider, start, end) in self.spend_spans(scope, entries, total, true) {
+        for (bucket, start, end) in self.spend_spans(scope, entries, total, true) {
             segments = segments.child(
                 div()
                     .absolute()
@@ -1535,7 +1539,7 @@ impl PopupRoot {
                         div()
                             .size_full()
                             .rounded(px(4.0))
-                            .bg(self.palette.spend_color(provider)),
+                            .bg(self.palette.spend_color_for(&bucket)),
                     ),
             );
         }
@@ -1568,10 +1572,10 @@ fn old_is_first(widgets: &HashMap<HomeWidgetId, Bounds<Pixels>>, bounds: Bounds<
 /// ranking order. With no spend, `even_when_empty` splits it evenly;
 /// otherwise every span collapses to zero width.
 fn spend_spans(
-    entries: &[(ProviderId, u64)],
+    entries: &[(UsageBucket, u64)],
     total: u64,
     even_when_empty: bool,
-) -> Vec<(ProviderId, f32, f32)> {
+) -> Vec<(UsageBucket, f32, f32)> {
     let weight = |value: u64| {
         if total == 0 && even_when_empty {
             1.0
@@ -1583,13 +1587,13 @@ fn spend_spans(
     let mut start = 0.0_f64;
     entries
         .iter()
-        .map(|(provider, value)| {
+        .map(|(bucket, value)| {
             let end = if sum > 0.0 {
                 start + weight(*value) / sum
             } else {
                 start
             };
-            let span = (*provider, start as f32, end as f32);
+            let span = (bucket.clone(), start as f32, end as f32);
             start = end;
             span
         })
@@ -1613,9 +1617,9 @@ fn donut_arc(start: f32, end: f32) -> (f32, f32) {
 /// `None` marks the neutral ring drawn when there is no spend at all.
 #[cfg(test)]
 pub(crate) fn donut_segments(
-    entries: &[(ProviderId, u64)],
+    entries: &[(UsageBucket, u64)],
     total: u64,
-) -> Vec<(Option<ProviderId>, f32, f32)> {
+) -> Vec<(Option<UsageBucket>, f32, f32)> {
     if total == 0 {
         return vec![(None, -90.0, 270.0)];
     }
@@ -1623,9 +1627,9 @@ pub(crate) fn donut_segments(
         .into_iter()
         .zip(entries)
         .filter(|(_, (_, spend))| *spend > 0)
-        .map(|((provider, start, end), _)| {
+        .map(|((bucket, start, end), _)| {
             let (start, end) = donut_arc(start, end);
-            (Some(provider), start, end)
+            (Some(bucket), start, end)
         })
         .collect()
 }

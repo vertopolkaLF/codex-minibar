@@ -69,9 +69,78 @@ pub enum BreakdownMode {
     Day,
 }
 
+/// Identity of one entry in usage summaries (Home Usage widget & Usage tab):
+/// either an individual provider instance or a combined multi-account group.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum UsageBucket {
+    Instance(ProviderId),
+    Group {
+        driver: ProviderKind,
+        group_name: Option<String>,
+    },
+}
+
+impl Default for UsageBucket {
+    fn default() -> Self {
+        Self::Instance(ProviderId::default())
+    }
+}
+
+impl From<ProviderId> for UsageBucket {
+    fn from(provider: ProviderId) -> Self {
+        Self::Instance(provider)
+    }
+}
+
+impl UsageBucket {
+    pub fn kind(&self) -> ProviderKind {
+        match self {
+            Self::Instance(provider) => provider.kind(),
+            Self::Group { driver, .. } => *driver,
+        }
+    }
+
+    pub fn badge(&self) -> Option<crate::providers::instances::Badge> {
+        match self {
+            Self::Instance(provider) => provider.badge(),
+            Self::Group { .. } => None,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Instance(provider) => provider.qualified_name(),
+            Self::Group { driver, group_name } => {
+                let trimmed = group_name.as_deref().map(str::trim).unwrap_or("");
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(driver.display_name()) {
+                    format!("{} \u{00b7} {trimmed}", driver.display_name())
+                } else {
+                    driver.display_name().to_owned()
+                }
+            }
+        }
+    }
+
+    pub fn tile_label(&self) -> String {
+        match self {
+            Self::Instance(provider) => provider.kind().display_name().to_owned(),
+            Self::Group { .. } => self.label(),
+        }
+    }
+
+    pub fn key(&self) -> String {
+        match self {
+            Self::Instance(provider) => format!("instance:{}", provider.id()),
+            Self::Group { driver, group_name } => {
+                crate::settings::HomeWidgetId::group(*driver, group_name.as_deref()).0
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProviderOverview {
-    pub provider: ProviderId,
+    pub provider: UsageBucket,
     pub sessions: u64,
     pub usage: TokenUsage,
     pub share_cost: f64,
@@ -85,7 +154,7 @@ pub struct ProviderOverview {
 pub struct DailySeriesPoint {
     pub at: DateTime<Local>,
     pub date: NaiveDate,
-    pub by_provider: BTreeMap<ProviderId, u64>,
+    pub by_provider: BTreeMap<UsageBucket, u64>,
     pub total: u64,
 }
 
@@ -93,13 +162,13 @@ pub struct DailySeriesPoint {
 pub struct BreakdownRow {
     pub label: String,
     pub weekday: Option<String>,
-    pub provider: Option<ProviderId>,
+    pub provider: Option<UsageBucket>,
     pub cost_microusd: u64,
     pub tokens: u64,
     pub requests: u64,
     pub priced_requests: u64,
     pub share: f64,
-    pub by_provider: BTreeMap<ProviderId, TokenUsage>,
+    pub by_provider: BTreeMap<UsageBucket, TokenUsage>,
     /// Project row collecting usage whose working directory is unknown.
     pub unknown: bool,
     /// Project folder the row opens when clicked; only set for folders that
@@ -147,14 +216,40 @@ pub fn dates_for_total_spend(period: TotalSpendPeriod) -> (NaiveDate, NaiveDate)
     }
 }
 
-pub fn spend_entries(snapshot: &OverviewSnapshot) -> Vec<(ProviderId, u64)> {
+pub fn spend_entries(snapshot: &OverviewSnapshot) -> Vec<(UsageBucket, u64)> {
     let mut entries: Vec<_> = snapshot
         .providers
         .iter()
-        .map(|entry| (entry.provider, entry.usage.estimated_cost_microusd))
+        .map(|entry| (entry.provider.clone(), entry.usage.estimated_cost_microusd))
         .collect();
-    entries.sort_by(|(_, left), (_, right)| right.cmp(left));
+    sort_spend_entries(&mut entries);
     entries
+}
+
+/// Aggregated per-bucket spend entries ordered largest-first without cloning
+/// the full `OverviewSnapshot`.
+pub fn spend_entries_with_groups(
+    snapshot: &OverviewSnapshot,
+    mapping: &BTreeMap<ProviderId, UsageBucket>,
+) -> Vec<(UsageBucket, u64)> {
+    if mapping.is_empty() {
+        return spend_entries(snapshot);
+    }
+    let mut totals = BTreeMap::<UsageBucket, u64>::new();
+    for entry in &snapshot.providers {
+        let bucket = resolve_bucket(&entry.provider, mapping);
+        let sum = totals.entry(bucket).or_default();
+        *sum = sum.saturating_add(entry.usage.estimated_cost_microusd);
+    }
+    let mut entries: Vec<_> = totals.into_iter().collect();
+    sort_spend_entries(&mut entries);
+    entries
+}
+
+fn sort_spend_entries(entries: &mut [(UsageBucket, u64)]) {
+    entries.sort_by(|(left_id, left), (right_id, right)| {
+        right.cmp(left).then_with(|| left_id.cmp(right_id))
+    });
 }
 
 pub fn total_spend_snapshot(
@@ -325,8 +420,9 @@ fn assemble_overview_snapshot(
         BTreeMap::new()
     });
 
-    let mut daily_by_date: BTreeMap<NaiveDate, BTreeMap<ProviderId, TokenUsage>> = BTreeMap::new();
+    let mut daily_by_date: BTreeMap<NaiveDate, BTreeMap<UsageBucket, TokenUsage>> = BTreeMap::new();
     for (provider, provider_data) in &data {
+        let bucket = UsageBucket::Instance(*provider);
         for entry in &provider_data.daily {
             if entry.date < start_date || entry.date > end_date {
                 continue;
@@ -334,7 +430,7 @@ fn assemble_overview_snapshot(
             daily_by_date
                 .entry(entry.date)
                 .or_default()
-                .entry(*provider)
+                .entry(bucket.clone())
                 .or_default()
                 .add(&entry.usage);
         }
@@ -355,7 +451,7 @@ fn assemble_overview_snapshot(
         // its CSV rows already live in `requests`. A stored 0 is not "unknown".
         let sessions = if tracked > 0 { tracked } else { usage.requests };
         snapshot.providers.push(ProviderOverview {
-            provider: *provider,
+            provider: UsageBucket::Instance(*provider),
             sessions,
             usage,
             ..Default::default()
@@ -368,12 +464,14 @@ fn assemble_overview_snapshot(
         .all(|entry| entry.usage.requests == 0)
     {
         for entry in &mut snapshot.providers {
-            entry.usage = slice_provider_usage(
-                limits.get(entry.provider).usage.daily.as_slice(),
-                start_date,
-                end_date,
-            );
-            entry.sessions = entry.usage.requests;
+            if let UsageBucket::Instance(provider) = entry.provider {
+                entry.usage = slice_provider_usage(
+                    limits.get(provider).usage.daily.as_slice(),
+                    start_date,
+                    end_date,
+                );
+                entry.sessions = entry.usage.requests;
+            }
         }
     }
     update_provider_totals(&mut snapshot, &BTreeSet::new());
@@ -391,10 +489,13 @@ fn assemble_overview_snapshot(
             .rev()
             .map(|offset| {
                 let at = start_hour + Duration::hours(offset);
-                let by_provider: BTreeMap<ProviderId, TokenUsage> = data
+                let by_provider: BTreeMap<UsageBucket, TokenUsage> = data
                     .iter()
                     .filter_map(|(provider, provider_data)| {
-                        Some((*provider, provider_data.hourly.get(&at)?.clone()))
+                        Some((
+                            UsageBucket::Instance(*provider),
+                            provider_data.hourly.get(&at)?.clone(),
+                        ))
                     })
                     .collect();
                 let mut row = BreakdownRow {
@@ -412,11 +513,11 @@ fn assemble_overview_snapshot(
         snapshot.daily_series = (0..24)
             .map(|offset| {
                 let at = start_hour + Duration::hours(offset);
-                let by_provider: BTreeMap<ProviderId, u64> = data
+                let by_provider: BTreeMap<UsageBucket, u64> = data
                     .iter()
                     .filter_map(|(provider, provider_data)| {
                         let value = metric_value(metric, provider_data.hourly.get(&at)?);
-                        (value > 0).then_some((*provider, value))
+                        (value > 0).then_some((UsageBucket::Instance(*provider), value))
                     })
                     .collect();
                 DailySeriesPoint {
@@ -447,9 +548,9 @@ fn assemble_overview_snapshot(
         snapshot.daily_series = daily_by_date
             .into_iter()
             .map(|(date, by_provider)| {
-                let by_provider: BTreeMap<ProviderId, u64> = by_provider
+                let by_provider: BTreeMap<UsageBucket, u64> = by_provider
                     .iter()
-                    .map(|(provider, usage)| (*provider, metric_value(metric, usage)))
+                    .map(|(provider, usage)| (provider.clone(), metric_value(metric, usage)))
                     .collect();
                 DailySeriesPoint {
                     at: crate::platform::local_time::start_of_local_day(date),
@@ -461,7 +562,7 @@ fn assemble_overview_snapshot(
             .collect();
     }
 
-    let mut model_rows = BTreeMap::<(ProviderId, String), TokenUsage>::new();
+    let mut model_rows = BTreeMap::<(UsageBucket, String), TokenUsage>::new();
     let mut project_cwds = Vec::<(ProviderId, String, TokenUsage)>::new();
     for (provider, provider_data) in data {
         for (model, usage) in provider_data.models {
@@ -470,7 +571,10 @@ fn assemble_overview_snapshot(
             } else {
                 model
             };
-            model_rows.entry((provider, model)).or_default().add(&usage);
+            model_rows
+                .entry((UsageBucket::Instance(provider), model))
+                .or_default()
+                .add(&usage);
         }
         project_cwds.extend(
             provider_data
@@ -535,7 +639,7 @@ fn sum_values<'a>(values: impl IntoIterator<Item = &'a u64>) -> u64 {
 
 /// Recomputes totals, sessions and both shares from the providers that are
 /// not `excluded`; excluded ones get no share.
-fn update_provider_totals(snapshot: &mut OverviewSnapshot, excluded: &BTreeSet<ProviderId>) {
+fn update_provider_totals(snapshot: &mut OverviewSnapshot, excluded: &BTreeSet<UsageBucket>) {
     snapshot.totals = TokenUsage::default();
     snapshot.total_sessions = 0;
     for entry in &mut snapshot.providers {
@@ -559,12 +663,199 @@ fn update_provider_totals(snapshot: &mut OverviewSnapshot, excluded: &BTreeSet<P
     }
 }
 
+/// Maps enabled instances belonging to multi-account groups that have
+/// `combine_group_in_usage` enabled onto their shared `UsageBucket::Group`.
+pub fn usage_bucket_map(settings: &crate::settings::Settings) -> BTreeMap<ProviderId, UsageBucket> {
+    let mut map = BTreeMap::new();
+    for instance in &settings.instances {
+        if !instance.enabled || instance.is_standalone() {
+            continue;
+        }
+        let peer_count = settings
+            .instances
+            .iter()
+            .filter(|other| other.enabled && instance.same_group(other))
+            .count();
+        if peer_count >= 2
+            && settings.combines_group_in_usage(instance.driver, instance.group_name())
+        {
+            map.insert(
+                instance.provider_id(),
+                UsageBucket::Group {
+                    driver: instance.driver,
+                    group_name: instance.group_name().map(str::to_owned),
+                },
+            );
+        }
+    }
+    map
+}
+
+fn resolve_bucket(
+    bucket: &UsageBucket,
+    mapping: &BTreeMap<ProviderId, UsageBucket>,
+) -> UsageBucket {
+    match bucket {
+        UsageBucket::Instance(id) => mapping
+            .get(id)
+            .cloned()
+            .unwrap_or(UsageBucket::Instance(*id)),
+        UsageBucket::Group { .. } => bucket.clone(),
+    }
+}
+
+/// Merges accounts belonging to combined groups into single `UsageBucket::Group`
+/// display entries across totals, chart series, and breakdowns.
+pub fn combine_groups(
+    snapshot: &OverviewSnapshot,
+    mapping: &BTreeMap<ProviderId, UsageBucket>,
+    metric: OverviewMetric,
+) -> OverviewSnapshot {
+    if mapping.is_empty() {
+        return snapshot.clone();
+    }
+
+    let mut out = OverviewSnapshot {
+        start_date: snapshot.start_date,
+        end_date: snapshot.end_date,
+        hourly: snapshot.hourly,
+        ..Default::default()
+    };
+
+    let mut grouped_providers = BTreeMap::<UsageBucket, ProviderOverview>::new();
+    for entry in &snapshot.providers {
+        let bucket = resolve_bucket(&entry.provider, mapping);
+        let slot = grouped_providers
+            .entry(bucket.clone())
+            .or_insert_with(|| ProviderOverview {
+                provider: bucket,
+                ..Default::default()
+            });
+        slot.sessions = slot.sessions.saturating_add(entry.sessions);
+        slot.usage.add(&entry.usage);
+    }
+    out.providers = grouped_providers.into_values().collect();
+    out.providers.sort_by(|left, right| {
+        right
+            .usage
+            .estimated_cost_microusd
+            .cmp(&left.usage.estimated_cost_microusd)
+            .then_with(|| left.provider.cmp(&right.provider))
+    });
+    update_provider_totals(&mut out, &BTreeSet::new());
+
+    let total_metric = metric_value(metric, &out.totals).max(1);
+
+    out.daily_series = snapshot
+        .daily_series
+        .iter()
+        .map(|point| {
+            let mut by_provider = BTreeMap::<UsageBucket, u64>::new();
+            for (bucket, value) in &point.by_provider {
+                let sum = by_provider
+                    .entry(resolve_bucket(bucket, mapping))
+                    .or_default();
+                *sum = sum.saturating_add(*value);
+            }
+            DailySeriesPoint {
+                at: point.at,
+                date: point.date,
+                total: sum_values(by_provider.values()),
+                by_provider,
+            }
+        })
+        .collect();
+
+    out.day_rows = snapshot
+        .day_rows
+        .iter()
+        .map(|row| {
+            let mut by_provider = BTreeMap::<UsageBucket, TokenUsage>::new();
+            for (bucket, usage) in &row.by_provider {
+                by_provider
+                    .entry(resolve_bucket(bucket, mapping))
+                    .or_default()
+                    .add(usage);
+            }
+            let mut next = BreakdownRow {
+                label: row.label.clone(),
+                weekday: row.weekday.clone(),
+                by_provider,
+                unknown: row.unknown,
+                path: row.path.clone(),
+                ..Default::default()
+            };
+            sum_row_providers(&mut next);
+            next.share = share(row_metric(metric, &next), total_metric);
+            next
+        })
+        .collect();
+
+    let mut model_map = BTreeMap::<(Option<UsageBucket>, String), BreakdownRow>::new();
+    for row in &snapshot.model_rows {
+        let key = (
+            row.provider
+                .as_ref()
+                .map(|bucket| resolve_bucket(bucket, mapping)),
+            row.label.clone(),
+        );
+        let entry = model_map
+            .entry(key.clone())
+            .or_insert_with(|| BreakdownRow {
+                label: row.label.clone(),
+                provider: key.0,
+                ..Default::default()
+            });
+        entry.cost_microusd = entry.cost_microusd.saturating_add(row.cost_microusd);
+        entry.tokens = entry.tokens.saturating_add(row.tokens);
+        entry.requests = entry.requests.saturating_add(row.requests);
+        entry.priced_requests = entry.priced_requests.saturating_add(row.priced_requests);
+    }
+    out.model_rows = model_map
+        .into_values()
+        .map(|mut row| {
+            row.share = share(row_metric(metric, &row), total_metric);
+            row
+        })
+        .collect();
+    out.model_rows
+        .sort_by_key(|row| std::cmp::Reverse(row_metric(metric, row)));
+
+    out.project_rows = snapshot
+        .project_rows
+        .iter()
+        .map(|row| {
+            let mut by_provider = BTreeMap::<UsageBucket, TokenUsage>::new();
+            for (bucket, usage) in &row.by_provider {
+                by_provider
+                    .entry(resolve_bucket(bucket, mapping))
+                    .or_default()
+                    .add(usage);
+            }
+            let mut next = BreakdownRow {
+                label: row.label.clone(),
+                weekday: row.weekday.clone(),
+                by_provider,
+                unknown: row.unknown,
+                path: row.path.clone(),
+                ..Default::default()
+            };
+            sum_row_providers(&mut next);
+            next.share = share(row_metric(metric, &next), total_metric);
+            next
+        })
+        .collect();
+    sort_rows(&mut out.project_rows, metric);
+
+    out
+}
+
 /// Leaves `excluded` providers out of a built snapshot without touching the
 /// store: totals, shares, the chart series and both breakdowns are recomputed
 /// from the remaining providers. Excluded tiles keep their own usage.
 pub fn exclude_providers(
     snapshot: &OverviewSnapshot,
-    excluded: &BTreeSet<ProviderId>,
+    excluded: &BTreeSet<UsageBucket>,
     metric: OverviewMetric,
 ) -> OverviewSnapshot {
     let mut snapshot = snapshot.clone();
@@ -589,7 +880,8 @@ pub fn exclude_providers(
     snapshot.day_rows.retain(|row| !row.by_provider.is_empty());
     snapshot.model_rows.retain(|row| {
         row.provider
-            .is_none_or(|provider| !excluded.contains(&provider))
+            .as_ref()
+            .is_none_or(|provider| !excluded.contains(provider))
     });
     for row in &mut snapshot.model_rows {
         row.share = share(row_metric(metric, row), total_metric);
@@ -615,7 +907,7 @@ fn project_rows(
     total_metric: u64,
 ) -> Vec<BreakdownRow> {
     let mut projects =
-        BTreeMap::<String, (String, String, BTreeMap<ProviderId, TokenUsage>)>::new();
+        BTreeMap::<String, (String, String, BTreeMap<UsageBucket, TokenUsage>)>::new();
     for (provider, cwd, usage) in cwds {
         let (key, name, root) = match crate::usage::projects::resolve(&cwd) {
             Some(project) => (project.key, project.name, project.root),
@@ -625,7 +917,7 @@ fn project_rows(
             .entry(key)
             .or_insert_with(|| (name, root, BTreeMap::new()))
             .2
-            .entry(provider)
+            .entry(UsageBucket::Instance(provider))
             .or_default()
             .add(&usage);
     }
@@ -734,8 +1026,8 @@ mod tests {
 
     #[test]
     fn excluded_providers_leave_every_aggregate() {
-        let claude = crate::providers::instances::ProviderId::from(ProviderKind::Claude);
-        let codex = crate::providers::instances::ProviderId::from(ProviderKind::Codex);
+        let claude = UsageBucket::Instance(ProviderId::from(ProviderKind::Claude));
+        let codex = UsageBucket::Instance(ProviderId::from(ProviderKind::Codex));
         let usage = |cost| TokenUsage {
             estimated_cost_microusd: cost,
             input_tokens: cost,
@@ -750,13 +1042,13 @@ mod tests {
             totals,
             providers: vec![
                 ProviderOverview {
-                    provider: claude,
+                    provider: claude.clone(),
                     sessions: 2,
                     usage: usage(100),
                     ..Default::default()
                 },
                 ProviderOverview {
-                    provider: codex,
+                    provider: codex.clone(),
                     sessions: 3,
                     usage: usage(300),
                     ..Default::default()
@@ -765,27 +1057,30 @@ mod tests {
             daily_series: vec![DailySeriesPoint {
                 at: crate::platform::local_time::start_of_local_day(date),
                 date,
-                by_provider: BTreeMap::from([(claude, 100), (codex, 300)]),
+                by_provider: BTreeMap::from([(claude.clone(), 100), (codex.clone(), 300)]),
                 total: 400,
             }],
             day_rows: vec![
                 BreakdownRow {
-                    by_provider: BTreeMap::from([(claude, usage(100)), (codex, usage(300))]),
+                    by_provider: BTreeMap::from([
+                        (claude.clone(), usage(100)),
+                        (codex.clone(), usage(300)),
+                    ]),
                     ..Default::default()
                 },
                 BreakdownRow {
-                    by_provider: BTreeMap::from([(codex, usage(50))]),
+                    by_provider: BTreeMap::from([(codex.clone(), usage(50))]),
                     ..Default::default()
                 },
             ],
             model_rows: vec![
                 BreakdownRow {
-                    provider: Some(claude),
+                    provider: Some(claude.clone()),
                     cost_microusd: 100,
                     ..Default::default()
                 },
                 BreakdownRow {
-                    provider: Some(codex),
+                    provider: Some(codex.clone()),
                     cost_microusd: 300,
                     ..Default::default()
                 },
@@ -811,7 +1106,7 @@ mod tests {
         let snapshot = OverviewSnapshot {
             providers: vec![
                 ProviderOverview {
-                    provider: crate::providers::instances::ProviderId::from(ProviderKind::Claude),
+                    provider: UsageBucket::Instance(ProviderId::from(ProviderKind::Claude)),
                     usage: TokenUsage {
                         estimated_cost_microusd: 500_000,
                         ..Default::default()
@@ -819,7 +1114,7 @@ mod tests {
                     ..Default::default()
                 },
                 ProviderOverview {
-                    provider: crate::providers::instances::ProviderId::from(ProviderKind::Codex),
+                    provider: UsageBucket::Instance(ProviderId::from(ProviderKind::Codex)),
                     usage: TokenUsage {
                         estimated_cost_microusd: 2_000_000,
                         ..Default::default()
@@ -832,10 +1127,248 @@ mod tests {
         assert_eq!(
             spend_entries(&snapshot),
             vec![
-                (ProviderKind::Codex.into(), 2_000_000),
-                (ProviderKind::Claude.into(), 500_000),
+                (UsageBucket::Instance(ProviderKind::Codex.into()), 2_000_000),
+                (UsageBucket::Instance(ProviderKind::Claude.into()), 500_000),
             ]
         );
+    }
+
+    #[test]
+    fn combine_groups_merges_group_accounts_across_totals_series_and_breakdowns() {
+        use crate::providers::instances::ProviderInstance;
+        use crate::settings::Settings;
+
+        let mut settings = Settings::default();
+        for instance in &mut settings.instances {
+            instance.enabled = matches!(
+                instance.driver,
+                ProviderKind::Antigravity | ProviderKind::Codex
+            );
+        }
+        let ag_m = ProviderId::primary(ProviderKind::Antigravity);
+        let mut emilio = ProviderInstance::new(ProviderKind::Antigravity, "Emilio");
+        emilio.id = "antigravity-emilio".into();
+        let ag_e = settings.add_instance(emilio);
+        let mut stacy = ProviderInstance::new(ProviderKind::Antigravity, "Stacy");
+        stacy.id = "antigravity-stacy".into();
+        let ag_s = settings.add_instance(stacy);
+
+        let mut work = ProviderInstance::new(ProviderKind::Antigravity, "Work");
+        work.id = "antigravity-work".into();
+        work.standalone = true;
+        let ag_work = settings.add_instance(work);
+
+        let codex = ProviderId::primary(ProviderKind::Codex);
+        settings.set_group_combine_in_usage(ProviderKind::Antigravity, None, true);
+
+        let map = usage_bucket_map(&settings);
+        let shared_group = UsageBucket::Group {
+            driver: ProviderKind::Antigravity,
+            group_name: None,
+        };
+        assert_eq!(map.get(&ag_m), Some(&shared_group));
+        assert_eq!(map.get(&ag_e), Some(&shared_group));
+        assert_eq!(map.get(&ag_s), Some(&shared_group));
+        assert!(!map.contains_key(&ag_work));
+        assert!(!map.contains_key(&codex));
+
+        assert_eq!(shared_group.label(), "Antigravity");
+        assert_eq!(shared_group.tile_label(), "Antigravity");
+        assert_eq!(shared_group.badge(), None);
+        let named_group = UsageBucket::Group {
+            driver: ProviderKind::Antigravity,
+            group_name: Some("Team".into()),
+        };
+        assert_eq!(named_group.label(), "Antigravity \u{00b7} Team");
+        assert_eq!(named_group.tile_label(), "Antigravity \u{00b7} Team");
+        assert_eq!(named_group.badge(), None);
+
+        let mk_usage = |cost: u64, tokens: u64| TokenUsage {
+            input_tokens: tokens,
+            estimated_cost_microusd: cost,
+            requests: 1,
+            priced_requests: 1,
+            ..Default::default()
+        };
+        let date = NaiveDate::from_ymd_opt(2026, 10, 6).unwrap();
+        let b_m = UsageBucket::Instance(ag_m);
+        let b_e = UsageBucket::Instance(ag_e);
+        let b_s = UsageBucket::Instance(ag_s);
+        let b_work = UsageBucket::Instance(ag_work);
+        let b_codex = UsageBucket::Instance(codex);
+
+        let snapshot = OverviewSnapshot {
+            start_date: date,
+            end_date: date,
+            providers: vec![
+                ProviderOverview {
+                    provider: b_m.clone(),
+                    sessions: 10,
+                    usage: mk_usage(2_000_000, 200),
+                    ..Default::default()
+                },
+                ProviderOverview {
+                    provider: b_e.clone(),
+                    sessions: 5,
+                    usage: mk_usage(1_500_000, 150),
+                    ..Default::default()
+                },
+                ProviderOverview {
+                    provider: b_s.clone(),
+                    sessions: 2,
+                    usage: mk_usage(500_000, 50),
+                    ..Default::default()
+                },
+                ProviderOverview {
+                    provider: b_codex.clone(),
+                    sessions: 8,
+                    usage: mk_usage(1_000_000, 100),
+                    ..Default::default()
+                },
+                ProviderOverview {
+                    provider: b_work.clone(),
+                    sessions: 4,
+                    usage: mk_usage(1_000_000, 100),
+                    ..Default::default()
+                },
+            ],
+            daily_series: vec![DailySeriesPoint {
+                at: crate::platform::local_time::start_of_local_day(date),
+                date,
+                by_provider: BTreeMap::from([
+                    (b_m.clone(), 2_000_000),
+                    (b_e.clone(), 1_500_000),
+                    (b_s.clone(), 500_000),
+                    (b_codex.clone(), 1_000_000),
+                ]),
+                total: 5_000_000,
+            }],
+            day_rows: vec![BreakdownRow {
+                label: "Oct 6".into(),
+                by_provider: BTreeMap::from([
+                    (b_m.clone(), mk_usage(2_000_000, 200)),
+                    (b_e.clone(), mk_usage(1_500_000, 150)),
+                    (b_s.clone(), mk_usage(500_000, 50)),
+                    (b_codex.clone(), mk_usage(1_000_000, 100)),
+                ]),
+                cost_microusd: 5_000_000,
+                tokens: 500,
+                ..Default::default()
+            }],
+            model_rows: vec![
+                BreakdownRow {
+                    label: "gemini-2.5-pro".into(),
+                    provider: Some(b_m.clone()),
+                    cost_microusd: 2_000_000,
+                    tokens: 200,
+                    requests: 1,
+                    priced_requests: 1,
+                    ..Default::default()
+                },
+                BreakdownRow {
+                    label: "gemini-2.5-pro".into(),
+                    provider: Some(b_e.clone()),
+                    cost_microusd: 1_500_000,
+                    tokens: 150,
+                    requests: 2,
+                    priced_requests: 2,
+                    ..Default::default()
+                },
+                BreakdownRow {
+                    label: "gpt-5".into(),
+                    provider: Some(b_codex.clone()),
+                    cost_microusd: 1_000_000,
+                    tokens: 100,
+                    requests: 1,
+                    priced_requests: 1,
+                    ..Default::default()
+                },
+            ],
+            project_rows: vec![BreakdownRow {
+                label: "minibar".into(),
+                by_provider: BTreeMap::from([
+                    (b_m.clone(), mk_usage(2_000_000, 200)),
+                    (b_s.clone(), mk_usage(500_000, 50)),
+                    (b_codex.clone(), mk_usage(1_000_000, 100)),
+                ]),
+                cost_microusd: 3_500_000,
+                tokens: 350,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let combined = combine_groups(&snapshot, &map, OverviewMetric::Cost);
+        assert_eq!(combined.providers.len(), 3);
+        assert_eq!(combined.providers[0].provider, shared_group);
+        assert_eq!(
+            combined.providers[0].usage.estimated_cost_microusd,
+            4_000_000
+        );
+        assert_eq!(combined.providers[0].usage.total_tokens(), 400);
+        assert_eq!(combined.providers[0].sessions, 17);
+        assert_eq!(combined.totals.estimated_cost_microusd, 6_000_000);
+        assert_eq!(combined.total_sessions, 29);
+
+        assert_eq!(
+            spend_entries(&combined),
+            vec![
+                (shared_group.clone(), 4_000_000),
+                (b_codex.clone(), 1_000_000),
+                (b_work.clone(), 1_000_000),
+            ]
+        );
+        assert_eq!(
+            spend_entries_with_groups(&snapshot, &map),
+            spend_entries(&combined)
+        );
+        assert_eq!(
+            spend_entries_with_groups(&snapshot, &BTreeMap::new()),
+            spend_entries(&snapshot)
+        );
+
+        assert_eq!(
+            combined.daily_series[0].by_provider.get(&shared_group),
+            Some(&4_000_000)
+        );
+        assert_eq!(
+            combined.day_rows[0]
+                .by_provider
+                .get(&shared_group)
+                .map(|u| u.estimated_cost_microusd),
+            Some(4_000_000)
+        );
+        assert_eq!(combined.model_rows.len(), 2);
+        assert_eq!(combined.model_rows[0].provider, Some(shared_group.clone()));
+        assert_eq!(combined.model_rows[0].cost_microusd, 3_500_000);
+        assert_eq!(combined.model_rows[0].requests, 3);
+        assert_eq!(combined.project_rows[0].by_provider.len(), 2);
+        assert_eq!(
+            combined.project_rows[0]
+                .by_provider
+                .get(&shared_group)
+                .map(|u| u.estimated_cost_microusd),
+            Some(2_500_000)
+        );
+
+        // Excluding the combined group excludes the entire group cleanly.
+        let excluded = exclude_providers(
+            &combined,
+            &BTreeSet::from([shared_group.clone()]),
+            OverviewMetric::Cost,
+        );
+        assert_eq!(excluded.totals.estimated_cost_microusd, 2_000_000);
+        assert_eq!(excluded.total_sessions, 12);
+        assert!(
+            excluded
+                .providers
+                .iter()
+                .find(|p| p.provider == shared_group)
+                .unwrap()
+                .excluded
+        );
+        assert_eq!(excluded.model_rows.len(), 1);
+        assert_eq!(excluded.model_rows[0].provider, Some(b_codex));
     }
 
     #[test]

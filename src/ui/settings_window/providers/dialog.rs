@@ -361,6 +361,11 @@ fn save_account_group(
         if let Some(show) = settings.group_show_on_home.remove(old_home.id()) {
             settings.group_show_on_home.insert(new_home.0.clone(), show);
         }
+        if let Some(combine) = settings.group_combine_in_usage.remove(old_home.id()) {
+            settings
+                .group_combine_in_usage
+                .insert(new_home.0.clone(), combine);
+        }
         if let Some(bricks) = settings.popup_visibility.groups.remove(old_home.id()) {
             settings.popup_visibility.groups.insert(new_home.0, bricks);
         }
@@ -375,6 +380,14 @@ fn save_account_group(
                 && group == original
             {
                 *group = name.to_owned();
+            }
+            for indicator in &mut widget.indicators {
+                if let Some((kind, group)) = &mut indicator.account_group
+                    && *kind == driver
+                    && group == original
+                {
+                    *group = name.to_owned();
+                }
             }
         }
     }
@@ -396,8 +409,19 @@ fn disband_account_group(settings: &mut Settings, driver: ProviderKind, name: &s
             released += 1;
         }
     }
+    let fallback_id = settings
+        .instances
+        .iter()
+        .find(|i| i.driver == driver)
+        .map(|i| i.id.clone());
+    let instance_ids = settings
+        .instances
+        .iter()
+        .map(|i| i.id.clone())
+        .collect::<Vec<_>>();
     let home_key = crate::settings::HomeWidgetId::group(driver, Some(name));
     settings.group_show_on_home.remove(home_key.id());
+    settings.group_combine_in_usage.remove(home_key.id());
     settings.popup_visibility.groups.remove(home_key.id());
     for widget in settings
         .taskbar
@@ -405,12 +429,31 @@ fn disband_account_group(settings: &mut Settings, driver: ProviderKind, name: &s
         .iter_mut()
         .chain(&mut settings.command_palette.widgets)
     {
+        let mut disbanded = false;
         if widget
             .account_group
             .as_ref()
             .is_some_and(|(kind, group)| *kind == driver && group == name)
         {
             widget.account_group = None;
+            disbanded = true;
+        }
+        for indicator in &mut widget.indicators {
+            if indicator
+                .account_group
+                .as_ref()
+                .is_some_and(|(kind, group)| *kind == driver && group == name)
+            {
+                indicator.account_group = None;
+                if !instance_ids.iter().any(|id| id == &indicator.provider_id)
+                    && let Some(fallback) = &fallback_id
+                {
+                    indicator.provider_id = fallback.clone();
+                }
+                disbanded = true;
+            }
+        }
+        if disbanded {
             widget.enabled = false;
         }
     }
@@ -1902,6 +1945,13 @@ mod group_tests {
                 ..TaskbarWidget::for_provider(id)
             })
             .collect();
+        settings.taskbar.widgets.push(TaskbarWidget {
+            indicators: vec![
+                crate::settings::TrayIndicator::new(other, "claude.session"),
+                crate::settings::TrayIndicator::for_group(driver, "Personal", "codex.session"),
+            ],
+            ..TaskbarWidget::for_provider(other)
+        });
         save_account_group(&mut settings, driver, "Personal", "Home", &[backup]).unwrap();
         assert_eq!(settings.instance(main).unwrap().group_name(), None);
         assert_eq!(
@@ -1915,6 +1965,10 @@ mod group_tests {
         );
         assert_eq!(settings.taskbar.widgets[0].group_name(), Some("Home"));
         assert_eq!(settings.taskbar.widgets[1].group_name(), Some("Personal"));
+        assert_eq!(
+            settings.taskbar.widgets[2].indicators[1].group(),
+            Some((driver, "Home"))
+        );
     }
 
     #[test]
@@ -1964,7 +2018,19 @@ mod group_tests {
             account_group: Some((driver, "Personal".into())),
             ..TaskbarWidget::dock_for_provider(main)
         };
-        settings.taskbar.widgets = vec![bound_taskbar, other_driver_taskbar, single_taskbar];
+        let indicator_bound = TaskbarWidget {
+            indicators: vec![
+                crate::settings::TrayIndicator::new(other, "claude.session"),
+                crate::settings::TrayIndicator::for_group(driver, "Personal", "codex.session"),
+            ],
+            ..TaskbarWidget::for_provider(other)
+        };
+        settings.taskbar.widgets = vec![
+            bound_taskbar,
+            other_driver_taskbar,
+            single_taskbar,
+            indicator_bound,
+        ];
         settings.command_palette.widgets = vec![bound_dock];
 
         let released = disband_account_group(&mut settings, driver, "Personal");
@@ -1986,6 +2052,10 @@ mod group_tests {
         assert!(!w0.enabled);
         assert_eq!(w0.account_group, None);
         assert!(!w0.is_visible_for(&settings.instances));
+
+        let w3 = &settings.taskbar.widgets[3];
+        assert!(!w3.enabled);
+        assert_eq!(w3.indicators[1].account_group, None);
 
         let d0 = &settings.command_palette.widgets[0];
         assert!(!d0.enabled);
@@ -2014,18 +2084,22 @@ mod group_tests {
             false,
             true,
         );
+        settings.set_group_combine_in_usage(driver, Some("TeamA"), true);
 
         save_account_group(&mut settings, driver, "TeamA", "TeamB", &[main, backup]).unwrap();
         let key_b = crate::settings::HomeWidgetId::group(driver, Some("TeamB"));
         assert!(!settings.popup_visibility.groups.contains_key(key_a.id()));
+        assert!(!settings.group_combine_in_usage.contains_key(key_a.id()));
         assert!(
             !settings
                 .popup_visibility
                 .group_visibility_for(key_b.id(), "antigravity.thirdParty")
                 .all_tab
         );
+        assert!(settings.combines_group_in_usage(driver, Some("TeamB")));
 
         disband_account_group(&mut settings, driver, "TeamB");
         assert!(!settings.popup_visibility.groups.contains_key(key_b.id()));
+        assert!(!settings.group_combine_in_usage.contains_key(key_b.id()));
     }
 }

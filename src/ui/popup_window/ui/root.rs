@@ -369,7 +369,7 @@ pub(crate) struct PopupRoot {
     pub(super) overview_range: OverviewRange,
     pub(super) overview_breakdown: BreakdownMode,
     /// Providers toggled off on the Usage tab for this app session.
-    pub(super) usage_excluded: std::collections::BTreeSet<ProviderId>,
+    pub(super) usage_excluded: std::collections::BTreeSet<crate::usage::overview::UsageBucket>,
     pub(super) chart_hover: Option<usize>,
     pub(super) open_reset_card: Option<String>,
     /// The provider whose reset awaits confirmation, and the listed grant
@@ -3026,6 +3026,21 @@ impl PopupRoot {
 
     pub(super) fn enabled_spend(&self) -> Vec<ProviderId> {
         model::spend_providers(&self.ui)
+    }
+
+    pub(super) fn enabled_spend_buckets(&self) -> Vec<crate::usage::overview::UsageBucket> {
+        let combine_map = crate::usage::overview::usage_bucket_map(&self.ui.settings);
+        let mut buckets = Vec::new();
+        for provider in self.enabled_spend() {
+            let bucket = combine_map
+                .get(&provider)
+                .cloned()
+                .unwrap_or(crate::usage::overview::UsageBucket::Instance(provider));
+            if !buckets.contains(&bucket) {
+                buckets.push(bucket);
+            }
+        }
+        buckets
     }
 
     pub(super) fn show_provider_tabs(&self) -> bool {

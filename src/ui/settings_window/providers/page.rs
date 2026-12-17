@@ -478,6 +478,7 @@ impl SettingsWindow {
                     driver,
                     self.settings.usage_stats_enabled,
                 );
+            let home_group_name = group_name.clone();
             rows.push(kit::toggle_row(
                 k,
                 format!("provider-{}-group-home", provider.id()),
@@ -485,7 +486,7 @@ impl SettingsWindow {
                 Some(crate::i18n::tr("show-group-on-home-hint").into()),
                 group_shown,
                 Self::h(cx, move |this, value: bool, _, cx| {
-                    let group_name = group_name.clone();
+                    let group_name = home_group_name.clone();
                     this.edit(cx, move |settings| {
                         settings.set_group_show_on_home(driver, group_name.as_deref(), value);
                         if value {
@@ -502,6 +503,29 @@ impl SettingsWindow {
                     });
                 }),
             ));
+            if crate::providers::registry::descriptor(driver).include_in_total_spend {
+                let combine_group_name = group_name.clone();
+                let combined_in_usage = self
+                    .settings
+                    .combines_group_in_usage(driver, group_name.as_deref());
+                rows.push(kit::toggle_row(
+                    k,
+                    format!("provider-{}-group-usage-combine", provider.id()),
+                    crate::i18n::tr("combine-group-in-usage"),
+                    Some(crate::i18n::tr("combine-group-in-usage-hint").into()),
+                    combined_in_usage,
+                    Self::h(cx, move |this, value: bool, _, cx| {
+                        let group_name = combine_group_name.clone();
+                        this.edit(cx, move |settings| {
+                            settings.set_group_combine_in_usage(
+                                driver,
+                                group_name.as_deref(),
+                                value,
+                            );
+                        });
+                    }),
+                ));
+            }
             rows.push(kit::toggle_row(
                 k,
                 format!("provider-{}-individual-home", provider.id()),

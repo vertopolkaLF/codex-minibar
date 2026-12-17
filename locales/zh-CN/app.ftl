@@ -2252,6 +2252,8 @@ account-group-shared = 共享（默认）
 account-group-standalone = 独立
 show-group-on-home = 在主页显示组概览
 show-group-on-home-hint = 在主页标签中显示此组内所有账号的合并额度。
+combine-group-in-usage = 在用量中合并该组
+combine-group-in-usage-hint = 在主页用量组件和用量标签页中将该组的账号合并为一条汇总项。
 show-account-individually-on-home = 在主页单独显示此账号
 show-account-individually-on-home-hint = 在主页中与组概览并列或替代组概览显示此账号的独立卡片。
 

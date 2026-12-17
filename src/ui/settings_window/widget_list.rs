@@ -28,11 +28,18 @@ pub(super) trait WidgetList: 'static {
     const TAG: &'static str;
     /// Whether indicators pick a color; the Dock draws band text in its own.
     const COLORED: bool = true;
+    /// Whether indicator targets include account groups (Shared / named).
+    const ALLOW_GROUPS: bool = false;
     fn widgets(settings: &Settings) -> &Vec<Self::Widget>;
     fn widgets_mut(settings: &mut Settings) -> &mut Vec<Self::Widget>;
     fn editor(window: &mut SettingsWindow) -> &mut ListEditor<Self::Widget>;
     fn id(widget: &Self::Widget) -> &str;
     fn indicators_mut(widget: &mut Self::Widget) -> &mut Vec<TrayIndicator>;
+    fn retarget_slot(widget: &mut Self::Widget, slot: usize, target: &WidgetTarget) {
+        if let Some(indicator) = Self::indicators_mut(widget).get_mut(slot) {
+            *indicator = retarget_indicator(indicator, target);
+        }
+    }
     fn duplicate(widget: &Self::Widget) -> Self::Widget;
     fn normalize(widget: &mut Self::Widget);
     /// The undo banner's message.
@@ -94,6 +101,7 @@ impl WidgetList for Tray {
 impl WidgetList for Taskbar {
     type Widget = TaskbarWidget;
     const TAG: &'static str = "taskbar";
+    const ALLOW_GROUPS: bool = true;
 
     fn widgets(settings: &Settings) -> &Vec<TaskbarWidget> {
         &settings.taskbar.widgets
@@ -113,6 +121,29 @@ impl WidgetList for Taskbar {
 
     fn indicators_mut(widget: &mut TaskbarWidget) -> &mut Vec<TrayIndicator> {
         &mut widget.indicators
+    }
+
+    fn retarget_slot(widget: &mut TaskbarWidget, slot: usize, target: &WidgetTarget) {
+        if let Some(old_group) = widget
+            .uses_group()
+            .then(|| widget.account_group.clone())
+            .flatten()
+        {
+            for (i, indicator) in widget.indicators.iter_mut().enumerate() {
+                if i != slot && indicator.account_group.is_none() {
+                    indicator.provider_id = old_group.0.id().into();
+                    indicator.account_group = Some(old_group.clone());
+                    indicator.key_id = None;
+                }
+            }
+            widget.account_group = None;
+        }
+        if matches!(target, WidgetTarget::Group { .. }) {
+            widget.all_accounts = false;
+        }
+        if let Some(indicator) = widget.indicators.get_mut(slot) {
+            *indicator = retarget_indicator(indicator, target);
+        }
     }
 
     fn duplicate(widget: &TaskbarWidget) -> TaskbarWidget {
@@ -228,29 +259,81 @@ pub(super) fn widget_providers(
         .collect()
 }
 
-/// One selectable row in a widget indicator: an instance, or one tracked key
-/// of an OpenCode Go instance that has several.
+/// One selectable row in a widget indicator: an instance, one tracked key of
+/// an OpenCode Go instance, or an account group (`""` = Shared default).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct WidgetTarget {
-    pub(super) provider: ProviderId,
-    pub(super) key_id: Option<String>,
+pub(super) enum WidgetTarget {
+    Instance {
+        provider: ProviderId,
+        key_id: Option<String>,
+    },
+    Group {
+        driver: ProviderKind,
+        name: String,
+    },
 }
 
 impl WidgetTarget {
+    fn driver(&self) -> ProviderKind {
+        match self {
+            Self::Instance { provider, .. } => provider.kind(),
+            Self::Group { driver, .. } => *driver,
+        }
+    }
+
     fn matches(&self, indicator: &TrayIndicator) -> bool {
-        indicator.provider() == Some(self.provider) && indicator.key_id == self.key_id
+        match self {
+            Self::Instance { provider, key_id } => {
+                indicator.account_group.is_none()
+                    && indicator.provider() == Some(*provider)
+                    && indicator.key_id == *key_id
+            }
+            Self::Group { driver, name } => indicator.group() == Some((*driver, name.as_str())),
+        }
     }
 }
 
-/// Every selectable target in display order. A multi-key OpenCode Go instance
-/// contributes its instance row and one row per tracked key.
+/// Every selectable target in display order. When `include_groups` is true,
+/// each driver's Shared (2+ shared accounts) and named groups precede its
+/// individual instances. A multi-key OpenCode Go instance contributes its
+/// instance row and one row per tracked key.
 pub(super) fn widget_targets(
     instances: &[ProviderInstance],
     enabled_only: bool,
+    include_groups: bool,
 ) -> Vec<WidgetTarget> {
     let mut targets = Vec::new();
+    let mut emitted_groups = std::collections::HashSet::new();
     for provider in widget_providers(instances, enabled_only) {
-        targets.push(WidgetTarget {
+        let driver = provider.kind();
+        if include_groups && emitted_groups.insert(driver) {
+            let shared_count = instances
+                .iter()
+                .filter(|i| {
+                    (i.enabled || !enabled_only)
+                        && i.driver == driver
+                        && !i.is_standalone()
+                        && i.group_name().is_none()
+                })
+                .count();
+            if shared_count >= 2 {
+                targets.push(WidgetTarget::Group {
+                    driver,
+                    name: String::new(),
+                });
+            }
+            let mut named_groups = instances
+                .iter()
+                .filter(|i| (i.enabled || !enabled_only) && i.driver == driver)
+                .filter_map(|i| i.group_name().map(str::to_owned))
+                .collect::<Vec<_>>();
+            named_groups.sort();
+            named_groups.dedup();
+            for name in named_groups {
+                targets.push(WidgetTarget::Group { driver, name });
+            }
+        }
+        targets.push(WidgetTarget::Instance {
             provider,
             key_id: None,
         });
@@ -268,7 +351,7 @@ pub(super) fn widget_targets(
             continue;
         }
         for key_id in key_ids {
-            targets.push(WidgetTarget {
+            targets.push(WidgetTarget::Instance {
                 provider,
                 key_id: Some(key_id),
             });
@@ -281,23 +364,53 @@ pub(super) fn default_indicator(provider: ProviderId) -> TrayIndicator {
     default_indicator_for(provider, None)
 }
 
+pub(super) fn default_indicator_for_target(target: &WidgetTarget) -> TrayIndicator {
+    let metric = crate::providers::registry::descriptor(target.driver())
+        .default_tray_metrics
+        .first()
+        .copied()
+        .unwrap_or("unknown");
+    match target {
+        WidgetTarget::Instance {
+            provider,
+            key_id: Some(key_id),
+        } => TrayIndicator::for_key(*provider, key_id, metric),
+        WidgetTarget::Instance {
+            provider,
+            key_id: None,
+        } => TrayIndicator::new(*provider, metric),
+        WidgetTarget::Group { driver, name } => TrayIndicator::for_group(*driver, name, metric),
+    }
+}
+
 /// Point an indicator at another target. Its display settings survive; the
-/// metric survives a key change on the same provider, while a provider change
-/// falls back to that provider's default metric.
+/// metric survives a key, instance, or group change on the same driver, while
+/// a driver change falls back to that driver's default metric.
 pub(super) fn retarget_indicator(
     indicator: &TrayIndicator,
     target: &WidgetTarget,
 ) -> TrayIndicator {
-    let metric_id = if target.provider.id() == indicator.provider_id.as_str() {
+    let driver = target.driver();
+    let metric_id = if indicator.provider_kind() == Some(driver) {
         indicator.metric_id.clone()
     } else {
-        default_indicator(target.provider).metric_id
+        default_indicator(ProviderId::primary(driver)).metric_id
     };
-    TrayIndicator {
-        provider_id: target.provider.id().into(),
-        key_id: target.key_id.clone(),
-        metric_id,
-        ..indicator.clone()
+    match target {
+        WidgetTarget::Instance { provider, key_id } => TrayIndicator {
+            provider_id: provider.id().into(),
+            key_id: key_id.clone(),
+            account_group: None,
+            metric_id,
+            ..indicator.clone()
+        },
+        WidgetTarget::Group { driver, name } => TrayIndicator {
+            provider_id: driver.id().into(),
+            key_id: None,
+            account_group: Some((*driver, name.clone())),
+            metric_id,
+            ..indicator.clone()
+        },
     }
 }
 
@@ -443,9 +556,9 @@ fn color_mode_label(mode: TrayColorMode) -> &'static str {
     }
 }
 
-/// Applies a dropdown choice to an indicator, given the provider and metric
-/// options the dropdown listed.
-type IndicatorEdit = fn(&mut TrayIndicator, usize, &[WidgetTarget], &[(String, String)]);
+/// Applies a dropdown choice to an indicator, given the metric options the
+/// dropdown listed.
+type IndicatorEdit = fn(&mut TrayIndicator, usize, &[(String, String)]);
 
 /// Fixed-color presets offered next to the hex field.
 const SWATCHES: [(u8, u8, u8); 12] = [
@@ -809,11 +922,23 @@ impl SettingsWindow {
             let fallback = indicators
                 .last()
                 .and_then(|indicator| {
-                    indicator
-                        .provider()
-                        .map(|provider| (provider, indicator.key_id.clone()))
+                    if L::ALLOW_GROUPS
+                        && let Some((driver, name)) = indicator.group()
+                    {
+                        return Some(WidgetTarget::Group {
+                            driver,
+                            name: name.to_owned(),
+                        });
+                    }
+                    indicator.provider().map(|provider| WidgetTarget::Instance {
+                        provider,
+                        key_id: indicator.key_id.clone(),
+                    })
                 })
-                .unwrap_or((first_enabled, None));
+                .unwrap_or(WidgetTarget::Instance {
+                    provider: first_enabled,
+                    key_id: None,
+                });
             column = column.child(
                 div().flex().child(
                     Button::new(
@@ -823,8 +948,7 @@ impl SettingsWindow {
                     .with_icon("plus-bold")
                     .on_click(Self::h(cx, move |this, (), _, cx| {
                         this.edit_indicators::<L>(index, cx, |indicators| {
-                            indicators
-                                .push(default_indicator_for(fallback.0, fallback.1.as_deref()));
+                            indicators.push(default_indicator_for_target(&fallback));
                         });
                         this.set_widget_dialog::<L>(cx, |dialog| dialog.expanded = Some(count));
                     }))
@@ -837,11 +961,11 @@ impl SettingsWindow {
 
     /// Metric, value and color of an indicator, under its provider name.
     fn indicator_detail(&self, indicator: &TrayIndicator) -> String {
-        let metric = indicator.provider().map_or_else(
+        let metric = indicator.provider_kind().map_or_else(
             || indicator.metric_id.clone(),
-            |provider| {
+            |kind| {
                 crate::providers::registry::settings_brick_label(
-                    provider.kind(),
+                    kind,
                     &indicator.metric_id,
                     &self.live.discovered_bricks,
                 )
@@ -913,20 +1037,34 @@ impl SettingsWindow {
             this.set_widget_dialog::<L>(cx, |dialog| dialog.expanded = open.then_some(slot))
         });
         let theme = &k.theme;
-        let (glyph, tint, title) = match indicator.provider() {
-            Some(provider) => (
-                crate::providers::registry::icon(provider.kind()),
-                crate::ui::gui::color::brand(provider.kind(), theme.dark),
-                self.indicator_target_label(&WidgetTarget {
-                    provider,
-                    key_id: indicator.key_id.clone(),
+        let (glyph, tint, title) = if let Some((driver, name)) = indicator.group() {
+            (
+                crate::providers::registry::icon(driver),
+                crate::ui::gui::color::brand(driver, theme.dark),
+                self.indicator_target_label(&WidgetTarget::Group {
+                    driver,
+                    name: name.to_owned(),
                 }),
-            ),
-            None => (
-                "warning-fill",
-                theme.caution,
-                crate::i18n::format("unsupported", &[("v0", indicator.provider_id.to_string())]),
-            ),
+            )
+        } else {
+            match indicator.provider() {
+                Some(provider) => (
+                    crate::providers::registry::icon(provider.kind()),
+                    crate::ui::gui::color::brand(provider.kind(), theme.dark),
+                    self.indicator_target_label(&WidgetTarget::Instance {
+                        provider,
+                        key_id: indicator.key_id.clone(),
+                    }),
+                ),
+                None => (
+                    "warning-fill",
+                    theme.caution,
+                    crate::i18n::format(
+                        "unsupported",
+                        &[("v0", indicator.provider_id.to_string())],
+                    ),
+                ),
+            }
         };
         let mark = div()
             .relative()
@@ -984,20 +1122,41 @@ impl SettingsWindow {
         kit::expander(k, id, header, expanded, toggle, move |_| fields)
     }
 
-    /// `OpenCode Go · Key 1`, with the instance marked off when it is
-    /// disabled.
+    /// `OpenCode Go · Key 1` or `Antigravity · Shared (default)`, marked off
+    /// when disabled.
     fn indicator_target_label(&self, target: &WidgetTarget) -> String {
-        let base = self.indicator_provider_label(target.provider);
-        let Some(key_id) = target.key_id.as_deref() else {
-            return base;
-        };
-        let name = self
-            .instance(target.provider)
-            .and_then(|instance| instance.opencode.as_ref())
-            .and_then(|keys| keys.name_of(key_id).map(str::to_owned))
-            .or_else(|| target.provider.key_name(key_id))
-            .unwrap_or_else(|| key_id.to_owned());
-        format!("{base} \u{00b7} {name}")
+        match target {
+            WidgetTarget::Group { driver, name } => {
+                let label = crate::surfaces::taskbar::model::group_title(*driver, name);
+                let any_enabled = self.settings.instances.iter().any(|instance| {
+                    instance.enabled
+                        && instance.driver == *driver
+                        && if name.is_empty() {
+                            !instance.is_standalone() && instance.group_name().is_none()
+                        } else {
+                            instance.group_name() == Some(name.as_str())
+                        }
+                });
+                if any_enabled {
+                    label
+                } else {
+                    crate::i18n::format("off-45080e", &[("v0", label)])
+                }
+            }
+            WidgetTarget::Instance { provider, key_id } => {
+                let base = self.indicator_provider_label(*provider);
+                let Some(key_id) = key_id.as_deref() else {
+                    return base;
+                };
+                let name = self
+                    .instance(*provider)
+                    .and_then(|instance| instance.opencode.as_ref())
+                    .and_then(|keys| keys.name_of(key_id).map(str::to_owned))
+                    .or_else(|| provider.key_name(key_id))
+                    .unwrap_or_else(|| key_id.to_owned());
+                format!("{base} \u{00b7} {name}")
+            }
+        }
     }
 
     /// `Claude · Work`, marked as off when the instance is turned off.
@@ -1028,8 +1187,18 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // Every target with tray metrics, so a disabled one stays selectable.
-        let targets = widget_targets(&self.settings.instances, false);
+        let mut targets = widget_targets(&self.settings.instances, false, L::ALLOW_GROUPS);
+        let known_kind = indicator.provider_kind();
         let known = indicator.provider();
+        if L::ALLOW_GROUPS
+            && let Some((driver, name)) = indicator.group()
+            && !targets.iter().any(|target| target.matches(indicator))
+        {
+            targets.push(WidgetTarget::Group {
+                driver,
+                name: name.to_owned(),
+            });
+        }
         let mut provider_labels = targets
             .iter()
             .map(|target| SharedString::from(self.indicator_target_label(target)))
@@ -1040,11 +1209,22 @@ impl SettingsWindow {
             .or_else(|| {
                 // A removed key still belongs to its instance: keep the
                 // instance row selected instead of flagging the indicator.
-                known.and_then(|provider| {
-                    targets
-                        .iter()
-                        .position(|target| target.provider == provider && target.key_id.is_none())
-                })
+                indicator
+                    .account_group
+                    .is_none()
+                    .then_some(known)
+                    .flatten()
+                    .and_then(|provider| {
+                        targets.iter().position(|target| {
+                            matches!(
+                                target,
+                                WidgetTarget::Instance {
+                                    provider: target_provider,
+                                    key_id: None
+                                } if *target_provider == provider
+                            )
+                        })
+                    })
             })
             .unwrap_or_else(|| {
                 provider_labels.push(
@@ -1057,7 +1237,7 @@ impl SettingsWindow {
                 provider_labels.len() - 1
             });
         let metrics = crate::providers::registry::tray_metric_options(
-            known.unwrap_or_default().kind(),
+            known_kind.unwrap_or_default(),
             &self.live.discovered_bricks,
         );
         let mut metric_labels = metrics
@@ -1078,26 +1258,23 @@ impl SettingsWindow {
                 metric_labels.len() - 1
             });
         let key = format!("{}-{widget_index}-{slot}", L::TAG);
-        let edit = |cx: &mut Context<Self>,
-                    f: IndicatorEdit,
-                    targets: Vec<WidgetTarget>,
-                    metrics: Vec<(String, String)>| {
+        let fallback_indicator = indicator.clone();
+        let edit = |cx: &mut Context<Self>, f: IndicatorEdit, metrics: Vec<(String, String)>| {
+            let fallback_indicator = fallback_indicator.clone();
             Self::h(cx, move |this, choice: usize, _, cx| {
-                let targets = targets.clone();
+                let fallback_indicator = fallback_indicator.clone();
                 let metrics = metrics.clone();
                 this.edit_indicators::<L>(widget_index, cx, move |indicators| {
                     if indicators.is_empty() {
-                        let fallback = targets
-                            .first()
-                            .map_or_else(ProviderId::default, |target| target.provider);
-                        indicators.push(default_indicator(fallback));
+                        indicators.push(fallback_indicator.clone());
                     }
                     if let Some(indicator) = indicators.get_mut(slot) {
-                        f(indicator, choice, &targets, &metrics);
+                        f(indicator, choice, &metrics);
                     }
                 })
             })
         };
+        let provider_targets = targets.clone();
         let provider_box = kit::dropdown(
             k,
             format!("{key}-provider"),
@@ -1105,32 +1282,40 @@ impl SettingsWindow {
             Some(provider_index),
             false,
             0.0,
-            edit(
-                cx,
-                |indicator, choice, targets, _| {
-                    if let Some(target) = targets.get(choice) {
-                        *indicator = retarget_indicator(indicator, target);
+            Self::h(cx, move |this, choice: usize, _, cx| {
+                let Some(target) = provider_targets.get(choice).cloned() else {
+                    return;
+                };
+                this.update_widgets::<L>(cx, |widgets| {
+                    let Some(widget) = widgets.get_mut(widget_index) else {
+                        return;
+                    };
+                    let indicators = L::indicators_mut(widget);
+                    if indicators.is_empty() {
+                        indicators.push(default_indicator_for_target(&target));
+                    } else if slot < indicators.len() {
+                        L::retarget_slot(widget, slot, &target);
                     }
-                },
-                targets.clone(),
-                Vec::new(),
-            ),
+                });
+            }),
         );
         let metric_box = kit::dropdown(
             k,
-            format!("{key}-metric-{}", indicator.provider_id),
+            format!(
+                "{key}-metric-{}",
+                known_kind.map_or(indicator.provider_id.as_str(), |kind| kind.id())
+            ),
             metric_labels,
             Some(metric_index),
             false,
             0.0,
             edit(
                 cx,
-                |indicator, choice, _, metrics| {
+                |indicator, choice, metrics| {
                     if let Some((id, _)) = metrics.get(choice) {
                         indicator.metric_id = id.clone();
                     }
                 },
-                Vec::new(),
                 metrics.clone(),
             ),
         );
@@ -1148,8 +1333,7 @@ impl SettingsWindow {
             0.0,
             edit(
                 cx,
-                |indicator, choice, _, _| indicator.color_mode = TrayColorMode::from_index(choice),
-                Vec::new(),
+                |indicator, choice, _| indicator.color_mode = TrayColorMode::from_index(choice),
                 Vec::new(),
             ),
         );
@@ -1171,14 +1355,13 @@ impl SettingsWindow {
                 0.0,
                 edit(
                     cx,
-                    |indicator, choice, _, _| {
+                    |indicator, choice, _| {
                         indicator.limit_value = if choice == 1 {
                             LimitValue::Used
                         } else {
                             LimitValue::Remaining
                         }
                     },
-                    Vec::new(),
                     Vec::new(),
                 ),
             );
@@ -1350,11 +1533,26 @@ mod tests {
             key_ids: vec!["first".into(), "second".into()],
             key_names: std::collections::BTreeMap::from([("first".to_owned(), "Key A".to_owned())]),
         });
-        let targets = widget_targets(&[instance.clone()], false);
+        let targets = widget_targets(&[instance.clone()], false, false);
         assert_eq!(targets.len(), 3);
-        assert!(targets[0].key_id.is_none());
-        assert_eq!(targets[1].key_id.as_deref(), Some("first"));
-        assert_eq!(targets[2].key_id.as_deref(), Some("second"));
+        assert!(matches!(
+            &targets[0],
+            WidgetTarget::Instance { key_id: None, .. }
+        ));
+        assert!(matches!(
+            &targets[1],
+            WidgetTarget::Instance {
+                key_id: Some(k),
+                ..
+            } if k == "first"
+        ));
+        assert!(matches!(
+            &targets[2],
+            WidgetTarget::Instance {
+                key_id: Some(k),
+                ..
+            } if k == "second"
+        ));
 
         // One tracked key is the instance itself, so it needs no extra row.
         let mut single = instance;
@@ -1362,7 +1560,7 @@ mod tests {
             key_ids: vec!["only".into()],
             key_names: Default::default(),
         });
-        assert_eq!(widget_targets(&[single], false).len(), 1);
+        assert_eq!(widget_targets(&[single], false, false).len(), 1);
     }
 
     #[test]
@@ -1371,18 +1569,19 @@ mod tests {
         let weekly = TrayIndicator::for_key(provider, "first", "opencode-go.weekly");
         let same_provider = retarget_indicator(
             &weekly,
-            &WidgetTarget {
+            &WidgetTarget::Instance {
                 provider,
                 key_id: Some("second".into()),
             },
         );
         assert_eq!(same_provider.metric_id, "opencode-go.weekly");
         assert_eq!(same_provider.key_id.as_deref(), Some("second"));
+        assert!(same_provider.account_group.is_none());
 
         let codex = ProviderId::primary(ProviderKind::Codex);
         let moved = retarget_indicator(
             &weekly,
-            &WidgetTarget {
+            &WidgetTarget::Instance {
                 provider: codex,
                 key_id: None,
             },
@@ -1392,5 +1591,148 @@ mod tests {
             crate::providers::registry::descriptor(ProviderKind::Codex).default_tray_metrics[0]
         );
         assert!(moved.key_id.is_none());
+        assert!(moved.account_group.is_none());
+    }
+
+    #[test]
+    fn group_targets_appear_only_when_allowed_and_keep_metric_and_style() {
+        let mut maria = ProviderInstance::new(ProviderKind::Antigravity, "Maria");
+        maria.id = "antigravity-maria".into();
+        maria.enabled = true;
+        let mut stacy = ProviderInstance::new(ProviderKind::Antigravity, "Stacy");
+        stacy.id = "antigravity-stacy".into();
+        stacy.enabled = true;
+        let mut solo = ProviderInstance::new(ProviderKind::Antigravity, "Solo");
+        solo.id = "antigravity-solo".into();
+        solo.enabled = true;
+        solo.standalone = true;
+        let mut work = ProviderInstance::new(ProviderKind::Antigravity, "Work");
+        work.id = "antigravity-work".into();
+        work.enabled = true;
+        work.account_group = "Team".into();
+
+        // Standalone + Work alone must not produce a Shared target.
+        let without_shared =
+            widget_targets(&[maria.clone(), solo.clone(), work.clone()], false, true);
+        assert!(!without_shared.iter().any(|target| matches!(
+            target,
+            WidgetTarget::Group { name, .. } if name.is_empty()
+        )));
+        assert!(without_shared.iter().any(|target| matches!(
+            target,
+            WidgetTarget::Group { driver: ProviderKind::Antigravity, name } if name == "Team"
+        )));
+
+        // Two shared accounts produce Shared (default), and groups are omitted when disallowed.
+        let instances = [maria, stacy.clone(), solo, work];
+        let with_groups = widget_targets(&instances, false, true);
+        assert!(with_groups.iter().any(|target| matches!(
+            target,
+            WidgetTarget::Group { driver: ProviderKind::Antigravity, name } if name.is_empty()
+        )));
+        let without_groups = widget_targets(&instances, false, false);
+        assert!(
+            without_groups
+                .iter()
+                .all(|target| matches!(target, WidgetTarget::Instance { .. }))
+        );
+
+        let fixed = TrayFixedColor {
+            red: 0xE3,
+            green: 0x00,
+            blue: 0x8C,
+        };
+        let stacy_indicator = TrayIndicator {
+            limit_value: LimitValue::Used,
+            color_mode: TrayColorMode::Fixed,
+            fixed_color: fixed,
+            ..TrayIndicator::new(stacy.provider_id(), "antigravity.thirdParty")
+        };
+        let shared = retarget_indicator(
+            &stacy_indicator,
+            &WidgetTarget::Group {
+                driver: ProviderKind::Antigravity,
+                name: String::new(),
+            },
+        );
+        assert_eq!(
+            shared.account_group,
+            Some((ProviderKind::Antigravity, String::new()))
+        );
+        assert_eq!(shared.metric_id, "antigravity.thirdParty");
+        assert_eq!(shared.limit_value, LimitValue::Used);
+        assert_eq!(shared.color_mode, TrayColorMode::Fixed);
+        assert_eq!(shared.fixed_color, fixed);
+    }
+
+    #[test]
+    fn taskbar_retarget_slot_preserves_siblings_and_migrates_widget_group() {
+        let codex = ProviderId::primary(ProviderKind::Codex);
+        let maria = ProviderId::new(ProviderKind::Antigravity, "antigravity-maria");
+        let stacy = ProviderId::new(ProviderKind::Antigravity, "antigravity-stacy");
+
+        // Mixed widget: retargeting slot 1 to Shared Antigravity leaves Codex and
+        // every widget-level display setting untouched.
+        let mut mixed = TaskbarWidget {
+            style: TaskbarWidgetStyle::Bars,
+            reset: crate::settings::TaskbarResetDisplay::Clock,
+            show_labels: false,
+            show_pace_percentage: true,
+            indicators: vec![
+                TrayIndicator::new(codex, "codex.weekly"),
+                TrayIndicator::new(stacy, "antigravity.thirdParty"),
+            ],
+            ..TaskbarWidget::for_provider(codex)
+        };
+        let original_codex = mixed.indicators[0].clone();
+        Taskbar::retarget_slot(
+            &mut mixed,
+            1,
+            &WidgetTarget::Group {
+                driver: ProviderKind::Antigravity,
+                name: String::new(),
+            },
+        );
+        assert_eq!(mixed.style, TaskbarWidgetStyle::Bars);
+        assert_eq!(mixed.reset, crate::settings::TaskbarResetDisplay::Clock);
+        assert!(!mixed.show_labels);
+        assert!(mixed.show_pace_percentage);
+        assert!(mixed.account_group.is_none());
+        assert!(!mixed.all_accounts);
+        assert_eq!(mixed.indicators[0], original_codex);
+        assert_eq!(
+            mixed.indicators[1].group(),
+            Some((ProviderKind::Antigravity, ""))
+        );
+        assert_eq!(mixed.indicators[1].metric_id, "antigravity.thirdParty");
+
+        // Widget-level group: retargeting slot 1 to Codex promotes slot 0 to a
+        // per-indicator group and clears widget.account_group.
+        let mut grouped = TaskbarWidget {
+            account_group: Some((ProviderKind::Antigravity, String::new())),
+            indicators: vec![
+                TrayIndicator::new(maria, "antigravity.gemini"),
+                TrayIndicator::new(stacy, "antigravity.thirdParty"),
+            ],
+            ..TaskbarWidget::for_provider(maria)
+        };
+        Taskbar::retarget_slot(
+            &mut grouped,
+            1,
+            &WidgetTarget::Instance {
+                provider: codex,
+                key_id: None,
+            },
+        );
+        assert!(grouped.account_group.is_none());
+        assert_eq!(grouped.indicators[0].provider_id, "antigravity");
+        assert_eq!(
+            grouped.indicators[0].group(),
+            Some((ProviderKind::Antigravity, ""))
+        );
+        assert_eq!(grouped.indicators[0].metric_id, "antigravity.gemini");
+        assert!(grouped.indicators[1].account_group.is_none());
+        assert_eq!(grouped.indicators[1].provider_id, codex.id());
+        assert_eq!(grouped.indicators[1].metric_id, "codex.session");
     }
 }

@@ -152,24 +152,38 @@ fn unavailable_sample_has_clear_copy() {
 
 #[test]
 fn spend_donut_segments_cover_the_ring_with_gaps() {
+    use crate::usage::overview::UsageBucket;
+
+    let cursor = UsageBucket::Instance(id(ProviderKind::Cursor));
+    let claude = UsageBucket::Instance(id(ProviderKind::Claude));
+    let codex = UsageBucket::Instance(id(ProviderKind::Codex));
+    let ag_group = UsageBucket::Group {
+        driver: ProviderKind::Antigravity,
+        group_name: None,
+    };
+
     let segments = ui::donut_segments(
         &[
-            (id(ProviderKind::Cursor), 2_000_000),
-            (id(ProviderKind::Claude), 1_000_000),
-            (id(ProviderKind::Codex), 500_000),
+            (cursor.clone(), 2_000_000),
+            (claude, 1_000_000),
+            (codex.clone(), 500_000),
         ],
         3_500_000,
     );
     assert_eq!(segments.len(), 3);
-    assert_eq!(segments[0].0, Some(id(ProviderKind::Cursor)));
+    assert_eq!(segments[0].0, Some(cursor));
     // Each slice keeps half of a 2° gap on both ends.
     assert!((segments[0].1 - -89.0).abs() < 1e-3);
     let sweep: f32 = segments.iter().map(|(_, start, end)| end - start).sum();
     assert!((sweep - (360.0 - 6.0)).abs() < 1e-2);
     assert_eq!(ui::donut_segments(&[], 0), vec![(None, -90.0, 270.0)]);
     assert_eq!(
-        ui::donut_segments(&[(id(ProviderKind::Codex), 5)], 5),
-        vec![(Some(id(ProviderKind::Codex)), -90.0, 270.0)]
+        ui::donut_segments(&[(codex.clone(), 5)], 5),
+        vec![(Some(codex), -90.0, 270.0)]
+    );
+    assert_eq!(
+        ui::donut_segments(&[(ag_group.clone(), 10)], 10),
+        vec![(Some(ag_group), -90.0, 270.0)]
     );
 }
 

@@ -3151,6 +3151,8 @@ account-group-shared = 共有（デフォルト）
 account-group-standalone = 個別
 show-group-on-home = ホームにグループ概要を表示
 show-group-on-home-hint = このグループ内のすべてのアカウントの合計上限をホームタブに表示します。
+combine-group-in-usage = 使用状況でグループをまとめる
+combine-group-in-usage-hint = ホームの使用状況ウィジェットと使用状況タブで、このグループのアカウントを1つの項目に合算します。
 show-account-individually-on-home = このアカウントをホームに個別表示
 show-account-individually-on-home-hint = グループ概要と並べて、または代わりにこのアカウントの個別カードをホームに追加します。
 

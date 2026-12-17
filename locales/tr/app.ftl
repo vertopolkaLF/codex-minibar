@@ -3150,6 +3150,8 @@ account-group-shared = Paylaşılan (varsayılan)
 account-group-standalone = Bağımsız
 show-group-on-home = Grup özetini Ana sayfada göster
 show-group-on-home-hint = Bu gruptaki tüm hesapların birleşik limitlerini Ana sekmede gösterir.
+combine-group-in-usage = Kullanımda grubu birleştir
+combine-group-in-usage-hint = Ana sayfadaki Kullanım bileşeninde ve Kullanım sekmesinde bu gruptaki hesapları tek bir girişte toplar.
 show-account-individually-on-home = Bu hesabı Ana sayfada ayrı göster
 show-account-individually-on-home-hint = Grup özetinin yanında veya yerine bu hesap için Ana sayfada ayrı bir kart ekler.
 

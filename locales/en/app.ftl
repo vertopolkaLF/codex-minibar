@@ -3171,6 +3171,8 @@ account-group-shared = Shared (default)
 account-group-standalone = Standalone
 show-group-on-home = Show group overview on Home
 show-group-on-home-hint = Displays combined limits for all accounts in this group on the Home tab.
+combine-group-in-usage = Combine group in Usage
+combine-group-in-usage-hint = Sum this group’s accounts into one entry in the Home Usage widget and on the Usage tab.
 show-account-individually-on-home = Show this account separately on Home
 show-account-individually-on-home-hint = Adds an individual card for this account on Home alongside or instead of the group overview.
 

@@ -3150,6 +3150,8 @@ account-group-shared = 공유 (기본값)
 account-group-standalone = 개별
 show-group-on-home = 홈에 그룹 개요 표시
 show-group-on-home-hint = 이 그룹의 모든 계정의 합산 한도를 홈 탭에 표시합니다.
+combine-group-in-usage = 사용량에서 그룹 합치기
+combine-group-in-usage-hint = 홈의 사용량 위젯과 사용량 탭에서 이 그룹의 계정을 하나의 항목으로 합산합니다.
 show-account-individually-on-home = 이 계정을 홈에 별도로 표시
 show-account-individually-on-home-hint = 그룹 개요와 함께 또는 대신 홈에 이 계정의 개별 카드를 추가합니다.
 

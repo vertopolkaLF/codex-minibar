@@ -2252,6 +2252,8 @@ account-group-shared = 共用（預設）
 account-group-standalone = 獨立
 show-group-on-home = 在首頁顯示群組概覽
 show-group-on-home-hint = 在首頁分頁中顯示此群組內所有帳號的合併額度。
+combine-group-in-usage = 在用量中合併此群組
+combine-group-in-usage-hint = 在首頁用量小工具和用量分頁中將此群組的帳號合併為單一項目。
 show-account-individually-on-home = 在首頁單獨顯示此帳號
 show-account-individually-on-home-hint = 在首頁中與群組概覽並列或取代群組概覽顯示此帳號的獨立卡片。
 

@@ -3178,6 +3178,8 @@ account-group-shared = Общая (по умолчанию)
 account-group-standalone = Отдельно
 show-group-on-home = Показывать общий блок группы на главной
 show-group-on-home-hint = Показывает суммарные лимиты всех аккаунтов этой группы на главной вкладке.
+combine-group-in-usage = Объединять группу в Usage
+combine-group-in-usage-hint = Суммирует аккаунты этой группы в одну запись в виджете Usage на главной и на вкладке Usage.
 show-account-individually-on-home = Показывать этот аккаунт отдельно на главной
 show-account-individually-on-home-hint = Добавляет отдельную карточку этого аккаунта на главную рядом с общим блоком или вместо него.
 

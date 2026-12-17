@@ -30,7 +30,7 @@ use crate::{
     usage::TokenUsage,
     usage::overview::{
         BreakdownMode, BreakdownRow, DailySeriesPoint, OverviewMetric, OverviewRange,
-        OverviewSnapshot, ProviderOverview,
+        OverviewSnapshot, ProviderOverview, UsageBucket,
     },
 };
 
@@ -43,7 +43,7 @@ const CHART_PAD_BOTTOM: f32 = 3.0;
 
 pub(super) struct UsageChartData {
     series: Arc<Vec<DailySeriesPoint>>,
-    providers: Arc<Vec<ProviderId>>,
+    providers: Arc<Vec<UsageBucket>>,
     max_value: u64,
     hourly: bool,
     end_date: NaiveDate,
@@ -81,11 +81,12 @@ enum ChartMotion<'a> {
     },
 }
 
-/// The page snapshot with the Usage tab's provider toggles applied, kept
-/// until the source snapshot, the toggles or the metric change.
+/// The page snapshot with group combining and the Usage tab's provider toggles
+/// applied, kept until the source snapshot, combining map, toggles, or metric change.
 pub(super) struct UsageFilterCache {
     source: Arc<OverviewSnapshot>,
-    excluded: BTreeSet<ProviderId>,
+    combine_map: BTreeMap<ProviderId, UsageBucket>,
+    excluded: BTreeSet<UsageBucket>,
     metric: OverviewMetric,
     value: Arc<OverviewSnapshot>,
 }
@@ -110,7 +111,7 @@ impl UsageChartCache {
             .providers
             .iter()
             .filter(|entry| !entry.excluded)
-            .map(|entry| entry.provider)
+            .map(|entry| entry.provider.clone())
             .collect();
         let raw_max = series
             .iter()
@@ -168,13 +169,16 @@ impl Render for UsagePlot {
         if let Some((previous, _)) = &previous {
             for provider in previous.providers.iter() {
                 if !providers.contains(provider) {
-                    providers.push(*provider);
+                    providers.push(provider.clone());
                 }
             }
         }
         let lines: Vec<_> = providers
             .into_iter()
-            .map(|provider| (provider, palette.series_color(provider)))
+            .map(|provider| {
+                let color = palette.series_color_for(&provider);
+                (provider, color)
+            })
             .collect();
         canvas(
             |_, _, _| {},
@@ -234,7 +238,7 @@ impl PopupRoot {
         let metric = self.overview_metric;
         let range = self.overview_range;
         let enabled = self.enabled_spend();
-        let enabled_count = enabled.len();
+        let enabled_count = self.enabled_spend_buckets().len();
         let key = format!(
             "overview|{}|{:?}|{}|{}|{:?}|{:?}|{}",
             self.ui.usage_revision,
@@ -313,31 +317,48 @@ impl PopupRoot {
         self.usage_layout(header, hero, chart, totals, breakdown)
     }
 
-    /// Applies the provider toggles synchronously so a click is instant; the
-    /// store-backed snapshot itself stays shared and unfiltered.
+    /// Applies group combining and the provider toggles synchronously so a click
+    /// is instant; the store-backed snapshot itself stays shared and unfiltered.
     fn usage_filtered_snapshot(
         &mut self,
         source: Arc<OverviewSnapshot>,
         metric: OverviewMetric,
     ) -> Arc<OverviewSnapshot> {
-        if self.usage_excluded.is_empty() {
+        let combine_map = crate::usage::overview::usage_bucket_map(&self.ui.settings);
+        if combine_map.is_empty() && self.usage_excluded.is_empty() {
             self.usage_filtered = None;
             return source;
         }
         if let Some(cache) = self.usage_filtered.as_ref()
             && Arc::ptr_eq(&cache.source, &source)
+            && cache.combine_map == combine_map
             && cache.excluded == self.usage_excluded
             && cache.metric == metric
         {
             return Arc::clone(&cache.value);
         }
-        let value = Arc::new(crate::usage::overview::exclude_providers(
-            &source,
-            &self.usage_excluded,
-            metric,
-        ));
+        let combined = if combine_map.is_empty() {
+            None
+        } else {
+            Some(crate::usage::overview::combine_groups(
+                &source,
+                &combine_map,
+                metric,
+            ))
+        };
+        let base = combined.as_ref().unwrap_or(&source);
+        let value = if self.usage_excluded.is_empty() {
+            Arc::new(combined.unwrap_or_else(|| (*source).clone()))
+        } else {
+            Arc::new(crate::usage::overview::exclude_providers(
+                base,
+                &self.usage_excluded,
+                metric,
+            ))
+        };
         self.usage_filtered = Some(UsageFilterCache {
             source,
+            combine_map,
             excluded: self.usage_excluded.clone(),
             metric,
             value: Arc::clone(&value),
@@ -693,7 +714,7 @@ impl PopupRoot {
             window,
         );
         // Excluded providers shrink out of the bar instead of vanishing.
-        let entries: Vec<(ProviderId, u64)> = snapshot
+        let entries: Vec<(UsageBucket, u64)> = snapshot
             .providers
             .iter()
             .map(|entry| {
@@ -701,7 +722,10 @@ impl PopupRoot {
                     OverviewMetric::Cost => entry.usage.estimated_cost_microusd,
                     OverviewMetric::Tokens => entry.usage.total_tokens(),
                 };
-                (entry.provider, if entry.excluded { 0 } else { value })
+                (
+                    entry.provider.clone(),
+                    if entry.excluded { 0 } else { value },
+                )
             })
             .collect();
         let shown_total = entries
@@ -723,12 +747,12 @@ impl PopupRoot {
         let mut grid = div().mx(px(-6.0)).relative().h(px(height));
         for (index, entry) in snapshot.providers.iter().enumerate() {
             let column = self.fx.value(
-                fx::key(("usage-tile-column", entry.provider)),
+                fx::key(("usage-tile-column", &entry.provider)),
                 (index % 2) as f32,
                 fx::SETTLE,
             );
             let row = self.fx.value(
-                fx::key(("usage-tile-row", entry.provider)),
+                fx::key(("usage-tile-row", &entry.provider)),
                 (index / 2) as f32,
                 fx::SETTLE,
             );
@@ -774,16 +798,16 @@ impl PopupRoot {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = self.palette.clone();
-        let provider = entry.provider;
+        let provider = entry.provider.clone();
         let labels = self.provider_tile_labels(entry, metric, window);
-        let hover_id = fx::key(("usage-tile-hover", provider));
+        let hover_id = fx::key(("usage-tile-hover", &provider));
         let shown = self.fx.toggle(
-            fx::key(("usage-tile-shown", provider)),
+            fx::key(("usage-tile-shown", &provider)),
             !entry.excluded,
             fx::FAST,
         );
         let hover = self.fx.toggle(
-            fx::key(("usage-tile-hover-fx", provider)),
+            fx::key(("usage-tile-hover-fx", &provider)),
             self.hovered(hover_id),
             fx::FASTER,
         );
@@ -793,7 +817,7 @@ impl PopupRoot {
             crate::i18n::tr("exclude-from-usage-stats")
         });
         let mut tile = div()
-            .id(eid(format!("usage-tile-{provider:?}")))
+            .id(eid(format!("usage-tile-{}", provider.key())))
             .relative()
             .p(px(6.0))
             .rounded(px(palette.control_radius))
@@ -801,7 +825,7 @@ impl PopupRoot {
             .on_hover(self.hover_listener(hover_id, Some(tip), cx))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if !this.usage_excluded.remove(&provider) {
-                    this.usage_excluded.insert(provider);
+                    this.usage_excluded.insert(provider.clone());
                 }
                 this.chart_hover = None;
                 this.tip = None;
@@ -823,7 +847,7 @@ impl PopupRoot {
         window: &Window,
     ) -> [gpui::Div; 3] {
         let palette = self.palette.clone();
-        let provider = entry.provider;
+        let provider = &entry.provider;
         let value = match metric {
             OverviewMetric::Cost => format_usage_cost(&entry.usage),
             OverviewMetric::Tokens => format_token_count(entry.usage.total_tokens()),
@@ -1138,7 +1162,7 @@ impl PopupRoot {
     fn chart_tip(
         &self,
         point: &DailySeriesPoint,
-        providers: &[ProviderId],
+        providers: &[UsageBucket],
         hourly: bool,
     ) -> ChartTip {
         let metric = self.overview_metric;
@@ -1169,11 +1193,12 @@ impl PopupRoot {
             if hidden {
                 continue;
             }
+            let kind = provider.kind();
             rows.push((
-                crate::providers::registry::icon(provider.kind()),
-                provider.qualified_name(),
+                crate::providers::registry::icon(kind),
+                provider.label(),
                 amount,
-                self.palette.provider_icon(provider.kind(), true),
+                self.palette.provider_icon(kind, true),
             ));
         }
         let total = match metric {
@@ -1336,7 +1361,7 @@ fn provider_tile(
     palette: &Palette,
     colored: bool,
 ) -> gpui::Div {
-    let descriptor = crate::providers::registry::descriptor(entry.provider.kind());
+    let kind = entry.provider.kind();
     div()
         .flex()
         .flex_col()
@@ -1348,14 +1373,14 @@ fn provider_tile(
                 .items_center()
                 .gap(px(8.0))
                 .child(crate::ui::gui::mark::provider_mark(
-                    crate::providers::registry::icon(entry.provider.kind()),
+                    crate::providers::registry::icon(kind),
                     16.0,
-                    palette.provider_icon(entry.provider.kind(), colored),
+                    palette.provider_icon(kind, colored),
                     entry.provider.badge().as_ref(),
                     palette.plate(),
                 ))
                 .child(nowrap(components::body_strong(
-                    descriptor.display_name,
+                    entry.provider.tile_label(),
                     palette.text_primary,
                 ))),
         )
@@ -1462,9 +1487,9 @@ fn breakdown_table(
             .items_center()
             .gap(px(4.0))
             .min_w_0();
-        let providers: Vec<ProviderId> = match row.provider {
+        let providers: Vec<&UsageBucket> = match row.provider.as_ref() {
             Some(provider) => vec![provider],
-            None => row.by_provider.keys().copied().collect(),
+            None => row.by_provider.keys().collect(),
         };
         for provider in &providers {
             title = title.child(crate::ui::gui::mark::provider_mark(
@@ -1524,11 +1549,11 @@ fn day_breakdown_table(
     palette: &Palette,
     colored: bool,
 ) -> gpui::Div {
-    let providers: Vec<ProviderId> = snapshot
+    let providers: Vec<UsageBucket> = snapshot
         .providers
         .iter()
         .filter(|entry| !entry.excluded)
-        .map(|entry| entry.provider)
+        .map(|entry| entry.provider.clone())
         .collect();
     let provider_col = match providers.len() {
         0 | 1 => 64.0,
@@ -1704,7 +1729,7 @@ fn paint_area_chart(
     bounds: Bounds<Pixels>,
     series: &[DailySeriesPoint],
     motion: ChartMotion<'_>,
-    lines: &[(ProviderId, Hsla)],
+    lines: &[(UsageBucket, Hsla)],
     max_value: f32,
     grid: Hsla,
     baseline_color: Hsla,
@@ -1773,7 +1798,7 @@ fn paint_area_chart(
 fn paint_curves(
     series: &[DailySeriesPoint],
     motion: ChartMotion<'_>,
-    lines: &[(ProviderId, Hsla)],
+    lines: &[(UsageBucket, Hsla)],
     xs: &[f32],
     max_value: f32,
     plot_h: f32,
@@ -1800,7 +1825,7 @@ fn paint_curves(
                     } else {
                         0.5
                     };
-                    let from = sample_series(previous, *provider, t);
+                    let from = sample_series(previous, provider, t);
                     value = from + (value - from) * progress;
                 }
                 baseline - (value / max_value).min(1.2) * plot_h
@@ -1833,11 +1858,11 @@ fn paint_curves(
 
 /// Value of `provider` at normalized position `t` (0..=1) along `series`,
 /// linearly interpolated between neighbouring points.
-fn sample_series(series: &[DailySeriesPoint], provider: ProviderId, t: f32) -> f32 {
+fn sample_series(series: &[DailySeriesPoint], provider: &UsageBucket, t: f32) -> f32 {
     let value = |index: usize| {
         series
             .get(index)
-            .and_then(|point| point.by_provider.get(&provider).copied())
+            .and_then(|point| point.by_provider.get(provider).copied())
             .unwrap_or(0) as f32
     };
     if series.len() < 2 {
@@ -1985,17 +2010,20 @@ mod tests {
 
     fn chart_snapshot() -> Arc<OverviewSnapshot> {
         let date = NaiveDate::from_ymd_opt(2026, 10, 6).unwrap();
+        let codex = UsageBucket::Instance(crate::providers::instances::ProviderId::from(
+            ProviderKind::Codex,
+        ));
         Arc::new(OverviewSnapshot {
             start_date: date - Duration::days(2),
             end_date: date,
             providers: vec![ProviderOverview {
-                provider: crate::providers::instances::ProviderId::from(ProviderKind::Codex),
+                provider: codex.clone(),
                 ..Default::default()
             }],
             daily_series: vec![DailySeriesPoint {
                 at: crate::platform::local_time::start_of_local_day(date),
                 date,
-                by_provider: BTreeMap::from([(ProviderKind::Codex.into(), 100)]),
+                by_provider: BTreeMap::from([(codex, 100)]),
                 total: 100,
             }],
             ..Default::default()
@@ -2014,7 +2042,9 @@ mod tests {
         assert!(!cache.matches(&snapshot, OverviewMetric::Tokens));
         let mut updated = (*snapshot).clone();
         updated.daily_series[0].by_provider.insert(
-            crate::providers::instances::ProviderId::from(ProviderKind::Codex),
+            UsageBucket::Instance(crate::providers::instances::ProviderId::from(
+                ProviderKind::Codex,
+            )),
             200,
         );
         let updated = Arc::new(updated);

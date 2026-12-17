@@ -1624,6 +1624,11 @@ pub struct TrayIndicator {
     /// instead of the instance's aggregate lanes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_id: Option<String>,
+    /// Account group targeted by this indicator (`""` = the driver's default
+    /// shared group, non-empty = a named group). When set, this indicator
+    /// aggregates the group's enabled accounts instead of one instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_group: Option<(ProviderKind, String)>,
     pub metric_id: String,
     #[serde(default)]
     pub limit_value: LimitValue,
@@ -1638,6 +1643,7 @@ impl TrayIndicator {
         Self {
             provider_id: provider.id().into(),
             key_id: None,
+            account_group: None,
             metric_id: metric_id.into(),
             limit_value: LimitValue::Remaining,
             color_mode: TrayColorMode::Status,
@@ -1657,10 +1663,81 @@ impl TrayIndicator {
         }
     }
 
+    /// An indicator bound to an account group of a driver (`""` = Shared default).
+    pub fn for_group(
+        driver: ProviderKind,
+        group: impl Into<String>,
+        metric_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider_id: driver.id().into(),
+            key_id: None,
+            account_group: Some((driver, group.into())),
+            metric_id: metric_id.into(),
+            limit_value: LimitValue::Remaining,
+            color_mode: TrayColorMode::Status,
+            fixed_color: TrayFixedColor::default(),
+        }
+    }
+
     /// The instance this indicator reads, resolved against the published
     /// settings.
     pub fn provider(&self) -> Option<ProviderId> {
         ProviderId::lookup(&self.provider_id)
+    }
+
+    /// Driver of this indicator's group or instance.
+    pub fn provider_kind(&self) -> Option<ProviderKind> {
+        self.account_group
+            .as_ref()
+            .map(|(driver, _)| *driver)
+            .or_else(|| self.provider().map(ProviderId::kind))
+    }
+
+    /// Account group targeted by this indicator (`""` = default shared group).
+    pub fn group(&self) -> Option<(ProviderKind, &str)> {
+        self.account_group
+            .as_ref()
+            .map(|(driver, name)| (*driver, name.as_str()))
+    }
+
+    /// Whether a published account belongs to this indicator's group.
+    pub fn includes_account(&self, provider: ProviderId) -> bool {
+        let Some((driver, name)) = self.group() else {
+            return false;
+        };
+        provider.kind() == driver
+            && if name.is_empty() {
+                !provider.is_standalone() && provider.account_group().is_none()
+            } else {
+                provider.account_group().as_deref() == Some(name)
+            }
+    }
+
+    /// Whether a configured instance belongs to this indicator's group.
+    pub fn includes_instance(&self, instance: &ProviderInstance) -> bool {
+        let Some((driver, name)) = self.group() else {
+            return false;
+        };
+        instance.driver == driver
+            && if name.is_empty() {
+                !instance.is_standalone() && instance.group_name().is_none()
+            } else {
+                instance.group_name() == Some(name)
+            }
+    }
+
+    /// Whether at least one enabled instance satisfies this indicator.
+    pub fn is_visible_for(&self, instances: &[ProviderInstance]) -> bool {
+        if self.account_group.is_some() {
+            instances
+                .iter()
+                .any(|instance| instance.enabled && self.includes_instance(instance))
+        } else {
+            instances
+                .iter()
+                .any(|instance| instance.enabled && instance.id == self.provider_id)
+        }
     }
 }
 
@@ -1987,8 +2064,7 @@ impl TaskbarWidget {
         let mut kinds = self
             .indicators
             .iter()
-            .filter_map(TrayIndicator::provider)
-            .map(ProviderId::kind);
+            .filter_map(TrayIndicator::provider_kind);
         kinds
             .next()
             .is_some_and(|first| kinds.all(|kind| kind == first))
@@ -2045,6 +2121,7 @@ impl TaskbarWidget {
                 .indicators
                 .iter()
                 .take(self.style.max_indicators())
+                .filter(|indicator| indicator.account_group.is_none())
                 .filter_map(TrayIndicator::provider)
                 .any(|provider| provider.kind() != ProviderKind::OpenCodeGo)
     }
@@ -2072,11 +2149,9 @@ impl TaskbarWidget {
                     }
             });
         }
-        self.indicators.iter().any(|indicator| {
-            instances
-                .iter()
-                .any(|instance| instance.enabled && instance.id == indicator.provider_id)
-        })
+        self.indicators
+            .iter()
+            .any(|indicator| indicator.is_visible_for(instances))
     }
 
     pub fn normalize(&mut self) -> bool {
@@ -2415,6 +2490,11 @@ pub struct Settings {
     /// Defaults to `true` when absent.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub group_show_on_home: BTreeMap<String, bool>,
+    /// Per-group Usage display overrides keyed by `HomeWidgetId::group(...)`.
+    /// When `true`, accounts in the group are summed into one entry in the Home
+    /// Usage widget and on the Usage tab. Defaults to `false`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_combine_in_usage: BTreeMap<String, bool>,
     /// Home widgets in the right column. None balances visible widgets
     /// automatically until the first user move.
     pub popup_home_right_column: Option<Vec<HomeWidgetId>>,
@@ -2532,6 +2612,7 @@ impl Default for Settings {
             popup_two_columns: false,
             popup_home_order: Vec::new(),
             group_show_on_home: BTreeMap::new(),
+            group_combine_in_usage: BTreeMap::new(),
             popup_home_right_column: None,
             popup_home_card_layouts: BTreeMap::new(),
             use_colored_provider_icons: true,
@@ -3043,6 +3124,32 @@ impl Settings {
             self.group_show_on_home.remove(key.id());
         } else {
             self.group_show_on_home.insert(key.0, false);
+        }
+    }
+
+    /// Whether accounts in `(driver, group_name)` should be summed into one entry
+    /// in the Home Usage widget and on the Usage tab. Defaults to `false`.
+    pub fn combines_group_in_usage(&self, driver: ProviderKind, group_name: Option<&str>) -> bool {
+        let key = HomeWidgetId::group(driver, group_name);
+        self.group_combine_in_usage
+            .get(key.id())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Sets whether accounts in `(driver, group_name)` are summed into one entry
+    /// in the Home Usage widget and on the Usage tab.
+    pub fn set_group_combine_in_usage(
+        &mut self,
+        driver: ProviderKind,
+        group_name: Option<&str>,
+        combine: bool,
+    ) {
+        let key = HomeWidgetId::group(driver, group_name);
+        if combine {
+            self.group_combine_in_usage.insert(key.0, true);
+        } else {
+            self.group_combine_in_usage.remove(key.id());
         }
     }
 
@@ -3698,6 +3805,32 @@ show_usage_stats = false
 
         let legacy: PopupVisibility = toml::from_str("").unwrap();
         assert!(legacy.groups.is_empty());
+    }
+
+    #[test]
+    fn group_combine_in_usage_defaults_false_and_round_trips() {
+        let mut settings = Settings::default();
+        assert!(!settings.combines_group_in_usage(ProviderKind::Antigravity, None));
+        assert!(!settings.combines_group_in_usage(ProviderKind::Antigravity, Some("Work")));
+
+        let default_toml = toml::to_string(&settings).unwrap();
+        assert!(!default_toml.contains("group_combine_in_usage"));
+
+        settings.set_group_combine_in_usage(ProviderKind::Antigravity, None, true);
+        assert!(settings.combines_group_in_usage(ProviderKind::Antigravity, None));
+        assert!(!settings.combines_group_in_usage(ProviderKind::Antigravity, Some("Work")));
+
+        let encoded = toml::to_string(&settings).unwrap();
+        assert!(encoded.contains("group_combine_in_usage"));
+        let decoded: Settings = toml::from_str(&encoded).unwrap();
+        assert!(decoded.combines_group_in_usage(ProviderKind::Antigravity, None));
+
+        settings.set_group_combine_in_usage(ProviderKind::Antigravity, None, false);
+        assert!(!settings.combines_group_in_usage(ProviderKind::Antigravity, None));
+        assert!(settings.group_combine_in_usage.is_empty());
+
+        let legacy: Settings = toml::from_str("version = 39\n").unwrap();
+        assert!(!legacy.combines_group_in_usage(ProviderKind::Antigravity, None));
     }
 
     #[test]
@@ -4506,7 +4639,73 @@ enabled = true
 
         // Instance-wide indicators stay key-less and keep their old shape.
         let plain = TrayIndicator::new(ProviderId::primary(ProviderKind::Codex), "codex.session");
-        assert!(!toml::to_string(&plain).unwrap().contains("key_id"));
+        let plain_encoded = toml::to_string(&plain).unwrap();
+        assert!(!plain_encoded.contains("key_id"));
+        assert!(!plain_encoded.contains("account_group"));
+    }
+
+    #[test]
+    fn tray_indicators_keep_an_account_group_scope() {
+        let shared = TrayIndicator::for_group(ProviderKind::Antigravity, "", "antigravity.gemini");
+        let encoded = toml::to_string(&shared).unwrap();
+        assert!(encoded.contains("account_group"));
+        let loaded: TrayIndicator = toml::from_str(&encoded).unwrap();
+        assert_eq!(loaded, shared);
+        assert_eq!(loaded.group(), Some((ProviderKind::Antigravity, "")));
+        assert_eq!(loaded.provider_kind(), Some(ProviderKind::Antigravity));
+
+        let named =
+            TrayIndicator::for_group(ProviderKind::Antigravity, "Team", "antigravity.thirdParty");
+        let loaded_named: TrayIndicator =
+            toml::from_str(&toml::to_string(&named).unwrap()).unwrap();
+        assert_eq!(loaded_named, named);
+        assert_eq!(
+            loaded_named.group(),
+            Some((ProviderKind::Antigravity, "Team"))
+        );
+
+        let mut maria = ProviderInstance::new(ProviderKind::Antigravity, "Maria");
+        maria.id = "antigravity-maria".into();
+        maria.enabled = true;
+        let mut stacy = ProviderInstance::new(ProviderKind::Antigravity, "Stacy");
+        stacy.id = "antigravity-stacy".into();
+        stacy.enabled = false;
+        stacy.account_group = "Team".into();
+        let mut solo = ProviderInstance::new(ProviderKind::Antigravity, "Solo");
+        solo.id = "antigravity-solo".into();
+        solo.enabled = true;
+        solo.standalone = true;
+        let mut codex = ProviderInstance::primary(ProviderKind::Codex);
+
+        let shared_only = TaskbarWidget {
+            indicators: vec![shared.clone()],
+            ..TaskbarWidget::for_provider(ProviderId::primary(ProviderKind::Antigravity))
+        };
+        assert!(shared_only.is_visible_for(&[maria.clone(), stacy.clone()]));
+        assert!(!shared_only.is_visible_for(&[solo.clone(), stacy.clone()]));
+        assert!(!shared_only.supports_pace_percentage());
+
+        let named_only = TaskbarWidget {
+            indicators: vec![named],
+            ..TaskbarWidget::for_provider(ProviderId::primary(ProviderKind::Antigravity))
+        };
+        assert!(!named_only.is_visible_for(&[maria.clone(), stacy.clone()]));
+        stacy.enabled = true;
+        assert!(named_only.is_visible_for(&[maria.clone(), stacy.clone()]));
+
+        let mixed = TaskbarWidget {
+            indicators: vec![
+                TrayIndicator::new(ProviderId::primary(ProviderKind::Codex), "codex.session"),
+                shared,
+            ],
+            ..TaskbarWidget::for_provider(ProviderId::primary(ProviderKind::Codex))
+        };
+        assert!(mixed.supports_pace_percentage());
+        assert!(mixed.is_visible_for(&[maria]));
+        assert!(!mixed.is_visible_for(&[solo]));
+        assert!(!mixed.is_visible_for(&[codex.clone()]));
+        codex.enabled = true;
+        assert!(mixed.is_visible_for(&[codex]));
     }
 
     #[test]

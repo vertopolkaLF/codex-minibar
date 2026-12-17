@@ -3179,6 +3179,8 @@ account-group-shared = Partagé (par défaut)
 account-group-standalone = Séparé
 show-group-on-home = Afficher l’aperçu du groupe sur l’Accueil
 show-group-on-home-hint = Affiche les limites cumulées de tous les comptes de ce groupe sur l’onglet Accueil.
+combine-group-in-usage = Regrouper dans Utilisation
+combine-group-in-usage-hint = Additionne les comptes de ce groupe en une seule entrée dans le widget Utilisation de l’Accueil et sur l’onglet Utilisation.
 show-account-individually-on-home = Afficher ce compte séparément sur l’Accueil
 show-account-individually-on-home-hint = Ajoute une carte individuelle pour ce compte sur l’Accueil en plus ou à la place de l’aperçu du groupe.
 

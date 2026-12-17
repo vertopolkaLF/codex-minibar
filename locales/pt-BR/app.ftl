@@ -2273,6 +2273,8 @@ account-group-shared = Compartilhado (padrão)
 account-group-standalone = Independente
 show-group-on-home = Mostrar resumo do grupo no Início
 show-group-on-home-hint = Exibe os limites combinados de todas as contas deste grupo na aba Início.
+combine-group-in-usage = Combinar grupo em Uso
+combine-group-in-usage-hint = Soma as contas deste grupo em uma única entrada no widget de Uso no Início e na aba Uso.
 show-account-individually-on-home = Mostrar esta conta separadamente no Início
 show-account-individually-on-home-hint = Adiciona um cartão individual para esta conta no Início junto ou no lugar do resumo do grupo.
 
