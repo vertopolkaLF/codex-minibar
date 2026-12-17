@@ -1,8 +1,6 @@
 //! Named account groups use the same per-account snapshots as individual tabs.
 use super::{
-    components::{
-        self, body_strong, caption, card, hover_layer, nowrap, pace_dot, pace_dot_color, split_row,
-    },
+    components::{self, body_strong, caption, card, hover_layer, nowrap, split_row},
     root::{PopupRoot, eid},
     theme::Palette,
 };
@@ -50,7 +48,7 @@ fn bar(p: &Palette, remaining: u8, pace: Option<PaceTip>) -> Div {
                 .bg(color),
         );
     if let Some(pace) = pace {
-        track = track.child(pace_dot(pace.percent as f32, pace_dot_color(p, pace)));
+        track = track.child(components::pace_tick(pace.percent as f32, p.pace_marker));
     }
     track
 }

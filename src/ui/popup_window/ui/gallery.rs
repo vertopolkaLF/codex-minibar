@@ -1279,9 +1279,9 @@ fn mini_segmented_bars(
                     .bg(bar_fill(palette, remaining)),
             );
         if let Some(pace) = pace {
-            track = track.child(super::components::pace_dot(
+            track = track.child(super::components::pace_tick(
                 pace.percent as f32,
-                super::components::pace_dot_color(palette, pace),
+                palette.pace_marker,
             ));
         }
         row = row.child(track);

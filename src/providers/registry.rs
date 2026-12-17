@@ -1105,6 +1105,30 @@ pub fn limit_group_for_source(
         .find(|group| group.contains(source))
 }
 
+/// The weekly quota window that gates `metric_id` when `metric_id` is a
+/// session metric backed by a weekly allowance. Returns `None` for weekly or
+/// standalone metrics, non-family free plans (which have a single monthly
+/// quota rather than a 5h/weekly pair), and Codex sessions currently served
+/// by Luna Reserve.
+pub fn backing_weekly_window<'a>(
+    provider: ProviderKind,
+    limits: &'a RateLimits,
+    metric_id: &str,
+) -> Option<&'a LimitWindow> {
+    if luna_reserve_override(provider, limits, metric_id).is_some() {
+        return None;
+    }
+    let metric = metric(provider, metric_id)?;
+    let group = limit_group_for_source(provider, metric.source)?;
+    if group.session != Some(metric.source) {
+        return None;
+    }
+    if group.family.is_none() && limits.is_free_plan() {
+        return None;
+    }
+    group.weekly?.window(limits)
+}
+
 pub fn limit_group_for_pool(
     provider: ProviderKind,
     pool: crate::settings::ActivationPool,
@@ -1763,6 +1787,154 @@ mod tests {
                     provider.kind
                 );
             }
+        }
+    }
+
+    #[test]
+    fn backing_weekly_window_maps_session_metrics_to_their_gating_weekly_window() {
+        let antigravity_limits = RateLimits {
+            plan_type: Some("Free".into()),
+            additional_limits: vec![
+                crate::quota::limits::AdditionalLimit {
+                    id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+                    title: "Gemini weekly".into(),
+                    window: LimitWindow {
+                        used_percent: Some(100),
+                        ..Default::default()
+                    },
+                },
+                crate::quota::limits::AdditionalLimit {
+                    id: ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID.into(),
+                    title: "Claude + GPT weekly".into(),
+                    window: LimitWindow {
+                        used_percent: Some(40),
+                        ..Default::default()
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            backing_weekly_window(
+                ProviderKind::Antigravity,
+                &antigravity_limits,
+                "antigravity.gemini"
+            )
+            .and_then(|window| window.used_percent),
+            Some(100)
+        );
+        assert_eq!(
+            backing_weekly_window(
+                ProviderKind::Antigravity,
+                &antigravity_limits,
+                "antigravity.thirdParty"
+            )
+            .and_then(|window| window.used_percent),
+            Some(40)
+        );
+        assert!(
+            backing_weekly_window(
+                ProviderKind::Antigravity,
+                &antigravity_limits,
+                "antigravity.geminiWeekly"
+            )
+            .is_none()
+        );
+        assert!(
+            backing_weekly_window(
+                ProviderKind::Antigravity,
+                &antigravity_limits,
+                "antigravity.thirdPartyWeekly"
+            )
+            .is_none()
+        );
+
+        let codex_limits = RateLimits {
+            secondary: LimitWindow {
+                used_percent: Some(100),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(std::ptr::eq(
+            backing_weekly_window(ProviderKind::Codex, &codex_limits, "codex.session").unwrap(),
+            &codex_limits.secondary
+        ));
+        assert!(
+            backing_weekly_window(ProviderKind::Codex, &codex_limits, "codex.weekly").is_none()
+        );
+        assert!(
+            backing_weekly_window(ProviderKind::Codex, &codex_limits, "codex.lunaReserve")
+                .is_none()
+        );
+
+        let codex_luna = RateLimits {
+            additional_limits: vec![crate::quota::limits::AdditionalLimit {
+                id: crate::quota::limits::GPT_RESERVE_LIMIT_ID.into(),
+                title: crate::quota::limits::LUNA_RESERVE_TITLE.into(),
+                window: LimitWindow {
+                    used_percent: Some(15),
+                    ..Default::default()
+                },
+            }],
+            ..codex_limits.clone()
+        };
+        assert!(backing_weekly_window(ProviderKind::Codex, &codex_luna, "codex.session").is_none());
+
+        let codex_free = RateLimits {
+            plan_type: Some("free".into()),
+            ..codex_limits
+        };
+        assert!(backing_weekly_window(ProviderKind::Codex, &codex_free, "codex.session").is_none());
+
+        let claude_limits = RateLimits {
+            secondary: LimitWindow {
+                used_percent: Some(80),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(std::ptr::eq(
+            backing_weekly_window(ProviderKind::Claude, &claude_limits, "claude.session").unwrap(),
+            &claude_limits.secondary
+        ));
+        assert!(
+            backing_weekly_window(ProviderKind::Claude, &claude_limits, "claude.weekly").is_none()
+        );
+
+        let go_limits = RateLimits {
+            secondary: LimitWindow {
+                used_percent: Some(55),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(std::ptr::eq(
+            backing_weekly_window(ProviderKind::OpenCodeGo, &go_limits, "opencode-go.session")
+                .unwrap(),
+            &go_limits.secondary
+        ));
+        assert!(
+            backing_weekly_window(ProviderKind::OpenCodeGo, &go_limits, "opencode-go.weekly")
+                .is_none()
+        );
+        assert!(
+            backing_weekly_window(ProviderKind::OpenCodeGo, &go_limits, "opencode-go.monthly")
+                .is_none()
+        );
+
+        let empty = RateLimits::default();
+        for (kind, metric_id) in [
+            (ProviderKind::Cursor, "cursor.auto"),
+            (ProviderKind::Kiro, "kiro.additional.credits"),
+            (ProviderKind::OpenRouter, "openrouter.limit"),
+            (ProviderKind::Grok, "grok.credits"),
+            (ProviderKind::Freebuff, "freebuff.daily"),
+        ] {
+            assert!(
+                backing_weekly_window(kind, &empty, metric_id).is_none(),
+                "{kind:?} {metric_id}"
+            );
         }
     }
 }

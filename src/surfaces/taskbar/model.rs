@@ -579,6 +579,12 @@ fn combined_row_and_window(
         .iter()
         .filter_map(|&account| {
             let account_limits = limits.get(account);
+            let exhausted_weekly = crate::providers::registry::backing_weekly_window(
+                account.kind(),
+                account_limits,
+                &indicator.metric_id,
+            )
+            .filter(|window| window.remaining_percent() == Some(0));
             let reported = crate::quota::widget_data::resolve_indicator(
                 account,
                 account_limits,
@@ -591,8 +597,26 @@ fn combined_row_and_window(
                 Some(metric) => {
                     label.get_or_insert(metric.label);
                     cadence.get_or_insert_with(|| metric.window.clone());
-                    Some(metric.window)
+                    if let Some(weekly) = exhausted_weekly {
+                        Some(LimitWindow {
+                            used_percent: Some(100),
+                            resets_at: crate::quota::groups::exhausted_session_reset(
+                                Some(&metric.window),
+                                weekly,
+                            ),
+                            duration_minutes: None,
+                        })
+                    } else {
+                        Some(metric.window)
+                    }
                 }
+                None if exhausted_weekly.is_some() => Some(LimitWindow {
+                    used_percent: Some(100),
+                    resets_at: exhausted_weekly.and_then(|weekly| {
+                        crate::quota::groups::exhausted_session_reset(None, weekly)
+                    }),
+                    duration_minutes: None,
+                }),
                 None if reports_any(account_limits) => Some(LimitWindow {
                     used_percent: Some(100),
                     ..LimitWindow::default()
@@ -2702,5 +2726,226 @@ mod tests {
         assert!(mixed_view.compacted(1).rows[1].reset.is_none());
         assert_eq!(mixed_view.card[1].rows[0].segments.len(), 3);
         assert_eq!(mixed_view.card[1].rows[0].notes.len(), 3);
+    }
+
+    #[test]
+    fn shared_group_widget_and_hover_card_exclude_five_hour_when_weekly_is_zero() {
+        use crate::{
+            providers::registry::ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, quota::limits::AdditionalLimit,
+        };
+
+        let maria = ProviderId::new(ProviderKind::Antigravity, "antigravity-gate-maria");
+        let emilio = ProviderId::new(ProviderKind::Antigravity, "antigravity-gate-emilio");
+        let stacy = ProviderId::new(ProviderKind::Antigravity, "antigravity-gate-stacy");
+        let enabled = [maria, emilio, stacy];
+
+        let now = Utc::now();
+        let maria_5h_reset = now
+            + chrono::Duration::hours(5)
+            + chrono::Duration::minutes(1)
+            + chrono::Duration::seconds(30);
+        let maria_weekly_reset = now
+            + chrono::Duration::days(3)
+            + chrono::Duration::hours(6)
+            + chrono::Duration::minutes(30);
+        let emilio_5h_reset = now
+            + chrono::Duration::hours(4)
+            + chrono::Duration::minutes(53)
+            + chrono::Duration::seconds(30);
+        let emilio_weekly_reset = now
+            + chrono::Duration::days(6)
+            + chrono::Duration::hours(18)
+            + chrono::Duration::minutes(30);
+        let stacy_5h_reset = now + chrono::Duration::minutes(24) + chrono::Duration::seconds(30);
+        let stacy_weekly_reset = now
+            + chrono::Duration::days(3)
+            + chrono::Duration::hours(1)
+            + chrono::Duration::minutes(30);
+
+        let mut limits = ProviderLimits::default();
+        limits.get_mut(maria).primary = gemini_session(0, maria_5h_reset).primary;
+        limits.get_mut(maria).additional_limits = vec![AdditionalLimit {
+            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+            title: "Gemini weekly".into(),
+            window: LimitWindow {
+                used_percent: Some(100),
+                resets_at: Some(maria_weekly_reset),
+                duration_minutes: Some(10_080),
+            },
+        }];
+        limits.get_mut(emilio).primary = gemini_session(0, emilio_5h_reset).primary;
+        limits.get_mut(emilio).additional_limits = vec![AdditionalLimit {
+            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+            title: "Gemini weekly".into(),
+            window: LimitWindow {
+                used_percent: Some(25),
+                resets_at: Some(emilio_weekly_reset),
+                duration_minutes: Some(10_080),
+            },
+        }];
+        limits.get_mut(stacy).primary = gemini_session(68, stacy_5h_reset).primary;
+        limits.get_mut(stacy).additional_limits = vec![AdditionalLimit {
+            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+            title: "Gemini weekly".into(),
+            window: LimitWindow {
+                used_percent: Some(98),
+                resets_at: Some(stacy_weekly_reset),
+                duration_minutes: Some(10_080),
+            },
+        }];
+
+        let widget = TaskbarWidget {
+            account_group: Some((ProviderKind::Antigravity, String::new())),
+            indicators: vec![
+                TrayIndicator::new(maria, "antigravity.gemini"),
+                TrayIndicator::new(maria, "antigravity.geminiWeekly"),
+            ],
+            ..TaskbarWidget::for_provider(maria)
+        };
+        let settings = crate::settings::TaskbarSettings {
+            widgets: vec![widget.clone()],
+            ..Default::default()
+        };
+        let view = resolve_visible(&settings, &enabled, &limits, appearance(false)).remove(0);
+
+        assert_eq!(view.rows[0].value, "132%");
+        assert_eq!(
+            view.rows[0].accounts,
+            Some(AccountCount { free: 2, total: 3 })
+        );
+        assert_eq!(view.rows[1].value, "77%");
+
+        let card_rows = &view.card[0].rows;
+        let gemini_5h = card_rows
+            .iter()
+            .find(|row| row.full_label == "Gemini 5h")
+            .expect("Gemini 5h card row");
+        assert_eq!(gemini_5h.value, "132%");
+        assert_eq!(
+            gemini_5h
+                .segments
+                .iter()
+                .map(|segment| segment.0)
+                .collect::<Vec<_>>(),
+            vec![0.0, 1.0, 0.32]
+        );
+        assert!(gemini_5h.notes[0].contains("0%"), "{}", gemini_5h.notes[0]);
+        assert!(
+            gemini_5h.notes[0].contains(&crate::format::format_reset_in(Some(maria_weekly_reset))),
+            "{}",
+            gemini_5h.notes[0]
+        );
+        assert!(
+            !gemini_5h.notes[0].contains(&crate::format::format_reset_in(Some(maria_5h_reset))),
+            "{}",
+            gemini_5h.notes[0]
+        );
+
+        let gemini_weekly = card_rows
+            .iter()
+            .find(|row| row.full_label == "Gemini weekly")
+            .expect("Gemini weekly card row");
+        assert_eq!(gemini_weekly.value, "77%");
+
+        // Remaining -> Used mode sums blocked 5h as 100% used (300 - 132 = 168%).
+        let mut used_widget = widget;
+        for indicator in &mut used_widget.indicators {
+            indicator.limit_value = LimitValue::Used;
+        }
+        let used_settings = crate::settings::TaskbarSettings {
+            widgets: vec![used_widget],
+            ..Default::default()
+        };
+        let used_view =
+            resolve_visible(&used_settings, &enabled, &limits, appearance(false)).remove(0);
+        assert_eq!(used_view.rows[0].value, "168%");
+        let used_5h = used_view.card[0]
+            .rows
+            .iter()
+            .find(|row| row.full_label == "Gemini 5h")
+            .expect("Gemini 5h used card row");
+        assert_eq!(used_5h.value, "168%");
+        assert_eq!(used_5h.segments[0].0, 1.0);
+    }
+
+    #[test]
+    fn combined_all_accounts_widget_excludes_five_hour_when_weekly_is_zero() {
+        use crate::{
+            providers::registry::ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, quota::limits::AdditionalLimit,
+        };
+
+        let accounts = antigravity_accounts();
+        let now = Utc::now();
+        let blocked_5h_reset = now + chrono::Duration::hours(5);
+        let blocked_weekly_reset = now + chrono::Duration::days(3);
+        let healthy_5h_reset = now + chrono::Duration::hours(4);
+
+        let mut blocked = gemini_session(0, blocked_5h_reset);
+        blocked.additional_limits = vec![AdditionalLimit {
+            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+            title: "Gemini weekly".into(),
+            window: LimitWindow {
+                used_percent: Some(100),
+                resets_at: Some(blocked_weekly_reset),
+                duration_minutes: Some(10_080),
+            },
+        }];
+
+        let mut healthy = gemini_session(0, healthy_5h_reset);
+        healthy.additional_limits = vec![AdditionalLimit {
+            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+            title: "Gemini weekly".into(),
+            window: LimitWindow {
+                used_percent: Some(25),
+                resets_at: Some(now + chrono::Duration::days(6)),
+                duration_minutes: Some(10_080),
+            },
+        }];
+
+        let mut third = gemini_session(68, healthy_5h_reset);
+        third.additional_limits = vec![AdditionalLimit {
+            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+            title: "Gemini weekly".into(),
+            window: LimitWindow {
+                used_percent: Some(98),
+                resets_at: Some(now + chrono::Duration::days(3)),
+                duration_minutes: Some(10_080),
+            },
+        }];
+
+        let limits = ProviderLimits::from_entries([
+            (accounts[0], blocked),
+            (accounts[1], healthy),
+            (accounts[2], third),
+        ]);
+        let widget = TaskbarWidget {
+            all_accounts: true,
+            indicators: vec![TrayIndicator::new(accounts[0], "antigravity.gemini")],
+            ..TaskbarWidget::for_provider(accounts[0])
+        };
+        let view = resolve_for(&widget, Some(&accounts[..3]), &limits, appearance(false));
+        let [row] = view.rows.as_slice() else {
+            panic!("one combined row");
+        };
+        // (0 + 100 + 32) / 3 = 44% left, and only 2 of 3 accounts are usable.
+        assert_eq!(row.value, "44%");
+        assert_eq!(row.accounts, Some(AccountCount { free: 2, total: 3 }));
+        assert_eq!(row.resets_at, Some(blocked_weekly_reset));
+
+        // If the third account is spent on 5h before the blocked weekly resets, next reset picks 5h.
+        let mut third_spent = limits.clone();
+        third_spent.get_mut(accounts[2]).primary.used_percent = Some(100);
+        let spent_view = resolve_for(
+            &widget,
+            Some(&accounts[..3]),
+            &third_spent,
+            appearance(false),
+        );
+        assert_eq!(spent_view.rows[0].value, "33%");
+        assert_eq!(
+            spent_view.rows[0].accounts,
+            Some(AccountCount { free: 1, total: 3 })
+        );
+        assert_eq!(spent_view.rows[0].resets_at, Some(healthy_5h_reset));
     }
 }

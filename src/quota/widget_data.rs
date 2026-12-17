@@ -966,4 +966,77 @@ mod tests {
         assert_eq!(single.primary.remaining_total, None);
         assert_eq!(single.primary.capacity, None);
     }
+
+    #[test]
+    fn group_snapshot_excludes_five_hour_when_weekly_is_zero() {
+        use crate::{
+            providers::registry::ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, quota::limits::AdditionalLimit,
+        };
+
+        let maria = ProviderId::new(ProviderKind::Antigravity, "antigravity-sd-maria");
+        let emilio = ProviderId::new(ProviderKind::Antigravity, "antigravity-sd-emilio");
+        let stacy = ProviderId::new(ProviderKind::Antigravity, "antigravity-sd-stacy");
+        let now = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        let maria_weekly_reset = now + chrono::Duration::days(3) + chrono::Duration::hours(6);
+
+        let mut limits = ProviderLimits::default();
+        limits.get_mut(maria).primary = LimitWindow {
+            used_percent: Some(0),
+            resets_at: Some(now + chrono::Duration::hours(5)),
+            duration_minutes: Some(300),
+        };
+        limits.get_mut(maria).additional_limits = vec![AdditionalLimit {
+            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+            title: "Gemini weekly".into(),
+            window: LimitWindow {
+                used_percent: Some(100),
+                resets_at: Some(maria_weekly_reset),
+                duration_minutes: Some(10_080),
+            },
+        }];
+
+        limits.get_mut(emilio).primary = LimitWindow {
+            used_percent: Some(0),
+            resets_at: Some(now + chrono::Duration::hours(4)),
+            duration_minutes: Some(300),
+        };
+        limits.get_mut(emilio).additional_limits = vec![AdditionalLimit {
+            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+            title: "Gemini weekly".into(),
+            window: LimitWindow {
+                used_percent: Some(25),
+                resets_at: Some(now + chrono::Duration::days(6)),
+                duration_minutes: Some(10_080),
+            },
+        }];
+
+        let stacy_5h_reset = now + chrono::Duration::minutes(24);
+        limits.get_mut(stacy).primary = LimitWindow {
+            used_percent: Some(68),
+            resets_at: Some(stacy_5h_reset),
+            duration_minutes: Some(300),
+        };
+        limits.get_mut(stacy).additional_limits = vec![AdditionalLimit {
+            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+            title: "Gemini weekly".into(),
+            window: LimitWindow {
+                used_percent: Some(98),
+                resets_at: Some(now + chrono::Duration::days(3)),
+                duration_minutes: Some(10_080),
+            },
+        }];
+
+        let snapshot = group_snapshot(
+            ProviderKind::Antigravity,
+            "",
+            &[maria, emilio, stacy],
+            &limits,
+            now,
+        );
+        assert_eq!(snapshot.primary.remaining_total, Some(132));
+        assert_eq!(snapshot.primary.used_total, Some(168));
+        assert_eq!(snapshot.primary.capacity, Some(300));
+        assert_eq!(snapshot.primary.remaining_percent, Some(44));
+        assert_eq!(snapshot.primary.resets_at, Some(stacy_5h_reset));
+    }
 }
