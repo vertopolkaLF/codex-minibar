@@ -4052,6 +4052,34 @@ taskbar-show-pace = { "" }
 taskbar-show-pace-description = { "" }
 
 # English source:
+# taskbar-show-pace-percentage = Show pace percentage
+taskbar-show-pace-percentage = { "" }
+
+# English source:
+# taskbar-show-pace-percentage-description = Shows how much more or less quota you've used than expected at an even pace.
+taskbar-show-pace-percentage-description = { "" }
+
+# English source:
+# taskbar-color-pace = Color pace indicator
+taskbar-color-pace = { "" }
+
+# English source:
+# taskbar-color-pace-description = Red indicates a deficit and green indicates a reserve.
+taskbar-color-pace-description = { "" }
+
+# English source:
+# taskbar-pace-sign = Pace sign
+taskbar-pace-sign = { "" }
+
+# English source:
+# taskbar-pace-sign-deficit = + for deficit
+taskbar-pace-sign-deficit = { "" }
+
+# English source:
+# taskbar-pace-sign-reserve = + for reserve
+taskbar-pace-sign-reserve = { "" }
+
+# English source:
 # taskbar-all-accounts = Combine all accounts
 taskbar-all-accounts = { "" }
 

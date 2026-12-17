@@ -114,8 +114,15 @@ See spending per key and manage OpenRouter API keys from the popup's OpenRouter 
   remaining or used percentage. Use several icons for several providers.
 - Taskbar widgets drawn inside the Windows taskbar beside the clock, in the taskbar's own style:
   a weather-button glance, progress rings, nested rings, dials, bars or level
-  meters, with a pace mark on the graphics. Hover one for a flyout with every quota and its reset
-  time; click it to open the popup on Home or that provider's tab, at that end of the taskbar.
+  meters, with a pace mark on the graphics. Hover to see your selected quotas and their reset
+  times. Click to open the popup on Home or that provider's tab, at that end of the taskbar.
+  Under **Content**, enable **Show pace percentage** to see how far usage is above or below
+  an even pace. By default, `72% +23%` means 72% remains and you've used 23 percentage points
+  more than expected. **Pace sign** lets you use + for a reserve instead. **Color pace indicator**
+  adds a red mark for a deficit or green for a reserve. The hover card explains the difference
+  for each visible quota even when the taskbar is too crowded to show the extra number.
+  The option works with or without **Show percentages** and is unavailable for dials, widgets that combine
+  accounts and OpenCode Go-only widgets. OpenCode Go reports a reset time but no window length.
   With several accounts of one provider, **Combine all accounts** turns a widget into their
   total: each quota shows the average left and how many accounts still have some, and the
   flyout says when the next spent account comes back.

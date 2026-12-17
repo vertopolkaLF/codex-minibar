@@ -17,6 +17,7 @@ use crate::settings::{
     TrayIndicator,
 };
 use crate::ui::gui::color::rgb8;
+use crate::ui::gui::fx;
 use crate::ui::gui::kit::{self, Button, Kit, Row};
 
 /// Height of the previewed taskbar, in DIPs: the Windows 11 default.
@@ -64,9 +65,14 @@ struct WidgetToggle {
     set: fn(&mut TaskbarWidget, bool),
 }
 
-/// One line of the editor's Content card.
+/// A row or group of rows in the editor's Content card.
 enum WidgetOption {
     Toggle(WidgetToggle),
+    PacePercentage(WidgetToggle),
+    PaceOptions {
+        color: WidgetToggle,
+        reserve_positive: bool,
+    },
     Reset(TaskbarResetDisplay),
 }
 
@@ -98,6 +104,24 @@ fn widget_options(widget: &TaskbarWidget) -> Vec<WidgetOption> {
         value: widget.show_values,
         set: |widget, value| widget.show_values = value,
     }));
+    // Keep both groups in the list so they can animate out when the style changes.
+    options.push(WidgetOption::PacePercentage(WidgetToggle {
+        id: "pace-percentage",
+        title: "taskbar-show-pace-percentage",
+        description: "taskbar-show-pace-percentage-description",
+        value: widget.show_pace_percentage,
+        set: |widget, value| widget.show_pace_percentage = value,
+    }));
+    options.push(WidgetOption::PaceOptions {
+        color: WidgetToggle {
+            id: "color-pace",
+            title: "taskbar-color-pace",
+            description: "taskbar-color-pace-description",
+            value: widget.color_pace,
+            set: |widget, value| widget.color_pace = value,
+        },
+        reserve_positive: widget.pace_reserve_positive,
+    });
     if style.has_labels() {
         options.push(WidgetOption::Toggle(WidgetToggle {
             id: "labels",
@@ -497,6 +521,20 @@ impl SettingsWindow {
         rows
     }
 
+    fn widget_option_handler<T: 'static>(
+        cx: &Context<Self>,
+        index: usize,
+        set: fn(&mut TaskbarWidget, T),
+    ) -> kit::Handler<T> {
+        Self::h(cx, move |this, value, _, cx| {
+            this.update_widgets::<Taskbar>(cx, |widgets| {
+                if let Some(widget) = widgets.get_mut(index) {
+                    set(widget, value);
+                }
+            })
+        })
+    }
+
     /// The widget editor: preview, style, provider mark and indicators.
     /// Every choice applies to the taskbar immediately.
     pub(super) fn taskbar_dialog_overlay(
@@ -613,29 +651,65 @@ impl SettingsWindow {
             }
         }
         let options = widget_options(&widget);
-        let widget_id = widget.id.clone();
+        let widget_id = &widget.id;
+        let supports_pace = widget.supports_pace_percentage();
+        let toggle_row = |k: &mut Kit, toggle: WidgetToggle| {
+            kit::toggle_row(
+                k,
+                format!("taskbar-{widget_id}-{}", toggle.id),
+                crate::i18n::tr(toggle.title),
+                Some(crate::i18n::tr(toggle.description).into()),
+                toggle.value,
+                Self::widget_option_handler(cx, index, toggle.set),
+            )
+        };
+
+        let pace_options = |k: &mut Kit, color: WidgetToggle, reserve_positive: bool| {
+            let color = toggle_row(k, color);
+            let sign = kit::dropdown_row(
+                k,
+                &format!("taskbar-{widget_id}-pace-sign"),
+                crate::i18n::tr("taskbar-pace-sign"),
+                None,
+                kit::options(&[
+                    crate::i18n::tr("taskbar-pace-sign-deficit"),
+                    crate::i18n::tr("taskbar-pace-sign-reserve"),
+                ]),
+                usize::from(reserve_positive),
+                false,
+                Self::widget_option_handler(cx, index, |widget, choice| {
+                    widget.pace_reserve_positive = choice == 1;
+                }),
+            );
+            div()
+                .flex()
+                .flex_col()
+                .child(color)
+                .child(div().px(px(kit::ROW_PADDING_X)).child(kit::divider(k)))
+                .child(sign)
+                .into_any_element()
+        };
         body.push(kit::card_of(k, |k| {
             options
                 .into_iter()
-                .map(|option| match option {
-                    WidgetOption::Toggle(toggle) => {
-                        let set = toggle.set;
-                        kit::toggle_row(
-                            k,
-                            format!("taskbar-{widget_id}-{}", toggle.id),
-                            crate::i18n::tr(toggle.title),
-                            Some(crate::i18n::tr(toggle.description).into()),
-                            toggle.value,
-                            Self::h(cx, move |this, value: bool, _, cx| {
-                                this.update_widgets::<Taskbar>(cx, |widgets| {
-                                    if let Some(widget) = widgets.get_mut(index) {
-                                        set(widget, value);
-                                    }
-                                })
-                            }),
-                        )
-                    }
-                    WidgetOption::Reset(reset) => kit::dropdown_row(
+                .filter_map(|option| match option {
+                    WidgetOption::Toggle(toggle) => Some(toggle_row(k, toggle)),
+                    WidgetOption::PacePercentage(toggle) => kit::collapsible(
+                        k,
+                        fx::key(("taskbar-pace-percentage", widget_id)),
+                        supports_pace,
+                        |k| toggle_row(k, toggle),
+                    ),
+                    WidgetOption::PaceOptions {
+                        color,
+                        reserve_positive,
+                    } => kit::collapsible(
+                        k,
+                        fx::key(("taskbar-pace-options", widget_id)),
+                        supports_pace && widget.show_pace_percentage,
+                        |k| pace_options(k, color, reserve_positive),
+                    ),
+                    WidgetOption::Reset(reset) => Some(kit::dropdown_row(
                         k,
                         &format!("taskbar-{widget_id}-reset"),
                         crate::i18n::tr("taskbar-reset-time"),
@@ -647,18 +721,13 @@ impl SettingsWindow {
                         ]),
                         reset.index(),
                         false,
-                        Self::h(cx, move |this, choice: usize, _, cx| {
-                            let reset = TaskbarResetDisplay::ALL
+                        Self::widget_option_handler(cx, index, |widget, choice| {
+                            widget.reset = TaskbarResetDisplay::ALL
                                 .get(choice)
                                 .copied()
                                 .unwrap_or_default();
-                            this.update_widgets::<Taskbar>(cx, |widgets| {
-                                if let Some(widget) = widgets.get_mut(index) {
-                                    widget.reset = reset;
-                                }
-                            })
                         }),
-                    ),
+                    )),
                 })
                 .collect()
         }));

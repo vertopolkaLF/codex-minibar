@@ -239,6 +239,88 @@ mod tests {
     }
 
     #[test]
+    fn pace_percentage_expands_each_text_layout_but_leaves_dials_alone() {
+        let (widgets, limits) = sample();
+        let appearance = model::Appearance {
+            light: false,
+            colored_icons: true,
+            accent: [0, 120, 212],
+        };
+        let mut renderer = render::Renderer::new().unwrap();
+        let metrics = render::Metrics {
+            scale: 1.25,
+            thickness: 48.0,
+            vertical: false,
+        };
+        let mut width = |widget: &TaskbarWidget| {
+            let view = model::resolve(widget, &limits, appearance);
+            renderer.measure(&view, metrics).unwrap()
+        };
+        for mut widget in widgets {
+            // Keep the caption on bars to exceed their minimum width.
+            if widget.style != TaskbarWidgetStyle::Bars {
+                widget.show_labels = false;
+                widget.reset = crate::settings::TaskbarResetDisplay::Off;
+            }
+            for count in [2, 1] {
+                widget.indicators.truncate(count);
+                widget.show_pace_percentage = false;
+                let plain = width(&widget);
+                widget.show_pace_percentage = true;
+                widget.color_pace = false;
+                let uncolored = width(&widget);
+                widget.color_pace = true;
+                let colored = width(&widget);
+
+                if widget.style == TaskbarWidgetStyle::Dials {
+                    assert_eq!(plain, uncolored);
+                    assert_eq!(plain, colored);
+                } else {
+                    assert!(
+                        plain < uncolored && uncolored < colored,
+                        "{:?}, {count} rows",
+                        widget.style
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pace_percentage_shows_without_the_quota_percentage() {
+        let (widgets, limits) = sample();
+        let appearance = model::Appearance {
+            light: false,
+            colored_icons: true,
+            accent: [0, 120, 212],
+        };
+        let mut renderer = render::Renderer::new().unwrap();
+        let metrics = render::Metrics {
+            scale: 1.25,
+            thickness: 48.0,
+            vertical: false,
+        };
+        let mut width = |widget: &TaskbarWidget| {
+            let view = model::resolve(widget, &limits, appearance);
+            renderer.measure(&view, metrics).unwrap()
+        };
+        for mut widget in widgets {
+            widget.show_values = false;
+            widget.show_labels = false;
+            widget.reset = crate::settings::TaskbarResetDisplay::Off;
+            widget.show_pace_percentage = false;
+            let plain = width(&widget);
+            widget.show_pace_percentage = true;
+            let paced = width(&widget);
+            if widget.style == TaskbarWidgetStyle::Dials {
+                assert_eq!(plain, paced);
+            } else {
+                assert!(plain < paced, "{:?}", widget.style);
+            }
+        }
+    }
+
+    #[test]
     fn every_style_lays_out_on_a_vertical_taskbar() {
         let (widgets, limits) = sample();
         let appearance = model::Appearance {
@@ -259,6 +341,7 @@ mod tests {
                     show_labels: show,
                     show_values: show,
                     show_pace: show,
+                    show_pace_percentage: show,
                     ..widget.clone()
                 };
                 let view = model::resolve(&widget, &limits, appearance);

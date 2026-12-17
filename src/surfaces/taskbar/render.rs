@@ -29,7 +29,7 @@ use windows::{
 };
 use windows_numerics::Vector2;
 
-use super::model::{Appearance, Icon, Rgb, Row, WidgetView};
+use super::model::{Appearance, Icon, PacePercentage, Rgb, Row, WidgetView};
 use crate::settings::TaskbarWidgetStyle;
 
 /// Inset of the hover plate from the taskbar's long edges.
@@ -56,6 +56,8 @@ const BAR_THICKNESS: f32 = 3.0;
 const PACE_WIDTH: f32 = 1.5;
 /// How far the pace mark reaches past a bar or ring stroke.
 const PACE_OVERHANG: f32 = 2.5;
+/// Width of the colored separator before a signed pace value, including its gap.
+const PACE_PREFIX: f32 = 5.0;
 /// Padding at both ends of a widget on a vertical taskbar.
 const PAD_VERTICAL: f32 = 6.0;
 const MAX_LABEL_CHARS: usize = 18;
@@ -121,6 +123,10 @@ enum Tone {
     Primary,
     Secondary,
     Tint(Rgb),
+    Pace {
+        marker: Option<PacePercentage>,
+        height: f32,
+    },
 }
 
 enum Prim {
@@ -184,7 +190,7 @@ struct Line {
 type Runs = Vec<(Line, Tone)>;
 
 /// A bar row's label, value and reset time.
-type Cells = (Option<Line>, Option<Line>, Option<Line>);
+type Cells = (Option<Line>, Runs, Option<Line>);
 
 fn runs_width(runs: &Runs) -> f32 {
     runs.iter().map(|(line, _)| line.width).sum::<f32>()
@@ -494,7 +500,7 @@ impl Renderer {
     }
 
     fn pace(view: &WidgetView, row: &Row) -> Option<f32> {
-        row.pace.filter(|_| view.show_pace)
+        row.pace_marker().filter(|_| view.show_pace)
     }
 
     /// Leading provider mark; returns the x where content continues.
@@ -606,6 +612,43 @@ impl Renderer {
         }
     }
 
+    /// Keep the quota tint independent of the pace separator. All text
+    /// layouts measure the same pair, including the right-aligned bars.
+    fn value_runs(
+        &mut self,
+        view: &WidgetView,
+        row: &Row,
+        font: f32,
+        weight: Weight,
+    ) -> windows::core::Result<Runs> {
+        let mut runs = Vec::with_capacity(2);
+        // With the values hidden, the signed pace stands alone. A widget with
+        // no pace to show anywhere keeps the value as its fallback.
+        if view.show_values || !view.shows_pace_text() {
+            runs.push((self.line(&row.value, font, weight)?, Self::value_tone(row)));
+        }
+        if let Some(percentage) = view.pace_percentage(row) {
+            runs.push(self.pace_run(view, percentage, font, weight)?);
+        }
+        Ok(runs)
+    }
+
+    fn pace_run(
+        &mut self,
+        view: &WidgetView,
+        percentage: PacePercentage,
+        font: f32,
+        weight: Weight,
+    ) -> windows::core::Result<(Line, Tone)> {
+        let mut line = self.line(&percentage.label(view.pace_reserve_positive), font, weight)?;
+        let marker = view.color_pace.then_some(percentage);
+        if marker.is_some() {
+            line.width += PACE_PREFIX;
+        }
+        let height = line.height;
+        Ok((line, Tone::Pace { marker, height }))
+    }
+
     /// A row's pieces in reading order, as far as the widget shows them:
     /// `5h 45% 2h 13m`. Text-only designs fall back to the value rather than
     /// say nothing.
@@ -623,12 +666,10 @@ impl Renderer {
                 Tone::Secondary,
             ));
         }
-        if view.show_values || (runs.is_empty() && row.reset.is_none() && !view.style.has_graphic())
+        if view.has_value_text()
+            || (runs.is_empty() && row.reset.is_none() && !view.style.has_graphic())
         {
-            runs.push((
-                self.line(&row.value, font, value_weight)?,
-                Self::value_tone(row),
-            ));
+            runs.extend(self.value_runs(view, row, font, value_weight)?);
         }
         if let Some(reset) = &row.reset {
             runs.push((self.line(reset, font, Weight::Regular)?, Tone::Secondary));
@@ -649,22 +690,24 @@ impl Renderer {
     ) -> windows::core::Result<Vec<Runs>> {
         let label = view.show_labels.then(|| truncate(&row.label));
         let mut caption = Vec::new();
-        let headline = if view.show_values {
+        let headline = if view.has_value_text() {
             caption.extend(label);
             caption.extend(row.reset.clone());
-            Some((self.line(&row.value, font, weight)?, Self::value_tone(row)))
+            self.value_runs(view, row, font, weight)?
         } else if let Some(reset) = &row.reset {
             caption.extend(label);
-            Some((self.line(reset, font, weight)?, Tone::Primary))
+            vec![(self.line(reset, font, weight)?, Tone::Primary)]
         } else if let Some(label) = label {
-            Some((self.line(&label, font, weight)?, Tone::Primary))
+            vec![(self.line(&label, font, weight)?, Tone::Primary)]
         } else if !view.style.has_graphic() {
-            Some((self.line(&row.value, font, weight)?, Self::value_tone(row)))
+            self.value_runs(view, row, font, weight)?
         } else {
-            None
+            Vec::new()
         };
         let mut lines = Vec::with_capacity(2);
-        lines.extend(headline.map(|run| vec![run]));
+        if !headline.is_empty() {
+            lines.push(headline);
+        }
         if !caption.is_empty() {
             lines.push(vec![(
                 self.line(&caption.join(" \u{00b7} "), caption_font, Weight::Regular)?,
@@ -772,19 +815,16 @@ impl Renderer {
             } else {
                 Some(self.line(&caption.join(" \u{00b7} "), font - 1.0, Weight::Regular)?)
             };
-            let value = if view.show_values {
-                Some(self.line(&row.value, font, Weight::Semibold)?)
+            let value = if view.has_value_text() {
+                self.value_runs(view, row, font, Weight::Semibold)?
             } else {
-                None
+                Vec::new()
             };
             let caption_width = caption.as_ref().map_or(0.0, |line| line.width + 12.0);
-            let value_width = value.as_ref().map_or(0.0, |line| line.width);
+            let value_width = runs_width(&value);
             let width = BAR_SINGLE.max(caption_width + value_width);
-            let text_height = caption
-                .iter()
-                .chain(&value)
-                .map(|line| line.height)
-                .fold(0.0, f32::max);
+            let text_height =
+                runs_height(&value).max(caption.as_ref().map_or(0.0, |line| line.height));
             let gap = 5.0;
             let top = (metrics.thickness - text_height - gap - BAR_THICKNESS) / 2.0;
             if let Some(caption) = caption {
@@ -795,14 +835,7 @@ impl Renderer {
                     tone: Tone::Secondary,
                 });
             }
-            if let Some(value) = value {
-                prims.push(Prim::Text {
-                    x: x + width - value.width,
-                    y: top + text_height - value.height,
-                    layout: value.layout,
-                    tone: Self::value_tone(row),
-                });
-            }
+            Self::place_runs(value, x + width - value_width, top, text_height, &mut prims);
             prims.push(Prim::Bar {
                 x,
                 y: top + text_height + gap + BAR_THICKNESS / 2.0,
@@ -826,10 +859,10 @@ impl Renderer {
             } else {
                 None
             };
-            let value = if view.show_values {
-                Some(self.line(&row.value, font, Weight::Semibold)?)
+            let value = if view.has_value_text() {
+                self.value_runs(view, row, font, Weight::Semibold)?
             } else {
-                None
+                Vec::new()
             };
             let reset = match &row.reset {
                 Some(reset) => Some(self.line(reset, font, Weight::Regular)?),
@@ -845,13 +878,20 @@ impl Renderer {
                 .fold(0.0, f32::max)
         };
         let label_width = widest(|cell| cell.0.as_ref());
-        let value_width = widest(|cell| cell.1.as_ref());
+        let value_width = cells
+            .iter()
+            .map(|cell| runs_width(&cell.1))
+            .fold(0.0, f32::max);
         let reset_width = widest(|cell| cell.2.as_ref());
         let pitch = cells
             .iter()
-            .flat_map(|(label, value, reset)| [label, value, reset])
-            .flatten()
-            .map(|line| line.height)
+            .map(|(label, value, reset)| {
+                label
+                    .iter()
+                    .chain(reset)
+                    .map(|line| line.height)
+                    .fold(runs_height(value), f32::max)
+            })
             .fold(0.0, f32::max)
             .min((metrics.inner() - 2.0) / count);
         let top = (metrics.thickness - pitch * count) / 2.0;
@@ -892,14 +932,9 @@ impl Renderer {
                 color: row.color,
                 pace: Self::pace(view, row),
             });
-            if let Some(value) = value {
-                prims.push(Prim::Text {
-                    x: value_x + value_width - value.width,
-                    y: center - value.height / 2.0,
-                    layout: value.layout,
-                    tone: Self::value_tone(row),
-                });
-            }
+            let left = value_x + value_width - runs_width(&value);
+            let height = runs_height(&value);
+            Self::place_runs(value, left, center - height / 2.0, height, &mut prims);
             if let Some(reset) = reset {
                 prims.push(Prim::Text {
                     x: reset_x,
@@ -1170,7 +1205,7 @@ impl Renderer {
             || (matches!(
                 style,
                 TaskbarWidgetStyle::Nested | TaskbarWidgetStyle::Meters
-            ) && (view.show_values || view.row_icons()));
+            ) && (view.has_value_text() || view.row_icons()));
         match style {
             TaskbarWidgetStyle::Rings | TaskbarWidgetStyle::Dials => {
                 let diameter = if style == TaskbarWidgetStyle::Dials {
@@ -1223,7 +1258,7 @@ impl Renderer {
                         });
                     }
                     y += diameter + 3.0;
-                    if view.show_values {
+                    if view.has_value_text() {
                         y += self.centered(view, row, font, middle, room, y, &mut prims)? + 3.0;
                     }
                     y += 3.0;
@@ -1271,7 +1306,7 @@ impl Renderer {
             TaskbarWidgetStyle::Bars => {
                 let width = room;
                 for (index, row) in view.rows.iter().enumerate() {
-                    if view.show_values || view.row_icons() {
+                    if view.has_value_text() || view.row_icons() {
                         y += self.centered(view, row, font, middle, room, y, &mut prims)? + 3.0;
                     }
                     prims.push(Prim::Bar {
@@ -1332,6 +1367,21 @@ impl Renderer {
             0.0
         };
         let room = room - icon_width;
+        // Preserve the original layout when even the bare value and pace
+        // cannot fit together. The pace run always follows its quota, or
+        // stands alone when the values are hidden (a label is dropped instead).
+        if let Some(i) = runs
+            .iter()
+            .position(|(_, tone)| matches!(tone, Tone::Pace { .. }))
+        {
+            let lead = match i.checked_sub(1).map(|prev| &runs[prev]) {
+                Some((line, tone)) if !matches!(tone, Tone::Secondary) => line.width + LABEL_GAP,
+                _ => 0.0,
+            };
+            if lead + runs[i].0.width > room {
+                runs.remove(i);
+            }
+        }
         // Too wide for the taskbar: drop the label, then the reset time.
         if runs.len() > 1 && view.show_labels && runs_width(&runs) > room {
             runs.remove(0);
@@ -1536,7 +1586,7 @@ impl Renderer {
 
     fn tone_color(tone: Tone, appearance: Appearance) -> (Rgb, f32) {
         match tone {
-            Tone::Primary => (appearance.text(), appearance.text_alpha()),
+            Tone::Primary | Tone::Pace { .. } => (appearance.text(), appearance.text_alpha()),
             Tone::Secondary => (appearance.text(), appearance.secondary_alpha()),
             Tone::Tint(rgb) => (rgb, 1.0),
         }
@@ -1566,9 +1616,32 @@ impl Renderer {
     ) {
         let fill_of = |row: usize| progress.get(row).copied().flatten();
         match prim {
-            Prim::Text { layout, x, y, tone } => {
+            Prim::Text {
+                layout,
+                mut x,
+                y,
+                tone,
+            } => {
                 let (rgb, alpha) = Self::tone_color(tone, appearance);
                 unsafe {
+                    if let Tone::Pace {
+                        marker: Some(percentage),
+                        height,
+                    } = tone
+                    {
+                        self.brush
+                            .SetColor(&color(percentage.color(appearance), opacity));
+                        self.target.FillRectangle(
+                            &rect(
+                                metrics.snap(x),
+                                metrics.snap(y + height * 0.2),
+                                metrics.snap(x + 2.5),
+                                metrics.snap(y + height * 0.8),
+                            ),
+                            &self.brush,
+                        );
+                        x += PACE_PREFIX;
+                    }
                     self.brush.SetColor(&color(rgb, alpha * opacity));
                     self.target.DrawTextLayout(
                         Vector2 {
@@ -1836,6 +1909,49 @@ const CARD_PAD: f32 = 14.0;
 const CARD_RADIUS: f32 = 8.0;
 
 impl Renderer {
+    /// The right-aligned quota and the detail lines below its bar.
+    fn card_row_text(
+        &mut self,
+        view: &WidgetView,
+        row: &Row,
+        now: DateTime<Utc>,
+        inner: f32,
+        label_width: f32,
+    ) -> windows::core::Result<(Runs, Vec<Line>)> {
+        let value = self.line(&row.card_value(), 12.0, Weight::Semibold)?;
+        let mut values = vec![(value, Self::value_tone(row))];
+        let mut details = Vec::new();
+
+        if let Some(detail) = row.card_detail(now) {
+            if row.notes.is_empty() {
+                let line = self.line(&detail, 12.0, Weight::Regular)?;
+                return Ok((values, vec![line]));
+            }
+
+            // Prefer the explanation beside the reset. If it would wrap, try
+            // the signed percentage beside the quota before adding a line.
+            if let ([pace], Some(tip)) = (row.notes.as_slice(), row.pace) {
+                let joined = self.line(&format!("{detail} · {pace}"), 12.0, Weight::Regular)?;
+                if joined.width <= inner {
+                    return Ok((values, vec![joined]));
+                }
+
+                let percentage = PacePercentage::from_tip(tip);
+                values.push(self.pace_run(view, percentage, 12.0, Weight::Semibold)?);
+                if label_width + 6.0 + runs_width(&values) <= inner {
+                    let reset = self.wrapped(&detail, 12.0, Weight::Regular, inner)?;
+                    return Ok((values, vec![reset]));
+                }
+                values.pop();
+            }
+            details.push(self.wrapped(&detail, 12.0, Weight::Regular, inner)?);
+        }
+        for note in row.notes.iter().filter(|note| !note.is_empty()) {
+            details.push(self.wrapped(note, 12.0, Weight::Regular, inner)?);
+        }
+        Ok((values, details))
+    }
+
     /// Hover card content, laid out from the card's top-left corner: one
     /// section per provider with every quota and today's usage. A bar's `row`
     /// indexes the card's rows flattened across sections.
@@ -1913,29 +2029,25 @@ impl Renderer {
                     y += 12.0;
                 }
                 let label = self.line(&row.full_label, 12.0, Weight::Regular)?;
-                let value_text = if row.progress.is_some() {
-                    let key = match row.limit_value {
-                        crate::settings::LimitValue::Remaining => "taskbar-card-left",
-                        crate::settings::LimitValue::Used => "taskbar-card-used",
-                    };
-                    crate::i18n::format(key, &[("value", row.value.clone())])
-                } else {
-                    row.value.clone()
-                };
-                let value = self.line(&value_text, 12.0, Weight::Semibold)?;
-                let line_height = label.height.max(value.height);
+                let (values, details) = self.card_row_text(view, row, now, inner, label.width)?;
+                let line_height = label.height.max(runs_height(&values));
                 prims.push(Prim::Text {
                     layout: label.layout,
                     x: CARD_PAD,
                     y,
                     tone: Tone::Primary,
                 });
-                prims.push(Prim::Text {
-                    x: CARD_PAD + inner - value.width,
-                    y,
-                    layout: value.layout,
-                    tone: Self::value_tone(row),
-                });
+                // Keep the quota top-aligned with the label even if their fonts differ.
+                let mut x = CARD_PAD + inner - runs_width(&values);
+                for (value, tone) in values {
+                    prims.push(Prim::Text {
+                        x,
+                        y,
+                        layout: value.layout,
+                        tone,
+                    });
+                    x += value.width + LABEL_GAP;
+                }
                 y += line_height + 6.0;
                 let count = row.segments.len().max(1);
                 let gap = 4.0_f32.min(inner / (2. * count as f32));
@@ -1947,37 +2059,12 @@ impl Renderer {
                         width,
                         row: bar,
                         color: row.segments.get(i).map_or(row.color, |s| s.1),
-                        pace: row.pace,
+                        pace: row.pace_marker(),
                     });
                     bar += 1;
                 }
                 y += BAR_THICKNESS + 6.0;
-                // A combined quota explains itself (accounts with quota, the
-                // next one back) where others write their reset time.
-                let details = if row.notes.is_empty() {
-                    let detail = match row.resets_at.filter(|reset| *reset > now) {
-                        Some(reset) if row.progress.is_some() => crate::i18n::format(
-                            "taskbar-card-resets",
-                            &[
-                                ("time", crate::format::countdown(reset, now)),
-                                ("clock", crate::format::reset_clock(reset)),
-                            ],
-                        ),
-                        _ if row.progress.is_none() => {
-                            crate::i18n::tr("taskbar-card-no-data").to_owned()
-                        }
-                        _ => String::new(),
-                    };
-                    vec![detail]
-                } else {
-                    row.notes.clone()
-                };
-                for detail in details.iter().filter(|detail| !detail.is_empty()) {
-                    let detail = if row.notes.is_empty() {
-                        self.line(detail, 12.0, Weight::Regular)?
-                    } else {
-                        self.wrapped(detail, 12.0, Weight::Regular, inner)?
-                    };
+                for detail in details {
                     let height = detail.height;
                     prims.push(Prim::Text {
                         layout: detail.layout,
@@ -2297,6 +2384,47 @@ mod tests {
         settings::TaskbarWidget,
         surfaces::taskbar::model::resolve,
     };
+
+    #[test]
+    fn narrow_vertical_row_keeps_its_label_if_pace_cannot_fit() {
+        let mut renderer = Renderer::new().unwrap();
+        let widget = TaskbarWidget::for_provider(ProviderId::primary(ProviderKind::Codex));
+        let appearance = Appearance {
+            light: false,
+            colored_icons: true,
+            accent: [0, 120, 212],
+        };
+        let mut view = resolve(&widget, &ProviderLimits::default(), appearance);
+        view.show_labels = true;
+        let mut row = view.rows[0].clone();
+        row.label = "5h".into();
+        row.reset = None;
+        row.value = "72%".into();
+        row.progress = Some(0.72);
+        row.tinted = false;
+        row.pace = Some(crate::quota::limits::PaceTip {
+            percent: 95.0,
+            delta_percent: 23.0,
+        });
+        // Give the row just enough room for its original label and value.
+        let plain = renderer
+            .row_runs(&view, &row, 12.0, Weight::Semibold)
+            .unwrap();
+        let room = runs_width(&plain) + 0.5;
+        view.show_pace_percentage = true;
+        let mut prims = Vec::new();
+        renderer
+            .centered(&view, &row, 12.0, room / 2.0, room, 0.0, &mut prims)
+            .unwrap();
+        assert_eq!(prims.len(), 2);
+        assert!(matches!(
+            prims[0],
+            Prim::Text {
+                tone: Tone::Secondary,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn mixed_widget_marks_follow_rows_in_every_layout() {

@@ -1804,6 +1804,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskbarWidget {
     #[serde(default = "new_taskbar_widget_id")]
@@ -1829,6 +1833,15 @@ pub struct TaskbarWidget {
     /// Marks where an even burn would be on rings, bars and meters.
     #[serde(default = "default_true")]
     pub show_pace: bool,
+    /// Shows the signed deviation from an even burn beside the quota.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_pace_percentage: bool,
+    /// Draw a status-colored separator before the signed pace percentage.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub color_pace: bool,
+    /// Use a plus sign for reserve instead of deficit. Only affects the text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pace_reserve_positive: bool,
     /// Combines every enabled account of the first indicator's provider:
     /// each quota shows the average left and how many accounts have some.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1858,6 +1871,9 @@ impl TaskbarWidget {
             show_values: true,
             reset: TaskbarResetDisplay::Countdown,
             show_pace: true,
+            show_pace_percentage: false,
+            color_pace: true,
+            pace_reserve_positive: false,
             all_accounts: false,
             account_group: None,
         }
@@ -1923,6 +1939,18 @@ impl TaskbarWidget {
         } else {
             true
         }
+    }
+
+    /// Dials have no space beside the value and combined accounts reset separately.
+    pub(crate) fn supports_pace_percentage(&self) -> bool {
+        self.style != TaskbarWidgetStyle::Dials
+            && !self.combines_accounts()
+            && self
+                .indicators
+                .iter()
+                .take(self.style.max_indicators())
+                .filter_map(TrayIndicator::provider)
+                .any(|provider| provider.kind() != ProviderKind::OpenCodeGo)
     }
 
     /// The instance a click opens: the first indicator's.
