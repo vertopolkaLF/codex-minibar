@@ -25,6 +25,7 @@ use crate::{
 };
 
 pub(crate) mod formatting;
+pub(crate) mod home_gallery;
 pub(crate) mod model;
 mod navigation;
 mod state;
@@ -45,6 +46,7 @@ use navigation::*;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PendingPopupView {
+    Accounts(ProviderId),
     Home,
     Provider(ProviderId),
     /// Home when it shows the instance, otherwise the tab that does.
@@ -71,6 +73,8 @@ pub(crate) enum PopupCommand {
     SelectNearest(ProviderId),
     /// Enter Home edit mode, opening Home.
     StartHomeEditing,
+    /// Exit Home edit mode and close the widget gallery.
+    StopHomeEditing,
     AppearanceChanged,
     Reposition,
     /// Persist a completed native move, then rebuild the host for its new DPI.
@@ -156,6 +160,7 @@ pub(crate) fn request_view(view: PendingPopupView) {
     if popup::is_open() {
         // An open popup switches pages right away, with its usual slide.
         send_command(match view {
+            PendingPopupView::Accounts(id) => PopupCommand::SelectView(PopupView::Accounts(id)),
             PendingPopupView::Home => PopupCommand::SelectView(PopupView::Home),
             PendingPopupView::Provider(provider) => {
                 PopupCommand::SelectView(PopupView::Provider(provider))

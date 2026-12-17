@@ -2256,3 +2256,33 @@ automatic-activation-pool = Activación automática · { $pool }
 quota-history = Historial de límites
 quota-history-summary = Uso medio { $average }% · Límite alcanzado en { $hits } de { $total } períodos
 quota-history-summary-left = Saldo medio restante { $average }% · Límite alcanzado en { $hits } de { $total } períodos
+
+taskbar-hover = Widget
+taskbar-hover-description = Elige las tarjetas de Inicio, de la pestaña del proveedor y de la vista previa al pasar el cursor sobre el widget de la barra de tareas.
+
+account-group = Grupo de cuentas
+group-overview = Resumen
+account-group-hint = Suma los límites de las cuentas seleccionadas de este proveedor.
+create-account-group = Crear grupo
+account-group-required = Escribe un nombre de grupo y selecciona al menos una cuenta disponible.
+account-group-exists = Este proveedor ya tiene un grupo con ese nombre.
+disband-account-group = Disolver grupo
+disband-account-group-confirm = Se eliminará el grupo «{$name}». Las {$count} cuentas seguirán disponibles por separado, conservando su configuración e historial de uso. Los widgets vinculados a este grupo se desactivarán.
+account-group-disbanded = Grupo «{$name}» disuelto
+account-group-shared = Compartido (predeterminado)
+account-group-standalone = Independiente
+show-group-on-home = Mostrar resumen del grupo en Inicio
+show-group-on-home-hint = Muestra los límites combinados de todas las cuentas de este grupo en la pestaña Inicio.
+show-account-individually-on-home = Mostrar esta cuenta por separado en Inicio
+show-account-individually-on-home-hint = Añade una tarjeta individual para esta cuenta en Inicio junto al resumen del grupo o en su lugar.
+
+home-widgets = Widgets de Inicio
+home-widgets-hint = Arrastra widgets a Inicio para añadirlos o arrástralos de vuelta aquí para quitarlos.
+home-widgets-hint-wayland = Haz clic en un widget para añadirlo a Inicio, o haz clic en × en Inicio para quitarlo.
+home-widget-added = Añadido
+home-widget-remove = Quitar de Inicio
+home-widget-drop-to-add = Suelta aquí para añadir a Inicio
+home-widget-drop-to-remove = Suelta aquí para quitar de Inicio
+home-widget-sample = Muestra
+home-empty-title = Inicio está vacío
+home-empty-hint = Edita Inicio para añadir widgets de tus proveedores habilitados.

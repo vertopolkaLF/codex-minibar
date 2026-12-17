@@ -383,7 +383,7 @@ pub(crate) struct PopupRoot {
     pub(super) keys: super::keys::KeyAdmin,
     /// Settings-window controls (dropdowns) reused by popup forms.
     pub(super) kit: crate::ui::gui::kit::Kit,
-    kit_fonts: crate::ui::gui::theme::Fonts,
+    pub(super) kit_fonts: crate::ui::gui::theme::Fonts,
     pub(super) tab_scroll: f32,
     pub(super) snapshots: HashMap<SnapshotSlot, SnapshotCache>,
     pub(super) usage_filtered: Option<super::usage::UsageFilterCache>,
@@ -407,6 +407,8 @@ pub(crate) struct PopupRoot {
     context_menu_provider: Option<ProviderId>,
     pub(super) widget_drag: Option<HomeWidgetId>,
     pub(super) widget_drop: Option<(HomeWidgetId, Option<usize>)>,
+    pub(super) gallery_drag_over: Option<super::home::GalleryDropHover>,
+    pub(super) brick_drag: Option<(ProviderId, String)>,
     pub(super) tab_drag: Option<PopupView>,
     pub(super) tab_drop: Option<PopupView>,
     pub(super) refresh_started: Option<Instant>,
@@ -414,8 +416,10 @@ pub(crate) struct PopupRoot {
     pub(super) profile_fade_started: Option<Instant>,
     profile_height: f32,
     profile_scroll: gpui::ScrollHandle,
-    profile_members: Vec<ProviderId>,
-    profile_selected: Option<ProviderId>,
+    pub(super) account_selection: HashMap<ProviderId, ProviderId>,
+    pub(super) expanded_quotas: HashSet<String>,
+    profile_members: Vec<Option<ProviderId>>,
+    profile_selected: Option<Option<ProviderId>>,
     /// Account bars per page, kept while they collapse after clearing.
     pub(super) account_bars: HashMap<(PopupView, ProviderId), AccountBar>,
     /// Body items that grow in and out, with how present each one is.
@@ -466,6 +470,7 @@ impl PopupRoot {
                     && !this.ui.settings.popup_floating
                     && !crate::ui::popup::is_pinned()
                     && !crate::ui::settings_window::is_open()
+                    && !super::gallery::is_open()
                 {
                     crate::ui::popup::dismiss_on_focus_loss();
                 }
@@ -475,7 +480,13 @@ impl PopupRoot {
                     && crate::ui::popup::is_visible()
                     && !crate::ui::popup::is_pinned()
                 {
-                    crate::ui::popup::hide();
+                    if super::gallery::is_open() {
+                        crate::ui::popup_window::send_command(
+                            crate::ui::popup_window::PopupCommand::StopHomeEditing,
+                        );
+                    } else {
+                        crate::ui::popup::hide();
+                    }
                 }
             });
             self._subscriptions.extend([activation, escape]);
@@ -561,6 +572,8 @@ impl PopupRoot {
             context_menu_provider: None,
             widget_drag: None,
             widget_drop: None,
+            gallery_drag_over: None,
+            brick_drag: None,
             tab_drag: None,
             tab_drop: None,
             refresh_started: None,
@@ -568,6 +581,8 @@ impl PopupRoot {
             profile_fade_started: None,
             profile_height: 0.0,
             profile_scroll: gpui::ScrollHandle::new(),
+            account_selection: HashMap::new(),
+            expanded_quotas: HashSet::new(),
             profile_members: Vec::new(),
             profile_selected: None,
             account_bars: HashMap::new(),
@@ -635,6 +650,9 @@ impl PopupRoot {
             self.refresh_started = None;
         }
         self.sync_pager_with_settings();
+        if super::gallery::is_open() {
+            super::gallery::refresh(cx);
+        }
         if self.host.visible() {
             cx.notify();
         }
@@ -676,9 +694,8 @@ impl PopupRoot {
         self.palette = palette;
     }
 
-    /// The popup's design for another surface (the notification host) with
-    /// its own system appearance, on an opaque background.
-    #[cfg(windows)]
+    /// The popup's design for another surface (the notification host or widget
+    /// gallery) with its own system appearance, on an opaque background.
     pub(super) fn palette_for(&self, system_dark: bool) -> Palette {
         Palette::from_settings(
             &self.ui.settings,
@@ -707,6 +724,9 @@ impl PopupRoot {
 
     pub(crate) fn appearance_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_palette(window);
+        if super::gallery::is_open() {
+            super::gallery::refresh(cx);
+        }
         cx.notify();
     }
 
@@ -714,10 +734,17 @@ impl PopupRoot {
     /// that instance selected in the switcher.
     pub(crate) fn select_view(&mut self, view: PopupView, cx: &mut Context<Self>) {
         let view = match view {
+            PopupView::Accounts(anchor) => {
+                self.account_selection.remove(&anchor);
+                view
+            }
             PopupView::Provider(provider) => {
                 let Some(tab) = model::tab_for_provider(&self.ui, provider) else {
                     return;
                 };
+                if let PopupView::Accounts(anchor) = tab {
+                    self.account_selection.insert(anchor, provider);
+                }
                 if let PopupView::Group(driver) = tab {
                     self.select_group_member(driver, provider, cx);
                 }
@@ -734,6 +761,9 @@ impl PopupRoot {
     /// to it.
     fn provider_view(&mut self, provider: ProviderId, cx: &mut Context<Self>) -> Option<PopupView> {
         let tab = model::tab_for_provider(&self.ui, provider)?;
+        if let PopupView::Accounts(anchor) = tab {
+            self.account_selection.insert(anchor, provider);
+        }
         if let PopupView::Group(driver) = tab {
             self.select_group_member(driver, provider, cx);
         }
@@ -793,12 +823,21 @@ impl PopupRoot {
         }
     }
 
-    /// Home edit mode reveals the widget grips; entering it opens Home.
+    /// Home edit mode reveals the widget grips and opens the widget gallery;
+    /// entering it opens Home.
     pub(crate) fn set_home_editing(&mut self, editing: bool, cx: &mut Context<Self>) {
         if editing {
             self.navigate(PopupView::Home, cx);
+            self.home_editing = true;
+            super::gallery::open(cx.entity(), cx);
+        } else {
+            self.home_editing = false;
+            self.widget_drag = None;
+            self.widget_drop = None;
+            self.gallery_drag_over = None;
+            self.brick_drag = None;
+            super::gallery::close(cx);
         }
-        self.home_editing = editing;
         cx.notify();
     }
 
@@ -889,8 +928,8 @@ impl PopupRoot {
     }
 
     pub(super) fn navigate(&mut self, view: PopupView, cx: &mut Context<Self>) {
-        if view != PopupView::Home {
-            self.home_editing = false;
+        if view != PopupView::Home && self.home_editing {
+            self.set_home_editing(false, cx);
         }
         let before = self.pager.animation_id;
         self.pager = reduce_pager(self.pager.clone(), PagerAction::Select(view));
@@ -1022,6 +1061,10 @@ impl PopupRoot {
     fn open_requested_view(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = take_popup_view_request() {
             let view = match view {
+                PendingPopupView::Accounts(id) => {
+                    self.account_selection.remove(&id);
+                    Some(PopupView::Accounts(id))
+                }
                 PendingPopupView::Home => Some(PopupView::Home),
                 PendingPopupView::Provider(provider) => self.provider_view(provider, cx),
                 PendingPopupView::Nearest(provider) => self.nearest_view(provider, cx),
@@ -1176,6 +1219,14 @@ impl PopupRoot {
     }
 
     pub(crate) fn begin_hide(&mut self, cx: &mut Context<Self>) {
+        if self.home_editing || super::gallery::is_open() {
+            self.home_editing = false;
+            self.widget_drag = None;
+            self.widget_drop = None;
+            self.gallery_drag_over = None;
+            self.brick_drag = None;
+            super::gallery::close(cx);
+        }
         self.host.resizing_height = false;
         self.host.reopen_after_hide = false;
         #[cfg(windows)]
@@ -1214,8 +1265,14 @@ impl PopupRoot {
         self.kit.menus.close_silently();
         self.hover.clear();
         self.tip = None;
+        if self.home_editing || super::gallery::is_open() {
+            super::gallery::close(cx);
+        }
         self.home_editing = false;
         self.widget_drag = None;
+        self.widget_drop = None;
+        self.gallery_drag_over = None;
+        self.brick_drag = None;
         self.tab_drag = None;
         // Keep only interaction choices, tiny page measurements and the last
         // committed usage snapshots while hidden. The snapshots are small and
@@ -1476,6 +1533,8 @@ impl PopupRoot {
         self.pager.outgoing.is_none()
             && self.profile_fade_started.is_none()
             && self.widget_drag.is_none()
+            && self.brick_drag.is_none()
+            && self.gallery_drag_over.is_none()
             && self.widget_bounds.borrow().widgets.keys().all(|widget| {
                 self.fx
                     .is_at_target(fx::key(("widget-dim", widget.id())), 0.0)
@@ -1523,10 +1582,14 @@ impl PopupRoot {
         crate::ui::popup::bottom_bar_size().footer_height_dip() as f32
     }
 
-    /// The instance switcher shows on a grouped tab in switcher mode.
+    /// The instance switcher shows on a grouped tab in switcher mode, or on a
+    /// named account group tab (Overview + each member).
     pub(super) fn show_profile_strip(&self) -> bool {
-        matches!(self.pager.current, PopupView::Group(_))
-            && self.ui.settings.popup_tab_mode == PopupTabMode::GroupedSwitcher
+        match self.pager.current {
+            PopupView::Group(_) => self.ui.settings.popup_tab_mode == PopupTabMode::GroupedSwitcher,
+            PopupView::Accounts(_) => true,
+            _ => false,
+        }
     }
 
     pub(super) fn chrome_height(&self) -> f32 {
@@ -1534,15 +1597,18 @@ impl PopupRoot {
     }
 
     fn target_profile_strip_height(&self) -> f32 {
-        let PopupView::Group(driver) = self.pager.current else {
-            return 0.0;
-        };
         if !self.show_profile_strip() {
             return 0.0;
         }
+        let count = match self.pager.current {
+            PopupView::Group(driver) => self.ui.enabled_instances_of(driver).len(),
+            PopupView::Accounts(anchor) => {
+                1 + tab_members(&self.ui.settings.instances, PopupView::Accounts(anchor)).len()
+            }
+            _ => return 0.0,
+        };
         // Keep the account page usable; large grids scroll within the strip.
-        profile_grid_height(self.ui.enabled_instances_of(driver).len())
-            .min((self.host.max_height() * 0.5).max(profile_grid_height(1)))
+        profile_grid_height(count).min((self.host.max_height() * 0.5).max(profile_grid_height(1)))
     }
 
     fn target_height(&self, view: PopupView) -> f32 {
@@ -2081,6 +2147,9 @@ impl PopupRoot {
         let ui = Rc::make_mut(&mut self.ui);
         let before = ui.edit_settings(edit);
         crate::settings::runtime::apply_presentation_changes(&before, &ui.settings);
+        if super::gallery::is_open() {
+            super::gallery::refresh(cx);
+        }
         cx.notify();
     }
 
@@ -2210,12 +2279,26 @@ impl Render for PopupRoot {
                 ..self.kit_fonts.clone()
             },
         );
+        super::drag_bridge::register_popup_frame(window);
         self.kit.begin_frame(kit_theme, window);
         if !cx.has_active_drag() {
+            let had_drag = self.widget_drag.is_some()
+                || self.brick_drag.is_some()
+                || self.gallery_drag_over.is_some()
+                || super::drag_bridge::is_over_gallery()
+                || super::drag_bridge::is_over_popup();
             self.widget_drag = None;
             self.widget_drop = None;
+            self.brick_drag = None;
+            self.gallery_drag_over = None;
             self.tab_drag = None;
             self.tab_drop = None;
+            if had_drag {
+                super::drag_bridge::reset_hover();
+                if super::gallery::is_open() {
+                    super::gallery::set_remove_hover(None, cx);
+                }
+            }
         }
         // Complete or advance page transitions.
         if self.pager.outgoing.is_some() {
@@ -2240,6 +2323,11 @@ impl Render for PopupRoot {
         // Switcher changes with a different card layout fade the page in so
         // the remeasured height is not seen as cards jumping.
         let profile_layout = match self.pager.current {
+            PopupView::Accounts(anchor) => format!(
+                "{}:{:?}",
+                anchor.id(),
+                self.page_provider(self.pager.current)
+            ),
             PopupView::Group(driver) if self.show_profile_strip() => {
                 model::selected_group_member(&ui, driver).map_or_else(String::new, |member| {
                     format!(
@@ -2517,6 +2605,45 @@ impl Render for PopupRoot {
             .map(|tip| gpui::deferred(tip).with_priority(usize::MAX));
 
         let context_menu = self.render_context_menu(cx);
+        let drag_pill = self.gallery_drag_over.as_ref().map(|hover| {
+            let max_x = (self.capsule_origin.x + px((capsule_w - 172.0).max(8.0)))
+                .max(self.capsule_origin.x + px(8.0));
+            let max_y = (self.capsule_origin.y + px((capsule_h - 38.0).max(8.0)))
+                .max(self.capsule_origin.y + px(8.0));
+            let x = (hover.position.x + px(12.0))
+                .max(self.capsule_origin.x + px(8.0))
+                .min(max_x);
+            let y = (hover.position.y + px(12.0))
+                .max(self.capsule_origin.y + px(8.0))
+                .min(max_y);
+            gpui::deferred(
+                div()
+                    .absolute()
+                    .left(x)
+                    .top(y)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(palette.solid_background.opacity(0.95))
+                    .border_1()
+                    .border_color(palette.accent.opacity(0.7))
+                    .shadow_md()
+                    .child(crate::ui::gui::mark::icon(
+                        "fluent-add",
+                        12.0,
+                        palette.accent_text,
+                    ))
+                    .child(components::body_strong(
+                        hover.label.clone(),
+                        palette.text_primary,
+                    )),
+            )
+            .with_priority(usize::MAX)
+        });
 
         if self.host.phase == Phase::Prewarm {
             self.host.prewarm_frames = self.host.prewarm_frames.saturating_add(1);
@@ -2538,6 +2665,80 @@ impl Render for PopupRoot {
             .text_color(palette.text_primary)
             .text_size(px(14.0))
             .line_height(px(20.0))
+            .on_drag_move::<super::home::WidgetDrag>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<super::home::WidgetDrag>, window, cx| {
+                    let over = super::drag_bridge::hit_test_gallery(window, event.event.position);
+                    super::drag_bridge::set_over_gallery(over);
+                    let label = over.then(|| event.drag(cx).label.clone());
+                    super::gallery::set_remove_hover(label, cx);
+                    if over && this.widget_drop.take().is_some() {
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drag_move::<super::home::BrickDrag>(cx.listener(
+                |_, event: &gpui::DragMoveEvent<super::home::BrickDrag>, window, cx| {
+                    let over = super::drag_bridge::hit_test_gallery(window, event.event.position);
+                    super::drag_bridge::set_over_gallery(over);
+                    let label = over.then(|| event.drag(cx).label.clone());
+                    super::gallery::set_remove_hover(label, cx);
+                },
+            ))
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                    if this.widget_drag.is_none() && this.brick_drag.is_none() {
+                        return;
+                    }
+                    let over = super::drag_bridge::hit_test_gallery(window, event.position);
+                    super::drag_bridge::set_over_gallery(false);
+                    if super::gallery::is_open() {
+                        super::gallery::set_remove_hover(None, cx);
+                    }
+                    if over {
+                        if let Some(widget) = this.widget_drag.take() {
+                            this.widget_drop = None;
+                            this.remove_home_section(widget, cx);
+                            cx.stop_active_drag(window);
+                        } else if let Some((provider, brick_id)) = this.brick_drag.take() {
+                            this.remove_home_brick(provider, brick_id, cx);
+                            cx.stop_active_drag(window);
+                        }
+                    } else {
+                        this.widget_drag = None;
+                        this.widget_drop = None;
+                        this.brick_drag = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .capture_any_mouse_up(cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                if event.button != gpui::MouseButton::Left
+                    || (this.widget_drag.is_none() && this.brick_drag.is_none())
+                {
+                    return;
+                }
+                let over = super::drag_bridge::hit_test_gallery(window, event.position);
+                super::drag_bridge::set_over_gallery(false);
+                if super::gallery::is_open() {
+                    super::gallery::set_remove_hover(None, cx);
+                }
+                if over {
+                    if let Some(widget) = this.widget_drag.take() {
+                        this.widget_drop = None;
+                        this.remove_home_section(widget, cx);
+                        cx.stop_active_drag(window);
+                    } else if let Some((provider, brick_id)) = this.brick_drag.take() {
+                        this.remove_home_brick(provider, brick_id, cx);
+                        cx.stop_active_drag(window);
+                    }
+                } else {
+                    this.widget_drag = None;
+                    this.widget_drop = None;
+                    this.brick_drag = None;
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, _| {
@@ -2547,6 +2748,7 @@ impl Render for PopupRoot {
             .child(capsule)
             .children(chrome)
             .children(context_menu)
+            .children(drag_pill)
             .children(tip)
     }
 }
@@ -2834,6 +3036,11 @@ impl PopupRoot {
     /// switcher's selection on a grouped tab. Stacked groups have none.
     pub(super) fn page_provider(&self, view: PopupView) -> Option<ProviderId> {
         match view {
+            PopupView::Accounts(anchor) => self
+                .account_selection
+                .get(&anchor)
+                .copied()
+                .filter(|id| tab_members(&self.ui.settings.instances, view).contains(id)),
             PopupView::Provider(provider) => Some(provider),
             PopupView::Group(driver)
                 if self.ui.settings.popup_tab_mode == PopupTabMode::GroupedSwitcher =>
@@ -3000,6 +3207,20 @@ impl PopupRoot {
         let forced_resets = Rc::clone(&self.forced_resets);
         let provider_statuses = Rc::clone(&self.provider_statuses);
         let mut sections = Vec::with_capacity(members.len());
+        if let PopupView::Accounts(anchor) = view
+            && self.page_provider(view).is_none()
+        {
+            sections.push(self.group_overview(
+                anchor,
+                None,
+                true,
+                false,
+                PopupSurface::ProviderTab,
+                window,
+                cx,
+            ));
+            return sections;
+        }
         for (index, provider) in members.into_iter().enumerate() {
             // A stacked page has no page-wide bar for one instance; each
             // section's heading carries its own error marker.
@@ -3061,13 +3282,49 @@ impl PopupRoot {
         }
     }
 
-    /// Instance switcher pinned above the footer for a grouped tab.
+    /// Instance switcher pinned beside the footer for a grouped or named-group tab.
     fn render_profile_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let PopupView::Group(driver) = self.pager.current else {
-            return div();
+        let (scope, members, selected_id, on_select): (
+            String,
+            Vec<Option<ProviderId>>,
+            Option<Option<ProviderId>>,
+            super::controls::ProfileSelectHandler,
+        ) = match self.pager.current {
+            PopupView::Group(driver) => (
+                driver.id().to_owned(),
+                self.ui
+                    .enabled_instances_of(driver)
+                    .into_iter()
+                    .map(Some)
+                    .collect(),
+                model::selected_group_member(&self.ui, driver).map(Some),
+                Rc::new(move |this: &mut Self, choice, cx| {
+                    if let Some(member) = choice {
+                        this.select_group_member(driver, member, cx);
+                    }
+                }),
+            ),
+            PopupView::Accounts(anchor) => {
+                let view = PopupView::Accounts(anchor);
+                let accounts = tab_members(&self.ui.settings.instances, view);
+                (
+                    view.key(),
+                    std::iter::once(None)
+                        .chain(accounts.into_iter().map(Some))
+                        .collect(),
+                    Some(self.page_provider(view)),
+                    Rc::new(move |this: &mut Self, choice, cx| {
+                        if let Some(member) = choice {
+                            this.account_selection.insert(anchor, member);
+                        } else {
+                            this.account_selection.remove(&anchor);
+                        }
+                        cx.notify();
+                    }),
+                )
+            }
+            _ => return div(),
         };
-        let members = self.ui.enabled_instances_of(driver);
-        let selected_id = model::selected_group_member(&self.ui, driver);
         let membership_changed = self.profile_members != members;
         if membership_changed {
             self.profile_members = members.clone();
@@ -3094,10 +3351,19 @@ impl PopupRoot {
         for (row, selected) in profile_rows(&members, selected_id) {
             let key = fx::key((
                 "profiles",
-                driver.id(),
-                row.iter().map(|member| member.id()).collect::<Vec<_>>(),
+                scope.as_str(),
+                row.iter()
+                    .map(|member| member.map(|id| id.id()))
+                    .collect::<Vec<_>>(),
             ));
-            grid = grid.child(self.profile_row_control(key, row, selected, driver, window, cx));
+            grid = grid.child(self.profile_row_control(
+                key,
+                row,
+                selected,
+                Rc::clone(&on_select),
+                window,
+                cx,
+            ));
         }
         // The tight edge faces the footer, above or below the strip.
         let (pad_top, pad_bottom) = if self.host.placement.top {

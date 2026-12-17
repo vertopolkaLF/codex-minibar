@@ -241,6 +241,31 @@ impl PopupRoot {
                     has_error: ui.has_provider_error(provider),
                     selected: current == view,
                 },
+                PopupView::Accounts(anchor) => TabSpec {
+                    id: format!("accounts-{}", anchor.id()),
+                    icon: crate::providers::registry::icon(anchor.kind()),
+                    driver: Some(anchor.kind()),
+                    badge: ui
+                        .settings
+                        .instance(anchor)
+                        .and_then(|i| i.group_name())
+                        .map(|name| crate::providers::instances::Badge {
+                            text: crate::providers::instances::badge_text("", name),
+                            color: crate::providers::instances::BadgeColor::Auto,
+                        }),
+                    tip: model::home_widget_label(
+                        &ui,
+                        &crate::settings::HomeWidgetId::group(
+                            anchor.kind(),
+                            ui.settings.instance(anchor).and_then(|i| i.group_name()),
+                        ),
+                    ),
+                    view,
+                    has_error: tab_members(&ui.settings.instances, view)
+                        .into_iter()
+                        .any(|id| ui.has_provider_error(id)),
+                    selected: current == view,
+                },
                 PopupView::Group(driver) => TabSpec {
                     id: format!("group-{}", driver.id()),
                     icon: crate::providers::registry::icon(driver),

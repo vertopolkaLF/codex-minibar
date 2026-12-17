@@ -374,7 +374,7 @@ impl SurfaceRect {
     }
 }
 
-fn surface_rect() -> SurfaceRect {
+pub(crate) fn surface_rect() -> SurfaceRect {
     SurfaceRect {
         left: SURFACE_LEFT.load(Ordering::SeqCst),
         top: SURFACE_TOP.load(Ordering::SeqCst),

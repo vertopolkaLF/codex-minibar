@@ -1401,7 +1401,10 @@ fn every_enabled_instance_combination_has_matching_tabs() {
             // Every enabled instance is shown by exactly one tab, and the
             // tab points at that instance's own snapshot.
             for provider in &enabled {
-                let showing = tabs.iter().filter(|tab| tab.shows(*provider)).count();
+                let showing = tabs
+                    .iter()
+                    .filter(|tab| tab_members(&ui.settings.instances, **tab).contains(provider))
+                    .count();
                 assert_eq!(showing, 1, "mask={mask} {mode:?} {provider:?}");
                 let tab = tab_for_provider(&ui, *provider).unwrap();
                 assert!(tab_members(&ui.settings.instances, tab).contains(provider));
@@ -1420,12 +1423,19 @@ fn every_enabled_instance_combination_has_matching_tabs() {
                         }
                     }
                     PopupView::Group(driver) => {
-                        assert!(mode.is_grouped());
+                        assert_eq!(mode, PopupTabMode::GroupedStacked);
                         assert!(ui.enabled_instances_of(*driver).len() > 1);
                         assert_eq!(
                             tab_members(&ui.settings.instances, *tab),
                             ui.enabled_instances_of(*driver)
                         );
+                    }
+                    PopupView::Accounts(anchor) => {
+                        assert_eq!(mode, PopupTabMode::GroupedSwitcher);
+                        let members = tab_members(&ui.settings.instances, *tab);
+                        assert!(members.len() > 1);
+                        assert_eq!(members[0], *anchor);
+                        assert_eq!(members, ui.enabled_instances_of(anchor.kind()));
                     }
                     PopupView::Home | PopupView::Usage => panic!("not a provider tab"),
                 }
@@ -1439,7 +1449,10 @@ fn every_enabled_instance_combination_has_matching_tabs() {
                         .collect::<Vec<_>>()
                 );
             }
-            assert_eq!(show_provider_tabs(&ui), tabs.len() > 1);
+            assert_eq!(
+                show_provider_tabs(&ui),
+                tabs.len() > 1 || matches!(tabs.first(), Some(PopupView::Accounts(_)))
+            );
             // Tabs keep the shared instance order.
             assert!(
                 tabs.windows(2)
@@ -1447,6 +1460,98 @@ fn every_enabled_instance_combination_has_matching_tabs() {
             );
         }
     }
+}
+
+#[test]
+fn named_accounts_exclude_work_and_keep_separate_driver_scopes() {
+    let mut settings = instance_fixture();
+    for instance in &mut settings.instances {
+        instance.enabled = matches!(instance.driver, ProviderKind::Codex | ProviderKind::Claude);
+        if instance.enabled && instance.id != "claude-work" {
+            instance.account_group = "Personal".into();
+        }
+    }
+    let work = ProviderId::new(ProviderKind::Claude, "claude-work");
+    let personal = ProviderId::new(ProviderKind::Codex, "codex-personal");
+    let main = id(ProviderKind::Codex);
+    for mode in PopupTabMode::ALL.iter().copied() {
+        settings.popup_tab_mode = mode;
+        let ui = ui_from(&settings);
+        let group = PopupView::Accounts(main);
+        assert_eq!(provider_tabs(&ui).len(), 3);
+        assert_eq!(tab_for_provider(&ui, work), Some(PopupView::Provider(work)));
+        assert_eq!(tab_for_provider(&ui, personal), Some(group));
+        assert_eq!(
+            tab_members(&settings.instances, group),
+            vec![main, personal]
+        );
+        assert_eq!(visible_home_widgets(&ui, false).len(), 3);
+    }
+    let mut second = ProviderInstance::new(ProviderKind::Codex, "Team");
+    second.account_group = "Team".into();
+    let team = settings.add_instance(second);
+    let ui = ui_from(&settings);
+    // A single-account group renders as a normal Provider tab without Overview.
+    assert_eq!(tab_for_provider(&ui, team), Some(PopupView::Provider(team)));
+    assert_eq!(
+        tab_members(&settings.instances, PopupView::Accounts(main)),
+        vec![main, personal]
+    );
+    settings.instance_mut(main).unwrap().enabled = false;
+    let ui = ui_from(&settings);
+    assert_eq!(
+        tab_for_provider(&ui, personal),
+        Some(PopupView::Provider(personal))
+    );
+    assert_eq!(tab_for_provider(&ui, main), None);
+}
+
+#[test]
+fn shared_group_defaults_standalone_opt_out_and_independent_home_widgets() {
+    let mut settings = Settings::default();
+    let main = id(ProviderKind::Codex);
+    settings.instance_mut(main).unwrap().enabled = true;
+    let backup = settings.add_instance(ProviderInstance::new(ProviderKind::Codex, "Backup"));
+    let mut work_inst = ProviderInstance::new(ProviderKind::Codex, "Work");
+    work_inst.standalone = true;
+    let work = settings.add_instance(work_inst);
+
+    let ui = ui_from(&settings);
+    let shared_tab = PopupView::Accounts(main);
+    assert_eq!(
+        provider_tabs(&ui),
+        vec![shared_tab, PopupView::Provider(work)]
+    );
+    assert_eq!(
+        tab_members(&settings.instances, shared_tab),
+        vec![main, backup]
+    );
+
+    let group_widget = HomeWidgetId::group(ProviderKind::Codex, None);
+    let visible = visible_home_widgets(&ui, false);
+    assert_eq!(
+        visible,
+        vec![group_widget.clone(), HomeWidgetId::provider(work)]
+    );
+
+    // Individual accounts can be shown on Home alongside the group overview.
+    settings
+        .instance_mut(backup)
+        .unwrap()
+        .show_individually_on_home = true;
+    let ui = ui_from(&settings);
+    let visible = visible_home_widgets(&ui, false);
+    assert!(visible.contains(&group_widget));
+    assert!(visible.contains(&HomeWidgetId::provider(backup)));
+    assert!(visible.contains(&HomeWidgetId::provider(work)));
+
+    // Hiding the group overview leaves individual accounts intact.
+    settings.set_group_show_on_home(ProviderKind::Codex, None, false);
+    let ui = ui_from(&settings);
+    let visible = visible_home_widgets(&ui, false);
+    assert!(!visible.contains(&group_widget));
+    assert!(visible.contains(&HomeWidgetId::provider(backup)));
+    assert!(visible.contains(&HomeWidgetId::provider(work)));
 }
 
 #[test]
@@ -1460,7 +1565,7 @@ fn grouped_tab_selection_falls_back_to_the_first_enabled_member() {
     let ui = ui_from(&settings);
     assert_eq!(
         provider_tabs(&ui),
-        vec![PopupView::Group(ProviderKind::Claude)]
+        vec![PopupView::Accounts(id(ProviderKind::Claude))]
     );
     assert_eq!(
         selected_group_member(&ui, ProviderKind::Claude),
@@ -1468,7 +1573,7 @@ fn grouped_tab_selection_falls_back_to_the_first_enabled_member() {
     );
     assert_eq!(
         tab_for_provider(&ui, work),
-        Some(PopupView::Group(ProviderKind::Claude))
+        Some(PopupView::Accounts(id(ProviderKind::Claude)))
     );
     settings
         .grouped_tab_selection
@@ -1529,43 +1634,58 @@ fn home_instances_move_independently_and_restore_hidden_positions() {
     for instance in &mut settings.instances {
         instance.enabled = matches!(instance.driver, ProviderKind::Claude | ProviderKind::Cursor);
     }
+    let work_id = ProviderId::new(ProviderKind::Claude, "claude-work");
+    settings
+        .instance_mut(work_id)
+        .unwrap()
+        .show_individually_on_home = true;
     let primary = HomeWidgetId::provider(id(ProviderKind::Claude));
     let work = HomeWidgetId("claude-work".into());
+    let group = HomeWidgetId::group(ProviderKind::Claude, None);
     let cursor = HomeWidgetId::provider(id(ProviderKind::Cursor));
     let mut ui = ui_from(&settings);
     assert_ne!(primary, work);
     let initial = home_widget_order(&ui);
-    let primary_was_right = home_widget_right_column(&ui, false).contains(&primary);
+    let visible = visible_home_widgets(&ui, false);
+    assert!(visible.contains(&work));
+    assert!(visible.contains(&group));
+    assert!(initial.contains(&primary));
+    assert!(!visible.contains(&primary));
+    let group_was_right = home_widget_right_column(&ui, false).contains(&group);
     let (order, right) = home_widget_drop_layout(&ui, &work, &cursor, Some(1), false).unwrap();
     assert_eq!(
         order.iter().position(|w| w == &primary),
         initial.iter().position(|w| w == &primary)
     );
+    assert_eq!(
+        order.iter().position(|w| w == &group),
+        initial.iter().position(|w| w == &group)
+    );
     assert!(right.contains(&work));
-    assert_eq!(right.contains(&primary), primary_was_right);
+    assert_eq!(right.contains(&group), group_was_right);
     settings.popup_home_order = order;
     settings.popup_home_right_column = Some(right);
     let restored: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
     assert_eq!(restored.popup_home_order, settings.popup_home_order);
     ui = ui_from(&restored);
-    // Hiding an instance from Home keeps its slot.
+    // Hiding an individual account from a group keeps its slot.
     settings
-        .instance_mut(ProviderId::new(ProviderKind::Claude, "claude-work"))
+        .instance_mut(work_id)
         .unwrap()
-        .show_on_home = false;
+        .show_individually_on_home = false;
     ui.set_settings(settings.clone());
     assert!(!visible_home_widgets(&ui, false).contains(&work));
     let hidden_slot = home_widget_order(&ui)
         .iter()
         .position(|w| w == &work)
         .unwrap();
-    let (order, _) = home_widget_drop_layout(&ui, &primary, &cursor, None, false).unwrap();
+    let (order, _) = home_widget_drop_layout(&ui, &group, &cursor, None, false).unwrap();
     assert_eq!(order.iter().position(|w| w == &work), Some(hidden_slot));
     settings.popup_home_order = order;
     settings
-        .instance_mut(ProviderId::new(ProviderKind::Claude, "claude-work"))
+        .instance_mut(work_id)
         .unwrap()
-        .show_on_home = true;
+        .show_individually_on_home = true;
     ui.set_settings(settings.clone());
     assert!(visible_home_widgets(&ui, false).contains(&work));
     assert!(home_widget_right_column(&ui, false).contains(&work));
@@ -1587,8 +1707,14 @@ fn new_instances_join_home_after_their_driver() {
         .iter()
         .position(|w| w == &HomeWidgetId::provider(id(ProviderKind::Claude)))
         .unwrap();
-    assert_eq!(order[claude + 1], HomeWidgetId("claude-work".into()));
-    assert_eq!(visible_home_widgets(&ui, false).len(), 3);
+    let group = HomeWidgetId::group(ProviderKind::Claude, None);
+    assert_eq!(order[claude + 1], group);
+    assert_eq!(order[claude + 2], HomeWidgetId("claude-work".into()));
+    let visible = visible_home_widgets(&ui, false);
+    assert_eq!(visible.len(), 2);
+    assert!(visible.contains(&group));
+    assert!(visible.contains(&HomeWidgetId::provider(id(ProviderKind::Cursor))));
+    assert!(!visible.contains(&HomeWidgetId("claude-work".into())));
     assert_eq!(
         home_widget_right_column(&ui, false),
         visible_home_widgets(&ui, false)

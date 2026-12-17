@@ -2235,3 +2235,33 @@ automatic-activation-pool = 自動啟用 · { $pool }
 quota-history = 額度歷史
 quota-history-summary = 平均使用 { $average }% · { $total } 個週期中有 { $hits } 個用盡額度
 quota-history-summary-left = 平均剩餘 { $average }% · { $total } 個週期中有 { $hits } 個用盡額度
+
+taskbar-hover = 小工具
+taskbar-hover-description = 選擇在首頁、供應商分頁以及滑鼠停留在工作列小工具上時顯示的卡片。
+
+account-group = 帳號群組
+group-overview = 總覽
+account-group-hint = 合併此供應商中所選帳號的額度。
+create-account-group = 建立群組
+account-group-required = 請輸入群組名稱並選取至少一個可用帳號。
+account-group-exists = 此供應商已有同名的群組。
+disband-account-group = 解散群組
+disband-account-group-confirm = 將移除群組「{$name}」。全部 {$count} 個帳號仍可單獨使用，並保留各自的設定與使用紀錄。連結至此群組的小工具將會停用。
+account-group-disbanded = 已解散群組「{$name}」
+account-group-shared = 共用（預設）
+account-group-standalone = 獨立
+show-group-on-home = 在首頁顯示群組概覽
+show-group-on-home-hint = 在首頁分頁中顯示此群組內所有帳號的合併額度。
+show-account-individually-on-home = 在首頁單獨顯示此帳號
+show-account-individually-on-home-hint = 在首頁中與群組概覽並列或取代群組概覽顯示此帳號的獨立卡片。
+
+home-widgets = 首頁小工具
+home-widgets-hint = 將小工具拖曳到首頁即可新增，拖回此處即可移除。
+home-widgets-hint-wayland = 點擊小工具即可新增到首頁，或點擊首頁上的 × 移除。
+home-widget-added = 已新增
+home-widget-remove = 從首頁移除
+home-widget-drop-to-add = 放開至此處以新增到首頁
+home-widget-drop-to-remove = 放開至此處以從首頁移除
+home-widget-sample = 範例
+home-empty-title = 首頁為空
+home-empty-hint = 編輯首頁以從已啟用的供應商新增小工具。

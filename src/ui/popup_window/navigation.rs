@@ -26,6 +26,8 @@ pub(crate) enum PopupView {
     Provider(ProviderId),
     /// Every enabled instance of one driver behind a single grouped tab.
     Group(ProviderKind),
+    /// Named group anchored to its first enabled member.
+    Accounts(ProviderId),
 }
 
 impl PopupView {
@@ -55,6 +57,7 @@ impl PopupView {
             Self::Home => "home".into(),
             Self::Usage => "usage".into(),
             Self::Provider(provider) => format!("provider:{}", provider.id()),
+            Self::Accounts(id) => format!("accounts:{}", id.id()),
             Self::Group(kind) => format!("group:{}", kind.id()),
         }
     }
@@ -82,9 +85,10 @@ impl PopupView {
 
 /// Provider tabs in display order for the enabled instances.
 ///
-/// Separate mode yields one tab per instance. Grouped modes yield one tab per
-/// driver at the slot of its first enabled instance; a driver with a single
-/// enabled instance keeps its plain instance tab.
+/// Accounts in the same group (the driver's default shared group, or a custom
+/// named group) combine into one `PopupView::Accounts` tab whenever 2+ enabled
+/// accounts belong to that group. A single enabled account (or any `Standalone`
+/// account) gets its own plain `PopupView::Provider` tab.
 pub(super) fn provider_tab_views(
     instances: &[ProviderInstance],
     mode: PopupTabMode,
@@ -95,13 +99,20 @@ pub(super) fn provider_tab_views(
         .collect::<Vec<_>>();
     let mut views = Vec::with_capacity(enabled.len());
     for instance in &enabled {
-        let shared = enabled
+        let peers = enabled
             .iter()
-            .filter(|other| other.driver == instance.driver)
-            .count()
-            > 1;
-        let view = if mode.is_grouped() && shared {
-            PopupView::Group(instance.driver)
+            .filter(|other| instance.same_group(other))
+            .collect::<Vec<_>>();
+        let view = if peers.len() >= 2 {
+            if instance.group_name().is_some() {
+                PopupView::Accounts(peers[0].provider_id())
+            } else {
+                match mode {
+                    PopupTabMode::GroupedSwitcher => PopupView::Accounts(peers[0].provider_id()),
+                    PopupTabMode::GroupedStacked => PopupView::Group(instance.driver),
+                    PopupTabMode::Separate => PopupView::Provider(instance.provider_id()),
+                }
+            }
         } else {
             PopupView::Provider(instance.provider_id())
         };
@@ -114,11 +125,33 @@ pub(super) fn provider_tab_views(
 
 /// Instances shown by one provider tab, in display order.
 pub(super) fn tab_members(instances: &[ProviderInstance], view: PopupView) -> Vec<ProviderId> {
-    instances
-        .iter()
-        .filter(|instance| instance.enabled && view.shows(instance.provider_id()))
-        .map(ProviderInstance::provider_id)
-        .collect()
+    match view {
+        PopupView::Accounts(anchor) => {
+            let Some(first) = instances.iter().find(|i| i.id == anchor.id()) else {
+                return Vec::new();
+            };
+            instances
+                .iter()
+                .filter(|instance| instance.enabled && first.same_group(instance))
+                .map(ProviderInstance::provider_id)
+                .collect()
+        }
+        PopupView::Group(driver) => instances
+            .iter()
+            .filter(|instance| {
+                instance.enabled
+                    && instance.driver == driver
+                    && !instance.is_standalone()
+                    && instance.group_name().is_none()
+            })
+            .map(ProviderInstance::provider_id)
+            .collect(),
+        _ => instances
+            .iter()
+            .filter(|instance| instance.enabled && view.shows(instance.provider_id()))
+            .map(ProviderInstance::provider_id)
+            .collect(),
+    }
 }
 
 /// New instance order after dragging tab `from` onto tab `to`. Every tab

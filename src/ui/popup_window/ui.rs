@@ -8,7 +8,9 @@ mod activity;
 mod cards;
 pub(crate) mod components;
 pub(crate) mod controls;
+pub(crate) mod drag_bridge;
 mod footer;
+pub(crate) mod gallery;
 mod history;
 mod home;
 mod keys;
@@ -20,6 +22,7 @@ pub(crate) use home::donut_segments;
 mod backdrop;
 #[cfg(windows)]
 mod blur_effect;
+mod groups;
 mod root;
 pub(crate) mod theme;
 // In-app cards are Windows-only; Linux posts desktop notifications.
@@ -462,6 +465,9 @@ async fn handle_command(
         }
         PopupCommand::StartHomeEditing => {
             let _ = window.update(cx, |root, _, cx| root.set_home_editing(true, cx));
+        }
+        PopupCommand::StopHomeEditing => {
+            let _ = window.update(cx, |root, _, cx| root.set_home_editing(false, cx));
         }
         PopupCommand::AppearanceChanged => {
             let _ = window.update(cx, |root, window, cx| root.appearance_changed(window, cx));

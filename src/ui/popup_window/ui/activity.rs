@@ -616,18 +616,21 @@ impl ChartState {
 }
 
 impl PopupRoot {
+    #[allow(clippy::too_many_arguments)]
     fn ensure_models(
         &mut self,
         chart: &str,
         provider: ProviderId,
+        members: &[ProviderId],
         statistics: &UsageStatistics,
         today: NaiveDate,
         bounds: &[Bucket],
         cx: &mut Context<Self>,
     ) {
         let key = format!(
-            "{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}",
             today,
+            members.len(),
             statistics.history_days,
             statistics.daily.len(),
             statistics.history.total_tokens(),
@@ -646,6 +649,7 @@ impl PopupRoot {
         let account = statistics.account_id.clone();
         let bounds = bounds.to_vec();
         let chart = chart.to_owned();
+        let members = members.to_vec();
         state._task = Some(cx.spawn(async move |this, cx| {
             let first = bounds.first().map_or(today, |bucket| bucket.first);
             let query_bounds = bounds.clone();
@@ -653,7 +657,13 @@ impl PopupRoot {
                 .background_executor()
                 .spawn(async move {
                     crate::store::with_store(|store| {
-                        if provider == ProviderId::primary(ProviderKind::Codex)
+                        if members.len() > 1 {
+                            let mut all_rows = Vec::new();
+                            for member in &members {
+                                all_rows.extend(store.load_model_daily(*member, first, today)?);
+                            }
+                            Ok(all_rows)
+                        } else if provider == ProviderId::primary(ProviderKind::Codex)
                             && let Some(account) = account.as_deref()
                         {
                             store.account_daily_for(account, first, today)
@@ -693,6 +703,17 @@ impl PopupRoot {
     pub(super) fn render_activity_card(
         &mut self,
         provider: ProviderId,
+        statistics: &UsageStatistics,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_group_activity_card(provider, &[provider], statistics, window, cx)
+    }
+
+    pub(super) fn render_group_activity_card(
+        &mut self,
+        provider: ProviderId,
+        members: &[ProviderId],
         statistics: &UsageStatistics,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -737,7 +758,7 @@ impl PopupRoot {
             .retain(|date, _| data.iter().any(|bucket| bucket.first == *date));
         let by_model = self.charts[&chart].by_model;
         if by_model {
-            self.ensure_models(&chart, provider, statistics, today, &data, cx);
+            self.ensure_models(&chart, provider, members, statistics, today, &data, cx);
         }
         let state = &self.charts[&chart];
         let hidden = Arc::new(state.hidden_models.clone());

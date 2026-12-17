@@ -3133,3 +3133,33 @@ automatic-activation-pool = 자동 활성화 · { $pool }
 quota-history = 한도 기록
 quota-history-summary = 평균 사용률 { $average }% · { $total }개 기간 중 { $hits }회 한도 도달
 quota-history-summary-left = 평균 잔여량 { $average }% · { $total }개 기간 중 { $hits }회 한도 도달
+
+taskbar-hover = 위젯
+taskbar-hover-description = 홈, 공급자 탭, 작업 표시줄 위젯에 마우스를 올렸을 때 표시할 카드를 선택하세요.
+
+account-group = 계정 그룹
+group-overview = 개요
+account-group-hint = 이 공급자에서 선택한 계정의 한도를 합산합니다.
+create-account-group = 그룹 만들기
+account-group-required = 그룹 이름을 입력하고 사용 가능한 계정을 하나 이상 선택하세요.
+account-group-exists = 이 공급자에 같은 이름의 그룹이 이미 있습니다.
+disband-account-group = 그룹 해체
+disband-account-group-confirm = "{$name}" 그룹이 삭제됩니다. {$count}개의 계정은 설정과 사용 기록을 유지한 채 개별적으로 계속 사용할 수 있습니다. 이 그룹에 연결된 위젯은 비활성화됩니다.
+account-group-disbanded = "{$name}" 그룹을 해체했습니다
+account-group-shared = 공유 (기본값)
+account-group-standalone = 개별
+show-group-on-home = 홈에 그룹 개요 표시
+show-group-on-home-hint = 이 그룹의 모든 계정의 합산 한도를 홈 탭에 표시합니다.
+show-account-individually-on-home = 이 계정을 홈에 별도로 표시
+show-account-individually-on-home-hint = 그룹 개요와 함께 또는 대신 홈에 이 계정의 개별 카드를 추가합니다.
+
+home-widgets = 홈 위젯
+home-widgets-hint = 위젯을 홈으로 끌어다 놓아 추가하거나, 여기로 다시 끌어다 놓아 제거하세요.
+home-widgets-hint-wayland = 위젯을 클릭해 홈에 추가하거나 홈에서 ×를 클릭해 제거하세요.
+home-widget-added = 추가됨
+home-widget-remove = 홈에서 제거
+home-widget-drop-to-add = 여기에 놓아 홈에 추가
+home-widget-drop-to-remove = 여기에 놓아 홈에서 제거
+home-widget-sample = 예시
+home-empty-title = 홈이 비어 있습니다
+home-empty-hint = 홈 편집을 열어 활성화된 공급자의 위젯을 추가하세요.

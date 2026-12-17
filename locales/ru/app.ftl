@@ -3161,3 +3161,33 @@ automatic-activation-pool = Автоматическая активация · {
 quota-history = История расхода
 quota-history-summary = Средний расход { $average }% · Лимит исчерпан в { $hits } из { $total } периодов
 quota-history-summary-left = Средний остаток { $average }% · Лимит исчерпан в { $hits } из { $total } периодов
+
+taskbar-hover = Виджет
+taskbar-hover-description = Выберите карточки для главной, вкладки провайдера и окна при наведении на виджет панели задач.
+
+account-group = Группа аккаунтов
+group-overview = Обзор
+account-group-hint = Объедините лимиты выбранных аккаунтов этого провайдера.
+create-account-group = Создать группу
+account-group-required = Введите название группы и выберите хотя бы один доступный аккаунт.
+account-group-exists = У этого провайдера уже есть группа с таким названием.
+disband-account-group = Расформировать группу
+disband-account-group-confirm = Группа «{$name}» будет удалена. Все аккаунты ({$count}) останутся доступны по отдельности — их настройки и история использования сохранятся. Привязанные к группе виджеты будут отключены.
+account-group-disbanded = Группа «{$name}» расформирована
+account-group-shared = Общая (по умолчанию)
+account-group-standalone = Отдельно
+show-group-on-home = Показывать общий блок группы на главной
+show-group-on-home-hint = Показывает суммарные лимиты всех аккаунтов этой группы на главной вкладке.
+show-account-individually-on-home = Показывать этот аккаунт отдельно на главной
+show-account-individually-on-home-hint = Добавляет отдельную карточку этого аккаунта на главную рядом с общим блоком или вместо него.
+
+home-widgets = Виджеты главной
+home-widgets-hint = Перетащите виджеты на главную, чтобы добавить, или обратно сюда, чтобы убрать.
+home-widgets-hint-wayland = Нажмите на виджет, чтобы добавить на главную, или × на главной, чтобы убрать.
+home-widget-added = Добавлено
+home-widget-remove = Убрать с главной
+home-widget-drop-to-add = Отпустите здесь, чтобы добавить на главную
+home-widget-drop-to-remove = Отпустите здесь, чтобы убрать с главной
+home-widget-sample = Пример
+home-empty-title = На главной пока пусто
+home-empty-hint = Откройте редактирование главной, чтобы добавить виджеты.

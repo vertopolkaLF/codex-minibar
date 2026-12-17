@@ -124,6 +124,7 @@ pub(crate) enum Card<'a> {
     Heading(HeadingCard),
     Limit {
         key: String,
+        brick_id: String,
         title: String,
         window: &'a LimitWindow,
         usage_amount: Option<&'a UsageAmount>,
@@ -133,6 +134,7 @@ pub(crate) enum Card<'a> {
     },
     Spending {
         key: String,
+        brick_id: Option<String>,
         title: String,
         masked_key: Option<&'a str>,
         spending: &'a SpendingSummary,
@@ -182,6 +184,7 @@ pub(crate) enum Card<'a> {
     /// grant such as Cursor's.
     CloudCredits {
         key: String,
+        brick_id: String,
         title: &'static str,
         window: std::borrow::Cow<'a, LimitWindow>,
         credits: Option<&'a crate::quota::limits::CloudSessionCredits>,
@@ -232,6 +235,30 @@ impl Card<'_> {
                 cards.iter().any(Self::has_limits)
             }
             _ => false,
+        }
+    }
+
+    /// Brick id this card corresponds to for Home editing, if individually removable.
+    pub(crate) fn home_brick_id(&self, provider: ProviderId) -> Option<String> {
+        let kind = provider.kind();
+        match self {
+            Self::Limit { brick_id, .. } | Self::CloudCredits { brick_id, .. } => {
+                Some(brick_id.clone())
+            }
+            Self::Spending { brick_id, .. } => brick_id.clone(),
+            Self::OpenCodeGoKeys { .. } => Some(crate::providers::registry::keys_brick_id(kind)),
+            Self::BankedResets { .. } => Some(resets_brick_id(kind)),
+            Self::QuotaHistory { .. } => Some(crate::providers::registry::history_brick_id(kind)),
+            Self::UsageStatistics { .. } | Self::UsageLoading => Some(usage_brick_id(kind)),
+            Self::Credits { .. } => Some(credits_brick_id(kind)),
+            Self::Heading(_)
+            | Self::ProviderIncidents(_)
+            | Self::AnnouncedReset(_)
+            | Self::AccountHeading { .. }
+            | Self::OpenRouterKeys { .. }
+            | Self::OpenCodeGoKeyHeading { .. }
+            | Self::LimitGroup { .. }
+            | Self::Group { .. } => None,
         }
     }
 
@@ -411,6 +438,7 @@ pub(crate) fn provider_cards<'a>(
                         let expired = api_key.is_expired(options.now);
                         strip.push(Card::Spending {
                             key: format!("{}-api-{}", account.id, api_key.id),
+                            brick_id: Some(spending_brick_id(kind)),
                             title: title.to_uppercase(),
                             masked_key: api_key.masked_key.as_deref(),
                             spending: &api_key.spending,
@@ -426,7 +454,11 @@ pub(crate) fn provider_cards<'a>(
                     cards.push(Card::Group { cards: strip });
                 }
             } else if spending_visible && let Some(spending) = limits.spending.as_ref() {
-                cards.push(spending_card(card_key(provider, "spending"), spending));
+                cards.push(spending_card(
+                    card_key(provider, "spending"),
+                    Some(spending_brick_id(kind)),
+                    spending,
+                ));
             }
         }
         return cards;
@@ -459,7 +491,10 @@ pub(crate) fn provider_cards<'a>(
         ) {
             continue;
         }
-        if !section_brick_id(kind, section).is_some_and(|brick| visible(&brick)) {
+        let Some(brick_id) = section_brick_id(kind, section) else {
+            continue;
+        };
+        if !visible(&brick_id) {
             continue;
         }
         let (title, window, usage_amount, disabled) = match section {
@@ -492,6 +527,7 @@ pub(crate) fn provider_cards<'a>(
         fable_merged |= overlay.is_some();
         cards.push(Card::Limit {
             key: card_key(provider, section.key()),
+            brick_id,
             title: title.to_uppercase(),
             window,
             usage_amount,
@@ -506,7 +542,8 @@ pub(crate) fn provider_cards<'a>(
         .iter()
         .filter(|_| !key_rows_only && !key_lanes)
     {
-        if !visible(&additional_limit_brick_id(kind, &limit.id))
+        let brick_id = additional_limit_brick_id(kind, &limit.id);
+        if !visible(&brick_id)
             || (fable_merged && fable.is_some_and(|fable| std::ptr::eq(fable, limit)))
         {
             continue;
@@ -516,6 +553,7 @@ pub(crate) fn provider_cards<'a>(
         {
             cards.push(Card::CloudCredits {
                 key: card_key(provider, &format!("additional-{}", limit.id)),
+                brick_id,
                 title: crate::i18n::tr("cloud-session-credits"),
                 window: std::borrow::Cow::Borrowed(&limit.window),
                 credits: limits.cloud_session_credits.as_ref(),
@@ -524,6 +562,7 @@ pub(crate) fn provider_cards<'a>(
         }
         cards.push(Card::Limit {
             key: card_key(provider, &format!("additional-{}", limit.id)),
+            brick_id,
             title: crate::providers::registry::additional_label(limit).to_uppercase(),
             window: &limit.window,
             usage_amount: None,
@@ -567,6 +606,7 @@ pub(crate) fn provider_cards<'a>(
                 };
                 cards.push(Card::Limit {
                     key: card_key(provider, &format!("key-{}-{}", key.id, metric.id)),
+                    brick_id: metric.id.to_owned(),
                     title: metric.localized_label().to_uppercase(),
                     window,
                     usage_amount: None,
@@ -581,7 +621,11 @@ pub(crate) fn provider_cards<'a>(
     if kind == ProviderKind::Claude
         && let Some(spending) = limits.spending.as_ref()
     {
-        cards.push(spending_card(card_key(provider, "spending"), spending));
+        cards.push(spending_card(
+            card_key(provider, "spending"),
+            None,
+            spending,
+        ));
     }
     if kind == ProviderKind::Codex {
         cards.extend(
@@ -634,6 +678,7 @@ pub(crate) fn provider_cards<'a>(
         match limits.cloud_session_credits.as_ref() {
             Some(credits) if kind != ProviderKind::Claude => cards.push(Card::CloudCredits {
                 key: card_key(provider, "credits"),
+                brick_id: credits_brick_id(kind),
                 title: crate::i18n::tr("credits-338f52"),
                 window: std::borrow::Cow::Owned(LimitWindow {
                     used_percent: Some(credits.used_percent()),
@@ -719,6 +764,7 @@ fn group_provider_limits<'a>(
             (
                 Card::Limit {
                     key,
+                    brick_id,
                     window,
                     usage_amount,
                     disabled,
@@ -729,6 +775,7 @@ fn group_provider_limits<'a>(
             ) => {
                 grouped[family_index][cadence] = Some(Card::Limit {
                     key,
+                    brick_id,
                     title: titles[cadence].clone(),
                     window,
                     usage_amount,
@@ -756,9 +803,10 @@ fn group_provider_limits<'a>(
     cards.extend(rest);
 }
 
-fn spending_card(key: String, spending: &SpendingSummary) -> Card<'_> {
+fn spending_card(key: String, brick_id: Option<String>, spending: &SpendingSummary) -> Card<'_> {
     Card::Spending {
         key,
+        brick_id,
         title: "SPENDING".into(),
         masked_key: None,
         spending,
@@ -1223,8 +1271,14 @@ pub(crate) fn provider_tabs(ui: &UiState) -> Vec<PopupView> {
 }
 
 /// Provider tabs are shown only when there is more than one to choose from.
+pub(crate) fn show_provider_tabs_for_settings(settings: &Settings) -> bool {
+    let tabs = provider_tab_views(&settings.instances, settings.popup_tab_mode);
+    tabs.len() > 1 || matches!(tabs.first(), Some(PopupView::Accounts(_)))
+}
+
+/// Provider tabs are shown only when there is more than one to choose from.
 pub(crate) fn show_provider_tabs(ui: &UiState) -> bool {
-    provider_tabs(ui).len() > 1
+    show_provider_tabs_for_settings(&ui.settings)
 }
 
 /// The instance a grouped switcher shows: the persisted choice while it is
@@ -1244,7 +1298,9 @@ pub(crate) fn tab_for_provider(ui: &UiState, provider: ProviderId) -> Option<Pop
     if tabs.contains(&PopupView::Provider(provider)) {
         return Some(PopupView::Provider(provider));
     }
-    tabs.into_iter().find(|tab| tab.shows(provider))
+    tabs.into_iter().find(|tab| {
+        super::navigation::tab_members(&ui.settings.instances, *tab).contains(&provider)
+    })
 }
 
 /// Instances counted in the Usage tab and combined total spend.
@@ -1276,6 +1332,12 @@ pub(crate) fn home_widget_label(ui: &UiState, widget: &HomeWidgetId) -> String {
     if widget.is_total_spend() {
         return crate::i18n::tr("home-usage-title").into();
     }
+    if let Some((driver, group_name)) = widget.parse_group() {
+        return match group_name {
+            Some(name) => format!("{} · {name}", driver.display_name()),
+            None => driver.display_name().to_owned(),
+        };
+    }
     ui.settings
         .instances
         .iter()
@@ -1284,39 +1346,58 @@ pub(crate) fn home_widget_label(ui: &UiState, widget: &HomeWidgetId) -> String {
         .unwrap_or_else(|| widget.id().to_owned())
 }
 
-fn widget_driver(ui: &UiState, widget: &HomeWidgetId) -> Option<ProviderKind> {
-    ui.settings
+fn widget_driver(settings: &Settings, widget: &HomeWidgetId) -> Option<ProviderKind> {
+    if let Some((driver, _)) = widget.parse_group() {
+        return Some(driver);
+    }
+    settings
         .instances
         .iter()
         .find(|instance| instance.id == widget.id())
         .map(|instance| instance.driver)
 }
 
+/// Whether `instance` currently belongs to a group with 2+ enabled accounts.
+pub(crate) fn in_multi_account_group(
+    instances: &[ProviderInstance],
+    instance: &ProviderInstance,
+) -> bool {
+    !instance.is_standalone()
+        && instances
+            .iter()
+            .filter(|other| other.enabled && instance.same_group(other))
+            .count()
+            >= 2
+}
+
 /// Every Home block in its saved position, including hidden ones so they
 /// keep their slot. New instances join after their driver's last block.
-pub(crate) fn home_widget_order(ui: &UiState) -> Vec<HomeWidgetId> {
+pub(crate) fn home_widget_order_for_settings(settings: &Settings) -> Vec<HomeWidgetId> {
     let mut available = vec![HomeWidgetId::total_spend()];
-    available.extend(
-        ui.settings
-            .instances
-            .iter()
-            .map(|instance| HomeWidgetId::provider(instance.provider_id())),
-    );
-    if ui.settings.popup_home_order.is_empty() {
+    for instance in &settings.instances {
+        if instance.enabled && in_multi_account_group(&settings.instances, instance) {
+            let group_widget = HomeWidgetId::group(instance.driver, instance.group_name());
+            if !available.contains(&group_widget) {
+                available.push(group_widget);
+            }
+        }
+        available.push(HomeWidgetId::provider(instance.provider_id()));
+    }
+    if settings.popup_home_order.is_empty() {
         return available;
     }
     let mut order = Vec::new();
-    for widget in &ui.settings.popup_home_order {
+    for widget in &settings.popup_home_order {
         if available.contains(widget) && !order.contains(widget) {
             order.push(widget.clone());
         }
     }
     for widget in available {
         if !order.contains(&widget) {
-            let driver = widget_driver(ui, &widget);
+            let driver = widget_driver(settings, &widget);
             let insert = order
                 .iter()
-                .rposition(|item| driver.is_some() && widget_driver(ui, item) == driver)
+                .rposition(|item| driver.is_some() && widget_driver(settings, item) == driver)
                 .map_or(order.len(), |index| index + 1);
             order.insert(insert, widget);
         }
@@ -1324,44 +1405,106 @@ pub(crate) fn home_widget_order(ui: &UiState) -> Vec<HomeWidgetId> {
     order
 }
 
-/// The instance behind a Home block, when it is shown on Home.
-pub(crate) fn home_widget_provider(ui: &UiState, widget: &HomeWidgetId) -> Option<ProviderId> {
-    let instance = ui
-        .settings
+/// Every Home block in its saved position, including hidden ones so they
+/// keep their slot. New instances join after their driver's last block.
+pub(crate) fn home_widget_order(ui: &UiState) -> Vec<HomeWidgetId> {
+    home_widget_order_for_settings(&ui.settings)
+}
+
+/// The anchor instance of a Home group overview block, when the group has 2+
+/// enabled accounts and its combined overview is enabled on Home.
+pub(crate) fn home_widget_group_anchor_for_settings(
+    settings: &Settings,
+    widget: &HomeWidgetId,
+) -> Option<ProviderId> {
+    let (driver, group_name) = widget.parse_group()?;
+    if !settings.shows_group_on_home(driver, group_name) {
+        return None;
+    }
+    let mut members = settings.instances.iter().filter(|instance| {
+        instance.enabled
+            && instance.driver == driver
+            && match group_name {
+                Some(name) => instance.group_name() == Some(name),
+                None => !instance.is_standalone() && instance.group_name().is_none(),
+            }
+    });
+    let first = members.next()?;
+    members.next()?;
+    Some(first.provider_id())
+}
+
+/// The anchor instance of a Home group overview block, when the group has 2+
+/// enabled accounts and its combined overview is enabled on Home.
+pub(crate) fn home_widget_group_anchor(ui: &UiState, widget: &HomeWidgetId) -> Option<ProviderId> {
+    home_widget_group_anchor_for_settings(&ui.settings, widget)
+}
+
+/// The instance behind an individual Home block, when it is shown on Home.
+pub(crate) fn home_widget_provider_for_settings(
+    settings: &Settings,
+    widget: &HomeWidgetId,
+) -> Option<ProviderId> {
+    let instance = settings
         .instances
         .iter()
         .find(|instance| instance.id == widget.id())?;
+    let shown = if in_multi_account_group(&settings.instances, instance) {
+        instance.show_individually_on_home
+    } else {
+        instance.show_on_home
+    };
     (instance.enabled
-        && instance.show_on_home
-        && ui
-            .settings
+        && shown
+        && settings
             .popup_visibility
             .instance_visible_on_home(&instance.id, instance.driver))
     .then(|| instance.provider_id())
 }
 
-pub(crate) fn visible_home_widgets(ui: &UiState, show_spend: bool) -> Vec<HomeWidgetId> {
-    home_widget_order(ui)
+/// The instance behind an individual Home block, when it is shown on Home.
+pub(crate) fn home_widget_provider(ui: &UiState, widget: &HomeWidgetId) -> Option<ProviderId> {
+    home_widget_provider_for_settings(&ui.settings, widget)
+}
+
+pub(crate) fn visible_home_widgets_for_settings(
+    settings: &Settings,
+    show_spend: bool,
+) -> Vec<HomeWidgetId> {
+    home_widget_order_for_settings(settings)
         .into_iter()
         .filter(|widget| {
             if widget.is_total_spend() {
                 show_spend
+            } else if widget.parse_group().is_some() {
+                home_widget_group_anchor_for_settings(settings, widget).is_some()
             } else {
-                home_widget_provider(ui, widget).is_some()
+                home_widget_provider_for_settings(settings, widget).is_some()
             }
         })
         .collect()
 }
 
-pub(crate) fn home_widget_right_column(ui: &UiState, show_spend: bool) -> Vec<HomeWidgetId> {
-    if let Some(right) = &ui.settings.popup_home_right_column {
+pub(crate) fn visible_home_widgets(ui: &UiState, show_spend: bool) -> Vec<HomeWidgetId> {
+    visible_home_widgets_for_settings(&ui.settings, show_spend)
+}
+
+pub(crate) fn home_widget_right_column_for_settings(
+    settings: &Settings,
+    show_spend: bool,
+) -> Vec<HomeWidgetId> {
+    if let Some(right) = &settings.popup_home_right_column {
         return right.clone();
     }
-    visible_home_widgets(ui, show_spend)
+    visible_home_widgets_for_settings(settings, show_spend)
         .into_iter()
         .skip(1)
         .step_by(2)
         .collect()
+}
+
+pub(crate) fn home_widget_right_column(ui: &UiState, show_spend: bool) -> Vec<HomeWidgetId> {
+    home_widget_right_column_for_settings(&ui.settings, show_spend)
 }
 
 pub(crate) fn home_widget_drop_layout(

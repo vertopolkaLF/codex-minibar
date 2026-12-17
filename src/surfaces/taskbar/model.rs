@@ -106,6 +106,8 @@ pub(crate) struct Row {
     pub(crate) accounts: Option<AccountCount>,
     /// Lines below the hover bar, alongside the reset time for individual quotas.
     pub(crate) notes: Vec<String>,
+    /// Individual fills in the group flyout, in member order.
+    pub(crate) segments: Vec<(f32, Rgb)>,
 }
 
 impl Row {
@@ -199,6 +201,7 @@ impl AccountCount {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WidgetView {
+    pub(crate) named_group: bool,
     pub(crate) id: String,
     pub(crate) style: TaskbarWidgetStyle,
     pub(crate) icon: Option<Icon>,
@@ -219,6 +222,7 @@ pub(crate) struct WidgetView {
 /// widget's, and what it used today.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CardSection {
+    pub(crate) details: Vec<(String, String)>,
     pub(crate) provider: ProviderId,
     /// Section heading: the instance, or `instance · key` for one key.
     pub(crate) title: String,
@@ -395,6 +399,7 @@ fn row_for(
         reset: None,
         accounts: None,
         notes: Vec::new(),
+        segments: Vec::new(),
     }
 }
 
@@ -405,6 +410,56 @@ fn reports_any(limits: &crate::quota::limits::RateLimits) -> bool {
         .into_iter()
         .chain(limits.additional_limits.iter().map(|limit| &limit.window))
         .any(|window| window.used_percent.is_some())
+}
+
+fn named_row(
+    indicator: &TrayIndicator,
+    members: &[ProviderId],
+    limits: &ProviderLimits,
+    appearance: Appearance,
+    now: DateTime<Utc>,
+) -> Option<Row> {
+    let first = *members.first()?;
+    let quota = crate::quota::groups::quota(members, limits, &indicator.metric_id)?;
+    let capacity = quota.capacity();
+    let left = quota.remaining();
+    let amount = if indicator.limit_value == LimitValue::Used {
+        capacity - left
+    } else {
+        left
+    };
+    let window = LimitWindow {
+        used_percent: Some(((capacity - left) * 100 / capacity) as u8),
+        resets_at: quota.next_reset(now).map(|(at, _)| at),
+        duration_minutes: None,
+    };
+    let mut row = row_for(indicator, first, Some(quota.label), window, appearance, now);
+    row.icon.badge = None;
+    row.value = format!("{amount}%");
+    row.progress = Some(amount as f32 / capacity as f32);
+    row.accounts = Some(AccountCount {
+        free: quota.segments.iter().filter(|s| s.remaining > 0).count(),
+        total: quota.segments.len(),
+    });
+    for segment in quota.segments {
+        let percent = if indicator.limit_value == LimitValue::Used {
+            100 - segment.remaining
+        } else {
+            segment.remaining
+        };
+        let (color, _) = appearance.palette().color(
+            indicator,
+            Some(segment.remaining),
+            appearance.provider_tint(segment.provider),
+        );
+        row.segments.push((f32::from(percent) / 100., color));
+        row.notes.push(format!(
+            "{} · {percent}% · {}",
+            segment.provider.display_name(),
+            crate::format::format_reset_in(segment.reset)
+        ));
+    }
+    Some(row)
 }
 
 /// One quota over several accounts, as one tank: the average of what each
@@ -543,6 +598,23 @@ fn combined_rows<'a>(
 ) -> Vec<Row> {
     let rows = indicators
         .filter_map(|indicator| {
+            if widget.uses_group() {
+                let first = *accounts.first()?;
+                let row =
+                    named_row(indicator, accounts, limits, appearance, now).unwrap_or_else(|| {
+                        let mut row = row_for(
+                            indicator,
+                            first,
+                            None,
+                            LimitWindow::default(),
+                            appearance,
+                            now,
+                        );
+                        row.icon.badge = None;
+                        row
+                    });
+                return Some((row, None));
+            }
             combined_row_and_window(indicator, accounts, limits, appearance, now)
         })
         .collect::<Vec<_>>();
@@ -570,9 +642,9 @@ fn accounts_of(widget: &TaskbarWidget, enabled: &[ProviderId]) -> Vec<ProviderId
     let accounts = enabled
         .iter()
         .copied()
-        .filter(|provider| provider.kind() == first.kind())
+        .filter(|provider| widget.includes_account(*provider))
         .collect::<Vec<_>>();
-    if accounts.is_empty() {
+    if accounts.is_empty() && !widget.uses_group() {
         vec![first]
     } else {
         accounts
@@ -600,6 +672,16 @@ fn resolve_for(
     accounts: Option<&[ProviderId]>,
     limits: &ProviderLimits,
     appearance: Appearance,
+) -> WidgetView {
+    resolve_with_cards(widget, accounts, limits, appearance, &Default::default())
+}
+
+fn resolve_with_cards(
+    widget: &TaskbarWidget,
+    accounts: Option<&[ProviderId]>,
+    limits: &ProviderLimits,
+    appearance: Appearance,
+    cards: &crate::settings::TaskbarSettings,
 ) -> WidgetView {
     let now = Utc::now();
     let style = widget.style;
@@ -638,7 +720,10 @@ fn resolve_for(
             None => when,
         };
     }
-    let provider = widget.provider();
+    let provider = accounts
+        .and_then(|ids| ids.first().copied())
+        .filter(|_| widget.uses_group())
+        .or_else(|| widget.provider());
     let icon = widget
         .show_icon
         .then(|| {
@@ -652,8 +737,8 @@ fn resolve_for(
         })
         .flatten();
     let mut card = match accounts {
-        Some(accounts) => combined_card(widget, accounts, limits, appearance, now),
-        None => card_sections(widget, limits, appearance, now, show_pace_percentage),
+        Some(accounts) => combined_card(widget, accounts, limits, appearance, now, cards),
+        None => card_sections(widget, limits, appearance, now, cards, show_pace_percentage),
     };
     // Keep the explanation available even when the taskbar compacts the text away.
     if show_pace_percentage {
@@ -664,6 +749,7 @@ fn resolve_for(
         }
     }
     WidgetView {
+        named_group: widget.uses_group(),
         id: widget.id.clone(),
         style,
         icon,
@@ -698,6 +784,7 @@ fn combined_card(
     limits: &ProviderLimits,
     appearance: Appearance,
     now: DateTime<Utc>,
+    cards: &crate::settings::TaskbarSettings,
 ) -> Vec<CardSection> {
     let Some(&first) = accounts.first() else {
         return Vec::new();
@@ -706,28 +793,70 @@ fn combined_card(
         .indicators
         .first()
         .map_or(LimitValue::Remaining, |indicator| indicator.limit_value);
-    let rows = crate::providers::registry::descriptor(first.kind())
-        .metrics
+    let extras = accounts
         .iter()
+        .flat_map(|&provider| limits.get(provider).additional_limits.iter())
+        .map(|limit| {
+            crate::providers::registry::additional_limit_brick_id(first.kind(), &limit.id)
+        });
+    let metrics = crate::providers::registry::settings_brick_ids(first.kind(), extras);
+    let mut has_visible_metric = false;
+    let rows: Vec<_> = metrics
+        .iter()
+        .filter(|id| {
+            crate::providers::registry::metric(first.kind(), id).is_some()
+                || id.contains(".additional.")
+        })
         .filter_map(|metric| {
             let indicator = widget
                 .indicators
                 .iter()
-                .find(|indicator| indicator.metric_id == metric.id)
+                .find(|indicator| indicator.metric_id == *metric)
                 .cloned()
                 .unwrap_or_else(|| TrayIndicator {
                     limit_value,
-                    ..TrayIndicator::new(first, metric.id)
+                    ..TrayIndicator::new(first, metric.as_str())
                 });
-            combined_row(&indicator, accounts, limits, appearance, now)
+            let included = accounts
+                .iter()
+                .copied()
+                .filter(|&p| cards.shows_card(p, metric))
+                .collect::<Vec<_>>();
+            has_visible_metric |= !included.is_empty();
+            if widget.uses_group() {
+                named_row(&indicator, &included, limits, appearance, now)
+            } else {
+                combined_row(&indicator, &included, limits, appearance, now)
+            }
         })
         .filter(|row| row.accounts.is_some())
         .collect();
     let mut icon = icon_for(first, appearance);
     icon.badge = None;
+    let mut details = Vec::new();
+    for &account in accounts {
+        let snapshot = limits.get(account);
+        let mut items = hover_details(account, snapshot, cards);
+        let usage = crate::providers::registry::usage_brick_id(account.kind());
+        if cards.shows_card(account, &usage)
+            && let Some(value) = today_usage(account, &snapshot.usage)
+        {
+            items.push((crate::i18n::tr("today").into(), value));
+        }
+        for (label, value) in items {
+            details.push((format!("{} · {label}", account.qualified_name()), value));
+        }
+    }
+    if !has_visible_metric && details.is_empty() {
+        return Vec::new();
+    }
     vec![CardSection {
+        details,
         provider: first,
-        title: combined_title(first.kind()),
+        title: widget.group_name().map_or_else(
+            || combined_title(first.kind()),
+            |name| format!("{} · {name}", first.kind().display_name()),
+        ),
         icon,
         plan: None,
         key_masked: None,
@@ -744,6 +873,7 @@ fn card_sections(
     limits: &ProviderLimits,
     appearance: Appearance,
     now: DateTime<Utc>,
+    cards: &crate::settings::TaskbarSettings,
     show_pace_percentage: bool,
 ) -> Vec<CardSection> {
     // One section per instance, split per key when a widget reads single keys.
@@ -773,13 +903,22 @@ fn card_sections(
                 })
                 .collect::<Vec<_>>();
             let rows = match key_id.as_deref() {
-                Some(key_id) => key_rows(provider, key_id, &configured, limits, appearance, now),
+                Some(key_id) => key_rows(
+                    provider,
+                    key_id,
+                    &configured,
+                    limits,
+                    appearance,
+                    now,
+                    cards,
+                ),
                 None => aggregate_rows(
                     provider,
                     &configured,
                     limits,
                     appearance,
                     now,
+                    cards,
                     show_pace_percentage,
                 ),
             };
@@ -806,6 +945,11 @@ fn card_sections(
                 .and_then(|key| key.error.clone())
                 .filter(|_| rows.is_empty());
             CardSection {
+                details: if key_id.is_none() {
+                    hover_details(provider, provider_limits, cards)
+                } else {
+                    Vec::new()
+                },
                 provider,
                 title: match key_id.as_deref() {
                     Some(key_id) => format!(
@@ -822,13 +966,92 @@ fn card_sections(
                 key_masked,
                 error,
                 rows,
-                today: key_id
-                    .is_none()
-                    .then(|| today_usage(provider, &provider_limits.usage))
-                    .flatten(),
+                today: (key_id.is_none()
+                    && cards.shows_card(
+                        provider,
+                        &crate::providers::registry::usage_brick_id(provider.kind()),
+                    ))
+                .then(|| today_usage(provider, &provider_limits.usage))
+                .flatten(),
             }
         })
+        .filter(|section| {
+            !section.rows.is_empty()
+                || section.today.is_some()
+                || !section.details.is_empty()
+                || section.error.is_some()
+        })
         .collect()
+}
+
+fn hover_details(
+    provider: ProviderId,
+    limits: &crate::quota::limits::RateLimits,
+    cards: &crate::settings::TaskbarSettings,
+) -> Vec<(String, String)> {
+    use crate::providers::registry;
+    let kind = provider.kind();
+    let visible = |id: &str| cards.shows_card(provider, id);
+    let mut details = Vec::new();
+    let resets = registry::resets_brick_id(kind);
+    if visible(&resets) && limits.available_reset_count() > 0 {
+        details.push((
+            registry::brick_label(kind, &resets),
+            limits.available_reset_count().to_string(),
+        ));
+    }
+    let credits = registry::credits_brick_id(kind);
+    if visible(&credits)
+        && let Some(value) =
+            crate::ui::popup_window::formatting::credits_display_value(kind, limits)
+    {
+        details.push((registry::brick_label(kind, &credits), value));
+    }
+    let spending = registry::spending_brick_id(kind);
+    if visible(&spending)
+        && let Some(summary) = &limits.spending
+    {
+        let mut value = crate::format::currency::format(summary.used_microusd);
+        if let Some(limit) = summary.limit_microusd {
+            value.push_str(&format!(" / {}", crate::format::currency::format(limit)));
+        }
+        details.push((registry::brick_label(kind, &spending), value));
+    }
+    let keys = registry::keys_brick_id(kind);
+    if visible(&keys) && !limits.opencode_go_keys.is_empty() {
+        let total = limits.opencode_go_keys.len();
+        let healthy = limits
+            .opencode_go_keys
+            .iter()
+            .filter(|key| key.error.is_none())
+            .count();
+        details.push((
+            registry::brick_label(kind, &keys),
+            format!("{healthy}/{total}"),
+        ));
+    }
+    let history = registry::history_brick_id(kind);
+    if visible(&history) {
+        for entry in crate::ui::popup_window::model::quota_history_series(kind, limits) {
+            let cycles = &entry.series.cycles;
+            let values = cycles[cycles.len().saturating_sub(3)..]
+                .iter()
+                .filter_map(|cycle| cycle.points.last())
+                .map(|(_, used)| format!("{used}%"))
+                .collect::<Vec<_>>();
+            if !values.is_empty() {
+                details.push((
+                    format!(
+                        "{} · {}",
+                        registry::brick_label(kind, &history),
+                        entry.short_label
+                    ),
+                    crate::i18n::format("taskbar-card-used", &[("value", values.join(" · "))]),
+                ));
+            }
+        }
+    }
+    details
 }
 
 /// The quotas of one tracked key, in catalog order.
@@ -839,12 +1062,14 @@ fn key_rows(
     limits: &ProviderLimits,
     appearance: Appearance,
     now: DateTime<Utc>,
+    cards: &crate::settings::TaskbarSettings,
 ) -> Vec<Row> {
     let limit_value = configured
         .first()
         .map_or(LimitValue::Remaining, |indicator| indicator.limit_value);
     crate::providers::opencode::key_metric_ids()
         .into_iter()
+        .filter(|metric_id| cards.shows_card(provider, metric_id))
         .filter_map(|metric_id| {
             let indicator = configured
                 .iter()
@@ -882,6 +1107,7 @@ fn aggregate_rows(
     limits: &ProviderLimits,
     appearance: Appearance,
     now: DateTime<Utc>,
+    cards: &crate::settings::TaskbarSettings,
     show_pace_percentage: bool,
 ) -> Vec<Row> {
     use crate::quota::widget_data::{metric_catalog, resolve_metric};
@@ -896,6 +1122,9 @@ fn aggregate_rows(
         let Some(mut metric) = resolve_metric(provider, limits, &id) else {
             continue;
         };
+        if !cards.shows_card(provider, &metric.resolved_id) {
+            continue;
+        }
         if show_pace_percentage {
             use_pace_window(&mut metric, provider, limits);
         }
@@ -979,12 +1208,13 @@ fn today_usage(provider: ProviderId, usage: &crate::usage::UsageStatistics) -> O
 /// Whether a widget shows: while any instance it reads is enabled, or for a
 /// combined widget, any account of its provider.
 pub(crate) fn is_visible(widget: &TaskbarWidget, enabled: &[ProviderId]) -> bool {
+    if !widget.enabled {
+        return false;
+    }
     if widget.combines_accounts() {
-        return widget.provider().is_some_and(|first| {
-            enabled
-                .iter()
-                .any(|provider| provider.kind() == first.kind())
-        });
+        return enabled
+            .iter()
+            .any(|&provider| widget.includes_account(provider));
     }
     widget
         .indicators
@@ -995,19 +1225,20 @@ pub(crate) fn is_visible(widget: &TaskbarWidget, enabled: &[ProviderId]) -> bool
 
 /// Widgets that have at least one enabled instance, resolved in order.
 pub(crate) fn resolve_visible(
-    widgets: &[TaskbarWidget],
+    settings: &crate::settings::TaskbarSettings,
     enabled: &[ProviderId],
     limits: &ProviderLimits,
     appearance: Appearance,
 ) -> Vec<WidgetView> {
-    widgets
+    settings
+        .widgets
         .iter()
         .filter(|widget| is_visible(widget, enabled))
         .map(|widget| {
             let accounts = widget
                 .combines_accounts()
                 .then(|| accounts_of(widget, enabled));
-            resolve_for(widget, accounts.as_deref(), limits, appearance)
+            resolve_with_cards(widget, accounts.as_deref(), limits, appearance, settings)
         })
         .filter(|view| !view.rows.is_empty())
         .collect()
@@ -1116,7 +1347,10 @@ mod tests {
                 .icon
                 .is_none()
         );
-        let widgets = vec![widget];
+        let widgets = crate::settings::TaskbarSettings {
+            widgets: vec![widget],
+            ..Default::default()
+        };
         assert!(resolve_visible(&widgets, &[], &limits(0, 0), appearance(false)).is_empty());
         assert_eq!(
             resolve_visible(&widgets, &[provider], &limits(0, 0), appearance(false)).len(),
@@ -1224,6 +1458,30 @@ mod tests {
             PacePercentage(1).summary(),
             message("delta-in-deficit", "1")
         );
+    }
+
+    #[test]
+    fn hiding_a_quota_on_hover_keeps_its_pace_on_the_taskbar() {
+        let codex = ProviderId::primary(ProviderKind::Codex);
+        let mut settings = crate::settings::TaskbarSettings {
+            widgets: vec![codex_with_pace()],
+            ..Default::default()
+        };
+        settings
+            .hover_cards
+            .entry(codex.id().into())
+            .or_default()
+            .insert("codex.session".into(), false);
+
+        let view =
+            resolve_visible(&settings, &[codex], &limits(79, 46), appearance(false)).remove(0);
+        assert_eq!(
+            view.pace_percentage(&view.rows[0]),
+            Some(PacePercentage(23))
+        );
+        let rows = &view.card[0].rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].notes, [PacePercentage(-11).summary()]);
     }
 
     #[test]
@@ -1362,6 +1620,75 @@ mod tests {
         widget.show_labels = false;
         let view = resolve(&widget, &limits(10, 0), appearance(false));
         assert!(!view.has_text());
+    }
+
+    #[test]
+    fn named_group_preserves_sum_and_individual_fills() {
+        let members = (0..3)
+            .map(|n| {
+                crate::providers::instances::ProviderInstance::new(
+                    ProviderKind::Codex,
+                    n.to_string(),
+                )
+                .provider_id()
+            })
+            .collect::<Vec<_>>();
+        let mut limits = ProviderLimits::default();
+        for (id, used) in members.iter().zip([20, 50, 80]) {
+            limits.get_mut(*id).primary.used_percent = Some(used);
+        }
+        let widget = TaskbarWidget {
+            account_group: Some((ProviderKind::Codex, "Personal".into())),
+            ..TaskbarWidget::for_provider(members[0])
+        };
+        let view = resolve_for(&widget, Some(&members), &limits, appearance(false));
+        assert_eq!(view.rows[0].value, "150%");
+        assert_eq!(view.rows[1].progress, None);
+        assert_eq!(view.card[0].rows.len(), 1);
+        assert_eq!(view.rows[0].progress, Some(0.5));
+        assert_eq!(
+            view.card[0].rows[0]
+                .segments
+                .iter()
+                .map(|s| s.0)
+                .collect::<Vec<_>>(),
+            vec![0.8, 0.5, 0.2]
+        );
+        assert!(view.card[0].title.contains("Personal"));
+    }
+
+    #[test]
+    fn hover_preferences_do_not_change_strip_or_other_surfaces() {
+        let provider = ProviderId::primary(ProviderKind::Codex);
+        let widget = TaskbarWidget::for_provider(provider);
+        let mut limits = limits(30, 10);
+        limits.get_mut(provider).primary.resets_at = None;
+        limits.get_mut(provider).secondary.resets_at = None;
+        limits.get_mut(provider).credits = crate::quota::limits::Credits {
+            unlimited: true,
+            ..Default::default()
+        };
+        let original = resolve(&widget, &limits, appearance(false));
+        let mut settings = crate::settings::TaskbarSettings {
+            widgets: vec![widget.clone()],
+            ..Default::default()
+        };
+        let mut overrides = std::collections::BTreeMap::new();
+        for id in crate::providers::registry::catalog_brick_ids(provider.kind()) {
+            overrides.insert(id, false);
+        }
+        settings.hover_cards.insert(provider.id().into(), overrides);
+        let view = resolve_visible(&settings, &[provider], &limits, appearance(false)).remove(0);
+        assert_eq!(original.rows, view.rows);
+        assert!(view.card.is_empty());
+        settings.hover_cards.get_mut(provider.id()).unwrap().insert(
+            crate::providers::registry::credits_brick_id(provider.kind()),
+            true,
+        );
+        let view = resolve_visible(&settings, &[provider], &limits, appearance(false)).remove(0);
+        assert!(view.card[0].rows.is_empty());
+        assert_eq!(view.card[0].details[0].1, crate::i18n::tr("unlimited"));
+        assert_eq!(original, resolve(&widget, &limits, appearance(false)));
     }
 
     #[test]
@@ -1846,7 +2173,10 @@ mod tests {
         assert!(is_visible(&widget, &[codex]));
         assert!(!is_visible(&widget, &[other]));
         let view = resolve_visible(
-            std::slice::from_ref(&widget),
+            &crate::settings::TaskbarSettings {
+                widgets: vec![widget],
+                ..Default::default()
+            },
             &[first, codex],
             &limits(30, 10),
             appearance(false),
