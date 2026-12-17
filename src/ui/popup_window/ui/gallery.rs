@@ -733,8 +733,12 @@ impl GalleryWindow {
     ) -> AnyElement {
         let item_key = match &entry.item {
             HomeCatalogItem::TotalSpend => "total_spend".to_owned(),
-            HomeCatalogItem::GroupOverview { driver, group_name } => format!(
-                "group:{}:{}",
+            HomeCatalogItem::GroupBrick {
+                driver,
+                group_name,
+                brick_id,
+            } => format!(
+                "group:{}:{}:{brick_id}",
                 driver.id(),
                 group_name.as_deref().unwrap_or("")
             ),
@@ -889,9 +893,18 @@ impl GalleryWindow {
     ) -> AnyElement {
         match item {
             HomeCatalogItem::TotalSpend => preview_total_spend(ui, spend_entries, palette),
-            HomeCatalogItem::GroupOverview { driver, group_name } => {
-                preview_group_overview(ui, limits, *driver, group_name.as_deref(), palette)
-            }
+            HomeCatalogItem::GroupBrick {
+                driver,
+                group_name,
+                brick_id,
+            } => preview_group_brick(
+                *driver,
+                group_name.as_deref(),
+                brick_id,
+                ui,
+                limits,
+                palette,
+            ),
             HomeCatalogItem::Brick { provider, brick_id } => {
                 preview_brick(*provider, brick_id, ui, limits.get(*provider), palette)
             }
@@ -1227,66 +1240,120 @@ fn preview_total_spend(
         .into_any_element()
 }
 
-fn preview_group_overview(
-    ui: &UiState,
-    limits: &RateLimitsSnapshot<'_>,
-    driver: ProviderKind,
-    group_name: Option<&str>,
-    palette: &Palette,
-) -> AnyElement {
-    let members = ui
-        .settings
-        .instances
-        .iter()
-        .filter(|instance| {
-            instance.enabled
-                && instance.driver == driver
-                && !instance.is_standalone()
-                && instance.group_name() == group_name
-        })
-        .take(3)
-        .map(|instance| instance.provider_id())
-        .collect::<Vec<_>>();
-    let mut rows = div().flex().flex_col().gap(px(4.0));
-    for (idx, member) in members.iter().enumerate() {
-        let snapshot = limits.get(*member);
-        let window = if !snapshot.primary.is_empty() {
-            Some(&snapshot.primary)
-        } else if !snapshot.secondary.is_empty() {
-            Some(&snapshot.secondary)
-        } else {
-            None
-        };
-        let (used, remaining) = match window {
-            Some(win) => (
-                win.used_percent.unwrap_or(0),
-                win.remaining_percent().unwrap_or(100),
-            ),
-            None => {
-                let sample = [32_u8, 58, 18][idx % 3];
-                (sample, 100 - sample)
-            }
-        };
-        rows = rows.child(
+fn mini_segmented_bars(palette: &Palette, segments: &[u8]) -> AnyElement {
+    let count = segments.len().max(1);
+    let spacing = 4.0_f32.min(120.0 / count as f32);
+    let mut row = div().flex().flex_row().gap(px(spacing)).w_full();
+    for &remaining in segments {
+        let ratio = f32::from(remaining).clamp(0.0, 100.0) / 100.0;
+        row = row.child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
+                .flex_1()
+                .min_w_0()
+                .h(px(6.0))
+                .rounded(px(3.0))
+                .bg(palette.divider)
+                .overflow_hidden()
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .justify_between()
-                        .child(nowrap(caption(
-                            member.display_name(),
-                            palette.text_secondary,
-                        )))
-                        .child(caption(format!("{remaining}%"), palette.text_tertiary)),
-                )
-                .child(mini_progress_bar(palette, used, remaining)),
+                        .h_full()
+                        .w(relative(ratio))
+                        .rounded(px(3.0))
+                        .bg(bar_fill(palette, remaining)),
+                ),
         );
     }
-    rows.into_any_element()
+    row.into_any_element()
+}
+
+fn preview_group_brick(
+    driver: ProviderKind,
+    group_name: Option<&str>,
+    brick_id: &str,
+    ui: &UiState,
+    limits: &RateLimitsSnapshot<'_>,
+    palette: &Palette,
+) -> AnyElement {
+    let members = home_gallery::group_members(&ui.settings.instances, driver, group_name);
+    if brick_id == history_brick_id(driver) {
+        let synthetic = RateLimits {
+            quota_history: crate::quota::groups::history_series(&members, limits.0),
+            ..RateLimits::default()
+        };
+        return preview_history(driver, &synthetic, palette);
+    }
+    if brick_id == usage_brick_id(driver) {
+        let usage_members: Vec<ProviderId> = members
+            .iter()
+            .copied()
+            .filter(|id| ui.usage_stats_provider_enabled(*id))
+            .collect();
+        let synthetic = RateLimits {
+            usage: crate::quota::groups::usage(&usage_members, limits.0).unwrap_or_default(),
+            ..RateLimits::default()
+        };
+        return preview_usage(&synthetic, palette);
+    }
+
+    let (total_remaining, capacity, segments, live) =
+        match crate::quota::groups::quota(&members, limits.0, brick_id) {
+            Some(quota) => {
+                let remaining = quota.remaining();
+                let capacity = quota.capacity();
+                let segments = quota
+                    .segments
+                    .iter()
+                    .map(|segment| segment.remaining)
+                    .collect::<Vec<_>>();
+                (remaining, capacity, segments, true)
+            }
+            None => {
+                let samples = [68_u8, 42, 82];
+                let count = members.len().max(2);
+                let segments = (0..count)
+                    .map(|idx| samples[idx % samples.len()])
+                    .collect::<Vec<_>>();
+                let remaining: usize = segments.iter().map(|v| usize::from(*v)).sum();
+                (remaining, count * 100, segments, false)
+            }
+        };
+
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_baseline()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .gap(px(4.0))
+                .child(body_strong(
+                    format!("{total_remaining}%"),
+                    if live {
+                        palette.accent_text
+                    } else {
+                        palette.text_secondary
+                    },
+                ))
+                .child(caption(format!("/ {capacity}%"), palette.text_tertiary)),
+        )
+        .when(!live, |el| {
+            el.child(caption(
+                crate::i18n::tr("home-widget-sample"),
+                palette.text_tertiary,
+            ))
+        });
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(header)
+        .child(mini_segmented_bars(palette, &segments))
+        .into_any_element()
 }
 
 fn brick_window<'a>(

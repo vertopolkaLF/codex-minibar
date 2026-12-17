@@ -469,9 +469,15 @@ impl SettingsWindow {
         if in_multi_group {
             let driver = instance.driver;
             let group_name = instance.group_name().map(str::to_owned);
+            let group_key = crate::settings::HomeWidgetId::group(driver, group_name.as_deref());
             let group_shown = self
                 .settings
-                .shows_group_on_home(driver, group_name.as_deref());
+                .shows_group_on_home(driver, group_name.as_deref())
+                && self.settings.popup_visibility.group_visible_on_home(
+                    group_key.id(),
+                    driver,
+                    self.settings.usage_stats_enabled,
+                );
             rows.push(kit::toggle_row(
                 k,
                 format!("provider-{}-group-home", provider.id()),
@@ -482,6 +488,17 @@ impl SettingsWindow {
                     let group_name = group_name.clone();
                     this.edit(cx, move |settings| {
                         settings.set_group_show_on_home(driver, group_name.as_deref(), value);
+                        if value {
+                            let key =
+                                crate::settings::HomeWidgetId::group(driver, group_name.as_deref());
+                            if !settings.popup_visibility.group_visible_on_home(
+                                key.id(),
+                                driver,
+                                settings.usage_stats_enabled,
+                            ) {
+                                settings.popup_visibility.groups.remove(key.id());
+                            }
+                        }
                     });
                 }),
             ));

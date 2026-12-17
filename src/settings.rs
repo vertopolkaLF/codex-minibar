@@ -1076,6 +1076,10 @@ pub struct PopupVisibility {
     /// Per-instance choices, keyed by instance id and then brick id.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub instances: BTreeMap<String, BTreeMap<String, PopupSurfaceVisibility>>,
+    /// Per-group choices, keyed by `HomeWidgetId::group(driver, group_name).id()`
+    /// and then brick id.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, BTreeMap<String, PopupSurfaceVisibility>>,
 }
 
 impl PopupVisibility {
@@ -1102,6 +1106,7 @@ impl PopupVisibility {
         Self {
             bricks,
             instances: BTreeMap::new(),
+            groups: BTreeMap::new(),
         }
     }
 
@@ -1142,6 +1147,92 @@ impl PopupVisibility {
                     provider_tab,
                 },
             );
+    }
+
+    pub fn group_catalog_brick_ids(provider: ProviderKind) -> Vec<String> {
+        let descriptor = crate::providers::registry::descriptor(provider);
+        let mut ids = descriptor
+            .metrics
+            .iter()
+            .map(|metric| metric.id.to_string())
+            .collect::<Vec<_>>();
+        if crate::quota::history::supported(provider) {
+            ids.push(crate::providers::registry::history_brick_id(provider));
+        }
+        if descriptor.usage_stats.is_supported() {
+            ids.push(crate::providers::registry::usage_brick_id(provider));
+        }
+        ids
+    }
+
+    /// Visibility of a brick for one shared/named group, falling back to the driver default.
+    pub fn group_visibility_for(&self, group_key: &str, brick_id: &str) -> PopupSurfaceVisibility {
+        self.groups
+            .get(group_key)
+            .and_then(|bricks| bricks.get(brick_id))
+            .copied()
+            .unwrap_or_else(|| self.visibility_for(brick_id))
+    }
+
+    pub fn set_group_brick(
+        &mut self,
+        group_key: impl Into<String>,
+        brick_id: impl Into<String>,
+        all_tab: bool,
+        provider_tab: bool,
+    ) {
+        self.groups.entry(group_key.into()).or_default().insert(
+            brick_id.into(),
+            PopupSurfaceVisibility {
+                all_tab,
+                provider_tab,
+            },
+        );
+    }
+
+    pub fn is_visible_for_group(
+        &self,
+        group_key: &str,
+        brick_id: &str,
+        surface: PopupSurface,
+        show_provider_tabs: bool,
+    ) -> bool {
+        Self::surface_visible(
+            self.group_visibility_for(group_key, brick_id),
+            surface,
+            show_provider_tabs,
+        )
+    }
+
+    /// Whether any of a group's cards is shown on Home at all.
+    pub fn group_visible_on_home(
+        &self,
+        group_key: &str,
+        provider: ProviderKind,
+        include_usage: bool,
+    ) -> bool {
+        let usage_id = crate::providers::registry::usage_brick_id(provider);
+        let additional_prefix = format!(
+            "{}.additional.",
+            crate::providers::registry::descriptor(provider).id
+        );
+        Self::group_catalog_brick_ids(provider)
+            .iter()
+            .map(String::as_str)
+            .chain(
+                self.bricks
+                    .keys()
+                    .chain(
+                        self.groups
+                            .get(group_key)
+                            .into_iter()
+                            .flat_map(|m| m.keys()),
+                    )
+                    .map(String::as_str)
+                    .filter(|id| id.starts_with(&additional_prefix)),
+            )
+            .filter(|brick_id| include_usage || *brick_id != usage_id)
+            .any(|brick_id| self.group_visibility_for(group_key, brick_id).all_tab)
     }
 
     pub fn is_visible(
@@ -1272,6 +1363,11 @@ impl PopupVisibility {
             self.bricks.remove(&id);
             changed = true;
         }
+        let before_groups = self.groups.len();
+        self.groups.retain(|key, bricks| {
+            !bricks.is_empty() && HomeWidgetId(key.clone()).parse_group().is_some()
+        });
+        changed |= self.groups.len() != before_groups;
         changed
     }
 }
@@ -3516,6 +3612,92 @@ show_usage_stats = false
 
         assert!(visibility.retain_instances(&["claude-work"]));
         assert!(visibility.instances.is_empty());
+    }
+
+    #[test]
+    fn popup_cards_for_groups_are_independent_of_instances_and_round_trip() {
+        let mut visibility = PopupVisibility::build_defaults();
+        let group_key = HomeWidgetId::group(ProviderKind::Antigravity, None);
+        assert!(visibility.group_visible_on_home(group_key.id(), ProviderKind::Antigravity, true));
+        assert!(visibility.is_visible_for_group(
+            group_key.id(),
+            "antigravity.thirdParty",
+            PopupSurface::HomeTab,
+            true,
+        ));
+
+        // Instance overrides must not alter group visibility and vice versa.
+        visibility.set_instance_brick("antigravity", "antigravity.gemini", false, true);
+        assert!(visibility.is_visible_for_group(
+            group_key.id(),
+            "antigravity.gemini",
+            PopupSurface::HomeTab,
+            true,
+        ));
+
+        visibility.set_group_brick(group_key.id(), "antigravity.thirdParty", false, true);
+        assert!(!visibility.is_visible_for_group(
+            group_key.id(),
+            "antigravity.thirdParty",
+            PopupSurface::HomeTab,
+            true,
+        ));
+        assert!(visibility.is_visible_for_instance(
+            "antigravity",
+            "antigravity.thirdParty",
+            PopupSurface::HomeTab,
+            true,
+        ));
+
+        // Usage only keeps group_visible_on_home alive when include_usage is true.
+        for brick_id in PopupVisibility::group_catalog_brick_ids(ProviderKind::Antigravity) {
+            let show =
+                brick_id == crate::providers::registry::usage_brick_id(ProviderKind::Antigravity);
+            visibility.set_group_brick(group_key.id(), brick_id, show, true);
+        }
+        assert!(visibility.group_visible_on_home(group_key.id(), ProviderKind::Antigravity, true));
+        assert!(!visibility.group_visible_on_home(
+            group_key.id(),
+            ProviderKind::Antigravity,
+            false
+        ));
+
+        // Additional runtime bricks in group scope keep the group visible on Home.
+        let additional = crate::providers::registry::additional_limit_brick_id(
+            ProviderKind::Antigravity,
+            "runtime_lane",
+        );
+        visibility.set_group_brick(group_key.id(), &additional, true, true);
+        assert!(visibility.group_visible_on_home(group_key.id(), ProviderKind::Antigravity, false));
+
+        // Normalization keeps valid non-empty group keys and strips invalid/empty ones.
+        visibility
+            .groups
+            .insert("group:antigravity:Empty".into(), BTreeMap::new());
+        visibility.groups.insert(
+            "not-a-group".into(),
+            BTreeMap::from([(
+                "antigravity.gemini".into(),
+                PopupSurfaceVisibility::both(true),
+            )]),
+        );
+        assert!(visibility.normalize());
+        assert!(visibility.groups.contains_key(group_key.id()));
+        assert!(!visibility.groups.contains_key("group:antigravity:Empty"));
+        assert!(!visibility.groups.contains_key("not-a-group"));
+
+        // Serialization omits empty groups, round-trips non-empty groups, and handles legacy TOML.
+        let mut settings = Settings::default();
+        let empty_toml = toml::to_string(&settings).unwrap();
+        assert!(!empty_toml.contains("[popup_visibility.groups"));
+
+        settings.popup_visibility = visibility.clone();
+        let encoded = toml::to_string(&settings).unwrap();
+        let decoded: Settings = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.popup_visibility.groups, visibility.groups);
+
+        let legacy: PopupVisibility = toml::from_str("").unwrap();
+        assert!(legacy.groups.is_empty());
     }
 
     #[test]

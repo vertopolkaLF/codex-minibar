@@ -359,7 +359,10 @@ fn save_account_group(
         let old_home = crate::settings::HomeWidgetId::group(driver, Some(original));
         let new_home = crate::settings::HomeWidgetId::group(driver, Some(name));
         if let Some(show) = settings.group_show_on_home.remove(old_home.id()) {
-            settings.group_show_on_home.insert(new_home.0, show);
+            settings.group_show_on_home.insert(new_home.0.clone(), show);
+        }
+        if let Some(bricks) = settings.popup_visibility.groups.remove(old_home.id()) {
+            settings.popup_visibility.groups.insert(new_home.0, bricks);
         }
         for widget in settings
             .taskbar
@@ -395,6 +398,7 @@ fn disband_account_group(settings: &mut Settings, driver: ProviderKind, name: &s
     }
     let home_key = crate::settings::HomeWidgetId::group(driver, Some(name));
     settings.group_show_on_home.remove(home_key.id());
+    settings.popup_visibility.groups.remove(home_key.id());
     for widget in settings
         .taskbar
         .widgets
@@ -1993,5 +1997,35 @@ mod group_tests {
         assert_eq!(settings.taskbar.widgets[1].group_name(), Some("Personal"));
         assert!(settings.taskbar.widgets[2].enabled);
         assert_eq!(settings.taskbar.widgets[2].account_group, None);
+    }
+
+    #[test]
+    fn rename_and_disband_account_group_sync_group_popup_visibility() {
+        let driver = ProviderKind::Antigravity;
+        let mut settings = Settings::default();
+        let main = ProviderId::primary(driver);
+        let backup = settings.add_instance(ProviderInstance::new(driver, "Backup"));
+        save_account_group(&mut settings, driver, "", "TeamA", &[main, backup]).unwrap();
+
+        let key_a = crate::settings::HomeWidgetId::group(driver, Some("TeamA"));
+        settings.popup_visibility.set_group_brick(
+            key_a.id(),
+            "antigravity.thirdParty",
+            false,
+            true,
+        );
+
+        save_account_group(&mut settings, driver, "TeamA", "TeamB", &[main, backup]).unwrap();
+        let key_b = crate::settings::HomeWidgetId::group(driver, Some("TeamB"));
+        assert!(!settings.popup_visibility.groups.contains_key(key_a.id()));
+        assert!(
+            !settings
+                .popup_visibility
+                .group_visibility_for(key_b.id(), "antigravity.thirdParty")
+                .all_tab
+        );
+
+        disband_account_group(&mut settings, driver, "TeamB");
+        assert!(!settings.popup_visibility.groups.contains_key(key_b.id()));
     }
 }

@@ -408,7 +408,7 @@ pub(crate) struct PopupRoot {
     pub(super) widget_drag: Option<HomeWidgetId>,
     pub(super) widget_drop: Option<(HomeWidgetId, Option<usize>)>,
     pub(super) gallery_drag_over: Option<super::home::GalleryDropHover>,
-    pub(super) brick_drag: Option<(ProviderId, String)>,
+    pub(super) brick_drag: Option<(super::home::HomeBrickTarget, String)>,
     pub(super) tab_drag: Option<PopupView>,
     pub(super) tab_drop: Option<PopupView>,
     pub(super) refresh_started: Option<Instant>,
@@ -2700,8 +2700,8 @@ impl Render for PopupRoot {
                             this.widget_drop = None;
                             this.remove_home_section(widget, cx);
                             cx.stop_active_drag(window);
-                        } else if let Some((provider, brick_id)) = this.brick_drag.take() {
-                            this.remove_home_brick(provider, brick_id, cx);
+                        } else if let Some((target, brick_id)) = this.brick_drag.take() {
+                            this.remove_home_brick(target, brick_id, cx);
                             cx.stop_active_drag(window);
                         }
                     } else {
@@ -2728,8 +2728,8 @@ impl Render for PopupRoot {
                         this.widget_drop = None;
                         this.remove_home_section(widget, cx);
                         cx.stop_active_drag(window);
-                    } else if let Some((provider, brick_id)) = this.brick_drag.take() {
-                        this.remove_home_brick(provider, brick_id, cx);
+                    } else if let Some((target, brick_id)) = this.brick_drag.take() {
+                        this.remove_home_brick(target, brick_id, cx);
                         cx.stop_active_drag(window);
                     }
                 } else {

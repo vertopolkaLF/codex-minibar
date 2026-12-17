@@ -1421,6 +1421,13 @@ pub(crate) fn home_widget_group_anchor_for_settings(
     if !settings.shows_group_on_home(driver, group_name) {
         return None;
     }
+    if !settings.popup_visibility.group_visible_on_home(
+        widget.id(),
+        driver,
+        settings.usage_stats_enabled,
+    ) {
+        return None;
+    }
     let mut members = settings.instances.iter().filter(|instance| {
         instance.enabled
             && instance.driver == driver

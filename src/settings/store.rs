@@ -239,23 +239,29 @@ fn merge_visibility(
     after: &PopupVisibility,
 ) {
     merge_entries(&mut current.bricks, &before.bricks, &after.bricks);
+    merge_scoped_entries(&mut current.instances, &before.instances, &after.instances);
+    merge_scoped_entries(&mut current.groups, &before.groups, &after.groups);
+}
+
+fn merge_scoped_entries(
+    current: &mut BTreeMap<String, BTreeMap<String, super::PopupSurfaceVisibility>>,
+    before: &BTreeMap<String, BTreeMap<String, super::PopupSurfaceVisibility>>,
+    after: &BTreeMap<String, BTreeMap<String, super::PopupSurfaceVisibility>>,
+) {
     let empty = BTreeMap::new();
-    let ids = before.instances.keys().chain(
-        after
-            .instances
-            .keys()
-            .filter(|id| !before.instances.contains_key(*id)),
-    );
+    let ids = before
+        .keys()
+        .chain(after.keys().filter(|id| !before.contains_key(*id)));
     for id in ids {
-        let old = before.instances.get(id).unwrap_or(&empty);
-        let new = after.instances.get(id).unwrap_or(&empty);
+        let old = before.get(id).unwrap_or(&empty);
+        let new = after.get(id).unwrap_or(&empty);
         if old == new {
             continue;
         }
-        let bricks = current.instances.entry(id.clone()).or_default();
+        let bricks = current.entry(id.clone()).or_default();
         merge_entries(bricks, old, new);
         if bricks.is_empty() {
-            current.instances.remove(id);
+            current.remove(id);
         }
     }
 }
@@ -495,14 +501,29 @@ mod tests {
         window
             .popup_visibility
             .set_instance_brick("codex", "codex.session", false, true);
+        let mut group_edit = before.clone();
+        group_edit.popup_visibility.set_group_brick(
+            "group:antigravity",
+            "antigravity.thirdParty",
+            false,
+            true,
+        );
 
-        for (first, second) in [(&discovered, &window), (&window, &discovered)] {
+        for (first, second, third) in [
+            (&discovered, &window, &group_edit),
+            (&window, &group_edit, &discovered),
+            (&group_edit, &discovered, &window),
+        ] {
             let mut committed = before.clone();
             Patch::between(&before, first)
                 .unwrap()
                 .apply(&mut committed)
                 .unwrap();
             Patch::between(&before, second)
+                .unwrap()
+                .apply(&mut committed)
+                .unwrap();
+            Patch::between(&before, third)
                 .unwrap()
                 .apply(&mut committed)
                 .unwrap();
@@ -513,6 +534,10 @@ mod tests {
             assert_eq!(
                 committed.popup_visibility.instances,
                 window.popup_visibility.instances
+            );
+            assert_eq!(
+                committed.popup_visibility.groups,
+                group_edit.popup_visibility.groups
             );
         }
     }

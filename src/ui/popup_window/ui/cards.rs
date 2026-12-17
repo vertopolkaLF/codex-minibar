@@ -416,7 +416,13 @@ impl PopupRoot {
         {
             let unique_key = self.home_card_unique_key(card_spec, &brick_id, scope, index);
             return self.wrap_editable_home_card(
-                provider, brick_id, unique_key, element, false, window, cx,
+                super::home::HomeBrickTarget::Provider(provider),
+                brick_id,
+                unique_key,
+                element,
+                false,
+                window,
+                cx,
             );
         }
         element
@@ -439,9 +445,9 @@ impl PopupRoot {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn wrap_editable_home_card(
+    pub(super) fn wrap_editable_home_card(
         &mut self,
-        provider: ProviderId,
+        target: super::home::HomeBrickTarget,
         brick_id: String,
         unique_key: String,
         element: AnyElement,
@@ -449,8 +455,9 @@ impl PopupRoot {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let scope_id = target.scope_id();
         let reveal = self.fx.toggle(
-            fx::key(("home-brick-edit", provider.id(), &unique_key)),
+            fx::key(("home-brick-edit", &scope_id, &unique_key)),
             self.home_editing,
             fx::FAST,
         );
@@ -461,41 +468,63 @@ impl PopupRoot {
         let active = self
             .brick_drag
             .as_ref()
-            .is_some_and(|(drag_p, drag_b)| *drag_p == provider && drag_b == &brick_id);
+            .is_some_and(|(drag_t, drag_b)| *drag_t == target && drag_b == &brick_id);
         let dim = self.fx.toggle(
-            fx::key(("home-brick-drag-dim", provider.id(), &unique_key)),
+            fx::key(("home-brick-drag-dim", &scope_id, &unique_key)),
             active,
             fx::FAST,
         );
-        let discovered: std::collections::BTreeMap<String, String> =
-            crate::providers::registry::discovered_additional_brick_labels(
-                provider.kind(),
-                self.limits.get(provider),
-            )
-            .into_iter()
-            .collect();
+        let discovered: std::collections::BTreeMap<String, String> = match &target {
+            super::home::HomeBrickTarget::Provider(provider) => {
+                crate::providers::registry::discovered_additional_brick_labels(
+                    target.driver(),
+                    self.limits.get(*provider),
+                )
+                .into_iter()
+                .collect()
+            }
+            super::home::HomeBrickTarget::Group { driver, group_name } => {
+                let mut map = std::collections::BTreeMap::new();
+                for member in crate::ui::popup_window::home_gallery::group_members(
+                    &self.ui.settings.instances,
+                    *driver,
+                    group_name.as_deref(),
+                ) {
+                    for (id, label) in
+                        crate::providers::registry::discovered_additional_brick_labels(
+                            *driver,
+                            self.limits.get(member),
+                        )
+                    {
+                        map.entry(id).or_insert(label);
+                    }
+                }
+                map
+            }
+        };
         let label = crate::providers::registry::settings_brick_label(
-            provider.kind(),
+            target.driver(),
             &brick_id,
             &discovered,
         );
         let drag = super::home::BrickDrag {
-            provider,
+            target: target.clone(),
             brick_id: brick_id.clone(),
             label: label.into(),
             palette: palette.clone(),
             source_window: window.window_handle().window_id(),
         };
-        let remove_brick_id = brick_id.clone();
-        let remove_hover_id = fx::key(("home-brick-remove", provider.id(), &unique_key));
+        let remove_target = target;
+        let remove_brick_id = brick_id;
+        let remove_hover_id = fx::key(("home-brick-remove", &scope_id, &unique_key));
         let remove_hover = self.fx.toggle(
-            fx::key(("home-brick-remove-fx", provider.id(), &unique_key)),
+            fx::key(("home-brick-remove-fx", &scope_id, &unique_key)),
             self.hovered(remove_hover_id),
             fx::FASTER,
         );
         let root = cx.entity();
         let mut wrapper = div()
-            .id(eid(format!("home-brick-{}-{unique_key}", provider.id())))
+            .id(eid(format!("home-brick-{scope_id}-{unique_key}")))
             .relative();
         if ring_tile {
             wrapper = wrapper.flex_1().min_w_0();
@@ -506,10 +535,10 @@ impl PopupRoot {
             .opacity(1.0 - 0.5 * dim)
             .cursor_grab()
             .on_drag(drag, move |drag, _, _, cx| {
-                let provider = drag.provider;
+                let drag_target = drag.target.clone();
                 let brick_id = drag.brick_id.clone();
                 root.update(cx, |root, cx| {
-                    root.brick_drag = Some((provider, brick_id));
+                    root.brick_drag = Some((drag_target, brick_id));
                     root.tip = None;
                     cx.notify();
                 });
@@ -518,10 +547,7 @@ impl PopupRoot {
             .child(element)
             .child(
                 div()
-                    .id(eid(format!(
-                        "home-brick-remove-{}-{unique_key}",
-                        provider.id()
-                    )))
+                    .id(eid(format!("home-brick-remove-{scope_id}-{unique_key}")))
                     .occlude()
                     .absolute()
                     .top(px(6.0))
@@ -552,7 +578,7 @@ impl PopupRoot {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
-                        this.remove_home_brick(provider, remove_brick_id.clone(), cx);
+                        this.remove_home_brick(remove_target.clone(), remove_brick_id.clone(), cx);
                     }))
                     .child(icon(
                         "fluent-dismiss",
@@ -655,7 +681,7 @@ impl PopupRoot {
                         )
                     };
                     let wrapped = self.wrap_editable_home_card(
-                        provider,
+                        super::home::HomeBrickTarget::Provider(provider),
                         brick_id.clone(),
                         key.clone(),
                         card_el,
@@ -703,7 +729,7 @@ impl PopupRoot {
                         cx,
                     );
                     out.push(self.wrap_editable_home_card(
-                        provider,
+                        super::home::HomeBrickTarget::Provider(provider),
                         crate::providers::registry::resets_brick_id(provider.kind()),
                         expansion_key.clone(),
                         card_el,

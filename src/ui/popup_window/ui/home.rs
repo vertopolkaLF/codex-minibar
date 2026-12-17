@@ -14,6 +14,7 @@ use super::{
     theme::Palette,
 };
 use crate::providers::instances::ProviderId;
+use crate::providers::registry::ProviderKind;
 use crate::settings::choice::Choice;
 use crate::ui::gui::{color::HslaExt, fx};
 use crate::ui::popup_window::{home_gallery, model::*, *};
@@ -68,10 +69,38 @@ impl Render for WidgetDrag {
     }
 }
 
+/// Owner of an editable Home card brick: either a single account or a group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HomeBrickTarget {
+    Provider(ProviderId),
+    Group {
+        driver: ProviderKind,
+        group_name: Option<String>,
+    },
+}
+
+impl HomeBrickTarget {
+    pub(super) fn driver(&self) -> ProviderKind {
+        match self {
+            Self::Provider(provider) => provider.kind(),
+            Self::Group { driver, .. } => *driver,
+        }
+    }
+
+    pub(super) fn scope_id(&self) -> String {
+        match self {
+            Self::Provider(provider) => provider.id().to_owned(),
+            Self::Group { driver, group_name } => {
+                HomeWidgetId::group(*driver, group_name.as_deref()).0
+            }
+        }
+    }
+}
+
 /// Payload carried while an individual Home card brick is dragged out to remove.
 #[derive(Clone)]
 pub(super) struct BrickDrag {
-    pub(super) provider: ProviderId,
+    pub(super) target: HomeBrickTarget,
     pub(super) brick_id: String,
     pub(super) label: SharedString,
     pub(super) palette: Palette,
@@ -880,16 +909,11 @@ impl PopupRoot {
     ) {
         self.gallery_drag_over = None;
         let (target_widget, target_column) = self.resolve_gallery_drop_target(position);
-        let limits = match &item {
-            home_gallery::HomeCatalogItem::Brick { provider, .. } => {
-                Some(self.limits.get(*provider).clone())
-            }
-            _ => None,
-        };
+        let limits = Rc::clone(&self.limits);
         self.apply_gallery_mutation(cx, move |settings| {
             home_gallery::add_catalog_item_to_home(
                 settings,
-                limits.as_ref(),
+                Some(limits.as_ref()),
                 &item,
                 target_widget.as_ref(),
                 target_column,
@@ -903,27 +927,44 @@ impl PopupRoot {
         cx: &mut Context<Self>,
     ) {
         self.gallery_drag_over = None;
-        let limits = match &item {
-            home_gallery::HomeCatalogItem::Brick { provider, .. } => {
-                Some(self.limits.get(*provider).clone())
-            }
-            _ => None,
-        };
+        let limits = Rc::clone(&self.limits);
         self.apply_gallery_mutation(cx, move |settings| {
-            home_gallery::add_catalog_item_to_home(settings, limits.as_ref(), &item, None, None);
+            home_gallery::add_catalog_item_to_home(
+                settings,
+                Some(limits.as_ref()),
+                &item,
+                None,
+                None,
+            );
         });
     }
 
-    pub(crate) fn remove_home_brick(
+    pub(super) fn remove_home_brick(
         &mut self,
-        provider: ProviderId,
+        target: HomeBrickTarget,
         brick_id: String,
         cx: &mut Context<Self>,
     ) {
         self.brick_drag = None;
-        let snapshot = self.limits.get(provider).clone();
-        self.apply_gallery_mutation(cx, move |settings| {
-            home_gallery::remove_brick_from_home(settings, Some(&snapshot), provider, &brick_id);
+        let limits = Rc::clone(&self.limits);
+        self.apply_gallery_mutation(cx, move |settings| match &target {
+            HomeBrickTarget::Provider(provider) => {
+                home_gallery::remove_brick_from_home(
+                    settings,
+                    Some(limits.get(*provider)),
+                    *provider,
+                    &brick_id,
+                );
+            }
+            HomeBrickTarget::Group { driver, group_name } => {
+                home_gallery::remove_group_brick_from_home(
+                    settings,
+                    Some(limits.as_ref()),
+                    *driver,
+                    group_name.as_deref(),
+                    &brick_id,
+                );
+            }
         });
     }
 

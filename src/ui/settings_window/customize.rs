@@ -319,7 +319,18 @@ impl SettingsWindow {
     ) -> AnyElement {
         let provider = instance.driver;
         let instance_id = instance.provider_id();
-        let show_on_home = instance.show_on_home;
+        let in_multi_group = self
+            .settings
+            .instances
+            .iter()
+            .filter(|other| other.enabled && instance.same_group(other))
+            .count()
+            >= 2;
+        let show_on_home = if in_multi_group {
+            instance.show_individually_on_home
+        } else {
+            instance.show_on_home
+        };
         let visibility = self.settings.popup_visibility.clone();
         let extra_ids = visibility
             .bricks
