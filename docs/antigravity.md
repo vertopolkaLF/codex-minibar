@@ -13,7 +13,8 @@ In Settings > Providers, add an Antigravity instance for each account. Set
 `<T3CODE_HOME>/userdata/providers/antigravity/<profile>` that contains
 `antigravity-acp`.
 
-Minibar lists T3 Code accounts in a separate section under Settings > Providers.
+Enabled T3 Code accounts appear in a collapsible section at the top of
+Settings > Providers. Disabled accounts share the icon row at the bottom.
 It checks `<T3CODE_HOME>/userdata/settings.json` at startup, after settings
 changes and once a minute. The default home is `~/.t3`. The Antigravity
 profile directory is the SHA-256 of the T3 Code instance ID.

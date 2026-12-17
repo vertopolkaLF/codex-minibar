@@ -10,8 +10,8 @@ use std::{
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollEvent,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
-    WindowControlArea, div, point, prelude::FluentBuilder, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    Transformation, Window, WindowControlArea, div, point, prelude::FluentBuilder, px, radians,
 };
 
 use super::widget_list::ListEditor;
@@ -32,6 +32,7 @@ use crate::ui::gui::{
 };
 use crate::update::UpdatePhase;
 
+const T3_SECTION: &str = "providers-t3";
 const SIDEBAR_WIDTH: f32 = 264.0;
 /// The sidebar narrows to this width in the minimum-size window.
 const SIDEBAR_MIN_WIDTH: f32 = 208.0;
@@ -232,7 +233,7 @@ impl SettingsWindow {
             status_revision: 0,
             language: crate::i18n::current_language(),
             provider_dialog: None,
-            expanded: HashSet::new(),
+            expanded: HashSet::from([T3_SECTION.to_owned()]),
             notice: None,
             notice_task: None,
             log: SharedString::default(),
@@ -776,9 +777,74 @@ impl SettingsWindow {
             list = list.child(self.provider_nav_item(k, instance, &instances, selected, cx));
         }
         list = list.children(Self::nav_indicator(k, "providers", selected_index));
+        let open = self.is_expanded(T3_SECTION);
+        let turn = k.fx.toggle(fx::key(T3_SECTION), open, fx::NORMAL);
+        let height = k.fx.value(
+            fx::key("t3-provider-height"),
+            if open && !synced.is_empty() {
+                synced.len() as f32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP) - NAV_ITEM_GAP
+            } else {
+                0.0
+            },
+            fx::NORMAL,
+        );
         let list = div()
             .flex()
             .flex_col()
+            .children(kit::collapsible(
+                k,
+                fx::key("t3-section"),
+                !synced.is_empty(),
+                |k| {
+                    let header = kit::hover_bg(
+                        k,
+                        div().id(T3_SECTION),
+                        kit::hover_key(T3_SECTION),
+                        gpui::transparent_black(),
+                        theme.subtle_hover,
+                    )
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(32.0))
+                    .px(px(14.0))
+                    .rounded(px(kit::CONTROL_RADIUS))
+                    .cursor_pointer()
+                    .text_size(px(13.0))
+                    .text_color(theme.text_secondary)
+                    .child("T3 Code")
+                    .child(
+                        icon("caret-right", 12.0, theme.text_secondary).with_transformation(
+                            Transformation::rotate(radians(std::f32::consts::FRAC_PI_2 * turn)),
+                        ),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_expanded(T3_SECTION, !open);
+                        cx.notify();
+                    }));
+                    let index = synced
+                        .iter()
+                        .position(|i| Some(i.provider_id()) == selected);
+                    let mut rows = div().relative().flex().flex_col().gap(px(NAV_ITEM_GAP));
+                    for instance in synced {
+                        rows = rows
+                            .child(self.provider_nav_item(k, instance, &instances, selected, cx));
+                    }
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(header)
+                        .child(
+                            div().h(px(height)).overflow_hidden().child(
+                                rows.children(Self::nav_indicator(k, "t3-providers", index)),
+                            ),
+                        )
+                        .when(!enabled.is_empty() || !disabled.is_empty(), |el| {
+                            el.child(div().h(px(1.0)).mx(px(14.0)).my(px(10.0)).bg(theme.divider))
+                        })
+                        .into_any_element()
+                },
+            ))
             .child(list)
             .when(!disabled.is_empty(), |el| {
                 let tiles = disabled
@@ -798,35 +864,6 @@ impl SettingsWindow {
                         .children(tiles),
                 )
             });
-
-        let list = list.when(!synced.is_empty(), |el| {
-            let selected_index = synced
-                .iter()
-                .position(|i| Some(i.provider_id()) == selected);
-            let height = k.fx.value(
-                fx::key("t3-provider-height"),
-                synced.len() as f32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP) - NAV_ITEM_GAP,
-                fx::NORMAL,
-            );
-            let mut rows = div().relative().flex().flex_col().gap(px(NAV_ITEM_GAP));
-            for instance in synced {
-                rows = rows.child(self.provider_nav_item(k, instance, &instances, selected, cx));
-            }
-            el.child(div().h(px(1.0)).mx(px(14.0)).my(px(10.0)).bg(theme.divider))
-                .child(
-                    div()
-                        .mx(px(14.0))
-                        .mb(px(6.0))
-                        .text_size(px(13.0))
-                        .text_color(theme.text_secondary)
-                        .child("T3 Code"),
-                )
-                .child(
-                    div().h(px(height)).overflow_hidden().child(
-                        rows.children(Self::nav_indicator(k, "t3-providers", selected_index)),
-                    ),
-                )
-        });
 
         let back = Self::h(cx, |this, (), _, cx| this.leave_providers(cx));
         let back_enabled = self.provider_dialog.is_none();
@@ -1102,8 +1139,9 @@ impl SettingsWindow {
         } else {
             theme.glyph()
         };
-        let badge = crate::providers::instances::shares_driver(instance, instances)
-            .then(|| instance.badge());
+        let badge = (instance.t3_id.is_some()
+            || crate::providers::instances::shares_driver(instance, instances))
+        .then(|| instance.badge());
         let tile_id = format!("nav-provider-{}", instance.id);
         let (rest, target) = if is_selected {
             (theme.accent_soft, theme.accent_soft)
@@ -1176,9 +1214,10 @@ impl SettingsWindow {
                 .into_iter()
                 .filter(|provider| {
                     settings.is_enabled(*provider) == enabled
-                        && settings
-                            .instance(*provider)
-                            .is_some_and(|i| i.t3_id.is_none())
+                        && (!enabled
+                            || settings
+                                .instance(*provider)
+                                .is_some_and(|i| i.t3_id.is_none()))
                 })
                 .collect();
             settings.reorder_providers(from, to, &group);
