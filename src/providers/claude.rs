@@ -100,6 +100,33 @@ pub fn cli_available(explicit: Option<&Path>) -> Option<PathBuf> {
         .next()
 }
 
+#[derive(Default)]
+struct ClaudeWorkerActivator {
+    app_path: Option<PathBuf>,
+    binary_path: Option<PathBuf>,
+    config_folder: Option<PathBuf>,
+}
+
+impl ClaudeWorkerActivator {
+    // Desktop replaces versioned directories while the worker stays alive.
+    fn executable(&self) -> Option<PathBuf> {
+        if self.config_folder.is_some() {
+            cli_available(self.binary_path.as_deref())
+        } else {
+            desktop::bundled_cli_at(self.app_path.as_deref())
+                .or_else(|| cli_available(self.binary_path.as_deref()))
+        }
+    }
+}
+
+impl Activator for ClaudeWorkerActivator {
+    fn activate(&mut self) -> Result<()> {
+        ClaudeActivator::new(self.executable())
+            .with_config_folder(self.config_folder.clone())
+            .activate_minimal()
+    }
+}
+
 /// Starts Claude Code's five-hour window with the smallest supported prompt.
 pub struct ClaudeActivator {
     timeout: Duration,
@@ -138,6 +165,12 @@ impl ClaudeActivator {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let mut child = crate::providers::support::spawn_command(command)
+            .inspect_err(|error| {
+                crate::platform::logger::info(format!(
+                    "Claude activation could not launch {}: {error}",
+                    program.display()
+                ));
+            })
             .context("launch Claude activation through `claude`")?;
         let status = crate::providers::support::wait_with_timeout(&mut child, self.timeout)
             .context("wait for Claude activation")?
@@ -182,13 +215,12 @@ pub(crate) static DRIVER: Driver = Driver {
 };
 
 fn start_worker(instance: &ProviderInstance, options: WorkerOptions) -> Result<WorkerHandle> {
-    let folder = instance.config_folder();
-    let executable = if folder.is_none() {
-        desktop::bundled_cli_at(instance.app_path.as_deref())
-            .or_else(|| cli_available(instance.binary_path.as_deref()))
-    } else {
-        executable_for(instance.binary_path.as_deref(), folder.as_deref())
+    let activator = ClaudeWorkerActivator {
+        app_path: instance.app_path.clone(),
+        binary_path: instance.binary_path.clone(),
+        config_folder: instance.config_folder(),
     };
+    let executable = activator.executable();
     crate::platform::logger::info(format!(
         "{} executable: {}",
         instance.provider_id().display_name(),
@@ -197,7 +229,6 @@ fn start_worker(instance: &ProviderInstance, options: WorkerOptions) -> Result<W
             .map_or("none".into(), |path| path.display().to_string())
     ));
     let client = ClaudeClient::for_instance(instance);
-    let activator = ClaudeActivator::new(executable).with_config_folder(folder);
     Ok(crate::providers::worker::start_worker(
         client.clone(),
         client,
@@ -2207,6 +2238,26 @@ mod tests {
         assert_eq!(written["claudeAiOauth"]["accessToken"], "new");
         assert_eq!(written["other"], 1);
         assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn activation_follows_desktop_updates_without_restarting_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let activator = ClaudeWorkerActivator {
+            app_path: Some(root.path().to_owned()),
+            ..Default::default()
+        };
+        for version in ["99999.0.1", "99999.0.2"] {
+            let exe = root
+                .path()
+                .join("claude-code")
+                .join(version)
+                .join("build/claude.exe");
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(&exe, []).unwrap();
+            assert_eq!(activator.executable().as_deref(), Some(exe.as_path()));
+            fs::remove_file(exe).unwrap();
+        }
     }
 
     #[test]
