@@ -207,7 +207,7 @@ impl SettingsWindow {
         });
         Self {
             update_phase: state.updates.snapshot(),
-            live: LiveProviderData::from_limits(&state.current_limits()),
+            live: LiveProviderData::from_limits(&state.current_limits().for_display()),
             backdrop: super::backdrop::Backdrop::install(window, super::WINDOW_MAX_SIZE),
             state,
             settings,

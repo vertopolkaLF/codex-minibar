@@ -197,7 +197,7 @@ pub(crate) fn preview(
 /// Publishes the latest limits snapshot.
 pub fn publish_limits(limits: &ProviderLimits) {
     #[cfg(windows)]
-    host::publish(host::Message::Limits(limits.clone()));
+    host::publish(host::Message::Limits(limits.clone().for_display()));
     #[cfg(not(windows))]
     let _ = limits;
 }

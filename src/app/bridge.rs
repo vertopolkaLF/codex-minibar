@@ -420,7 +420,7 @@ impl Bridge {
         self.drain_usage_actions();
         if let Err(error) = self
             .tray
-            .refresh_system_theme(&self.widgets, &self.state.current_limits())
+            .refresh_system_theme(&self.widgets, &self.state.current_limits().for_display())
         {
             self.ui.set_popup_error(error.to_string());
             self.ui_changed = true;
@@ -494,7 +494,7 @@ impl Bridge {
     /// Hands the live quota snapshot to every surface besides the popup,
     /// which re-reads it with each publish.
     fn sync_limits(&mut self) {
-        let limits = self.state.current_limits();
+        let limits = self.state.current_limits().for_display();
         self.sync_tray(&limits);
         crate::surfaces::taskbar::publish_limits(&limits);
         crate::ui::settings_window::publish_limits(&limits);
@@ -697,7 +697,7 @@ impl Bridge {
             UpdatePhase::Available(update) => Some(update.version.clone()),
             _ => None,
         };
-        self.sync_tray(&self.state.current_limits());
+        self.sync_tray(&self.state.current_limits().for_display());
     }
 
     fn drain_streamdeck(&mut self) {

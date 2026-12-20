@@ -227,6 +227,16 @@ impl PaceTip {
 }
 
 impl LimitWindow {
+    pub(crate) fn blocks_session(&self, kind: ProviderKind) -> bool {
+        // Antigravity can still report a fresh session near weekly exhaustion.
+        let floor = if kind == ProviderKind::Antigravity {
+            2
+        } else {
+            0
+        };
+        self.remaining_percent().is_some_and(|left| left <= floor)
+    }
+
     pub fn remaining_percent(&self) -> Option<u8> {
         self.used_percent
             .map(|used| 100u8.saturating_sub(used.min(100)))
@@ -375,6 +385,14 @@ pub struct ProviderLimits {
 }
 
 impl ProviderLimits {
+    /// Apply availability only to display copies, never the stored usage history.
+    pub(crate) fn for_display(mut self) -> Self {
+        for (provider, limits) in &mut self.values {
+            limits.apply_session_availability(provider.kind());
+        }
+        self
+    }
+
     pub fn get(&self, provider: ProviderId) -> &RateLimits {
         static EMPTY: std::sync::OnceLock<RateLimits> = std::sync::OnceLock::new();
         self.values
@@ -460,13 +478,39 @@ impl RateLimits {
         }
     }
 
-    /// True when the weekly quota that gates `pool` reports no remaining capacity.
+    pub(crate) fn apply_session_availability(&mut self, kind: ProviderKind) {
+        if kind != ProviderKind::Antigravity {
+            return;
+        }
+        for pool in [ActivationPool::Primary, ActivationPool::Secondary] {
+            let Some(weekly) = crate::providers::registry::limit_group_for_pool(kind, pool)
+                .and_then(|group| group.weekly)
+                .and_then(|source| source.window(self))
+                .filter(|window| window.blocks_session(kind))
+            else {
+                continue;
+            };
+            let reset = crate::quota::groups::exhausted_session_reset(
+                Some(self.activation_window(pool)),
+                weekly,
+            );
+            let session = match pool {
+                ActivationPool::Primary => &mut self.primary,
+                ActivationPool::Secondary => &mut self.secondary,
+            };
+            session.used_percent = Some(100);
+            session.resets_at = reset;
+            session.duration_minutes = Some(300);
+        }
+    }
+
+    /// True when the weekly quota blocks the session for this pool.
     pub fn weekly_exhausted_for(&self, kind: ProviderKind, pool: ActivationPool) -> bool {
         if let Some(group) = crate::providers::registry::limit_group_for_pool(kind, pool) {
             return group
                 .weekly
                 .and_then(|source| source.window(self))
-                .is_some_and(|window| window.remaining_percent() == Some(0));
+                .is_some_and(|window| window.blocks_session(kind));
         }
         pool == ActivationPool::Primary && self.weekly_exhausted()
     }

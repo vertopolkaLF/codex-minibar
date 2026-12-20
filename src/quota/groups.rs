@@ -77,7 +77,7 @@ pub(crate) fn quota(members: &[ProviderId], limits: &ProviderLimits, id: &str) -
     for &provider in members {
         let account_limits = limits.get(provider);
         let exhausted_weekly = registry::backing_weekly_window(provider.kind(), account_limits, id)
-            .filter(|window| window.remaining_percent() == Some(0));
+            .filter(|window| window.blocks_session(provider.kind()));
         if let Some(metric) = widget_data::resolve_metric(provider, account_limits, id)
             .filter(|metric| metric.resolved_id == id)
             && let Some(raw_remaining) = metric.window.remaining_percent()
@@ -514,7 +514,7 @@ mod tests {
             id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
             title: "Gemini weekly".into(),
             window: LimitWindow {
-                used_percent: Some(98),
+                used_percent: Some(97),
                 resets_at: Some(stacy_weekly_reset),
                 duration_minutes: Some(10_080),
             },
@@ -532,7 +532,7 @@ mod tests {
         let gemini_weekly = quota(&members, &limits, "antigravity.geminiWeekly").unwrap();
         assert_eq!(
             (gemini_weekly.remaining(), gemini_weekly.capacity()),
-            (77, 300)
+            (78, 300)
         );
 
         // When the healthy accounts are at 100%, next_reset points to Maria's weekly reset.
@@ -580,6 +580,51 @@ mod tests {
         assert_eq!(third_party_5h.segments[1].remaining, 0);
         assert_eq!(third_party_5h.segments[1].reset, Some(third_party_reset));
         assert_eq!(third_party_5h.segments[1].pace, None);
+    }
+
+    #[test]
+    fn antigravity_weekly_floor_only_gates_the_matching_session() {
+        use crate::quota::limits::AdditionalLimit;
+        let account = ProviderId::primary(ProviderKind::Antigravity);
+        let mut limits = ProviderLimits::default();
+        let raw = limits.get_mut(account);
+        raw.primary.used_percent = Some(1);
+        raw.secondary.used_percent = Some(10);
+        raw.additional_limits.push(AdditionalLimit {
+            id: registry::ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+            title: "Gemini weekly".into(),
+            window: LimitWindow::default(),
+        });
+        for (used, expected) in [
+            (Some(98), 0),
+            (Some(99), 0),
+            (Some(100), 0),
+            (Some(97), 99),
+            (None, 99),
+        ] {
+            limits.get_mut(account).additional_limits[0]
+                .window
+                .used_percent = used;
+            let display = limits.clone().for_display();
+            assert_eq!(
+                display.get(account).primary.remaining_percent(),
+                Some(expected)
+            );
+            assert_eq!(display.get(account).secondary.remaining_percent(), Some(90));
+            assert_eq!(
+                display.get(account).additional_limits[0]
+                    .window
+                    .used_percent,
+                used
+            );
+            assert_eq!(limits.get(account).primary.remaining_percent(), Some(99));
+            assert_eq!(
+                quota(&[account], &limits, "antigravity.gemini")
+                    .unwrap()
+                    .remaining(),
+                usize::from(expected)
+            );
+        }
     }
 
     #[test]

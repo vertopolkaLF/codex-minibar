@@ -336,9 +336,11 @@ impl Notification {
         focus: LimitFocus,
     ) -> Self {
         let mut notification = Self::new(kind, title, &limit_identity(name, limits));
+        let mut limits = limits.clone();
+        limits.apply_session_availability(provider.kind());
         notification.limits = Some(Box::new(LimitAlert {
             provider,
-            limits: limits.clone(),
+            limits,
             focus,
         }));
         notification
@@ -829,7 +831,7 @@ impl LimitNotificationTracker {
             let group_weekly_exhausted = group
                 .weekly
                 .and_then(|source| source.window(limits))
-                .is_some_and(|window| window.remaining_percent() == Some(0));
+                .is_some_and(|window| window.blocks_session(kind));
 
             if let Some(source) = group.session {
                 let window = source.window(limits).unwrap_or(&empty);
@@ -1086,10 +1088,13 @@ fn take_low_usage_notification(
         return false;
     };
     if remaining > threshold {
-        // Usage only climbs back above the threshold when the window was reset
-        // (for example by a banked reset), so the next low period is a new
-        // window even though the old deadline has not passed yet.
-        *already_notified_for = None;
+        // Quota readings can fluctuate across the threshold. An early
+        // (banked) reset also moves the deadline into a new window.
+        if let Some(previous) = *already_notified_for
+            && resets_at - previous >= NEW_WINDOW_MINIMUM_ADVANCE
+        {
+            *already_notified_for = None;
+        }
         return false;
     }
 
@@ -1586,6 +1591,25 @@ mod tests {
             &mut notified_for,
             first_reset + chrono::Duration::minutes(1),
         ));
+    }
+
+    #[test]
+    fn fluctuating_remaining_quota_does_not_repeat_a_warning() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 20, 1, 17, 0).unwrap();
+        let reset = now + Duration::days(4);
+        let mut notified_for = None;
+        for (minute, remaining) in [5, 6, 5, 6, 5].into_iter().enumerate() {
+            assert_eq!(
+                take_low_usage_notification(
+                    Some(remaining),
+                    Some(reset + Duration::seconds(minute as i64)),
+                    5,
+                    &mut notified_for,
+                    now + Duration::minutes(minute as i64),
+                ),
+                minute == 0,
+            );
+        }
     }
 
     #[test]

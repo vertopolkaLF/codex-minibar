@@ -1020,7 +1020,7 @@ mod tests {
             id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
             title: "Gemini weekly".into(),
             window: LimitWindow {
-                used_percent: Some(98),
+                used_percent: Some(97),
                 resets_at: Some(now + chrono::Duration::days(3)),
                 duration_minutes: Some(10_080),
             },

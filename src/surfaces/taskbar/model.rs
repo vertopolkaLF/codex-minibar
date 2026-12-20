@@ -584,7 +584,7 @@ fn combined_row_and_window(
                 account_limits,
                 &indicator.metric_id,
             )
-            .filter(|window| window.remaining_percent() == Some(0));
+            .filter(|window| window.blocks_session(account.kind()));
             let reported = crate::quota::widget_data::resolve_indicator(
                 account,
                 account_limits,
@@ -2729,7 +2729,8 @@ mod tests {
     }
 
     #[test]
-    fn shared_group_widget_and_hover_card_exclude_five_hour_when_weekly_is_zero() {
+    fn shared_group_widget_and_hover_card_exclude_five_hour_when_weekly_is_at_or_below_two_percent()
+    {
         use crate::{
             providers::registry::ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, quota::limits::AdditionalLimit,
         };
@@ -2808,10 +2809,10 @@ mod tests {
         };
         let view = resolve_visible(&settings, &enabled, &limits, appearance(false)).remove(0);
 
-        assert_eq!(view.rows[0].value, "132%");
+        assert_eq!(view.rows[0].value, "100%");
         assert_eq!(
             view.rows[0].accounts,
-            Some(AccountCount { free: 2, total: 3 })
+            Some(AccountCount { free: 1, total: 3 })
         );
         assert_eq!(view.rows[1].value, "77%");
 
@@ -2820,14 +2821,14 @@ mod tests {
             .iter()
             .find(|row| row.full_label == "Gemini 5h")
             .expect("Gemini 5h card row");
-        assert_eq!(gemini_5h.value, "132%");
+        assert_eq!(gemini_5h.value, "100%");
         assert_eq!(
             gemini_5h
                 .segments
                 .iter()
                 .map(|segment| segment.0)
                 .collect::<Vec<_>>(),
-            vec![0.0, 1.0, 0.32]
+            vec![0.0, 1.0, 0.0]
         );
         assert!(gemini_5h.notes[0].contains("0%"), "{}", gemini_5h.notes[0]);
         assert!(
@@ -2847,7 +2848,7 @@ mod tests {
             .expect("Gemini weekly card row");
         assert_eq!(gemini_weekly.value, "77%");
 
-        // Remaining -> Used mode sums blocked 5h as 100% used (300 - 132 = 168%).
+        // Remaining -> Used mode sums blocked 5h as 100% used (300 - 100 = 200%).
         let mut used_widget = widget;
         for indicator in &mut used_widget.indicators {
             indicator.limit_value = LimitValue::Used;
@@ -2858,13 +2859,13 @@ mod tests {
         };
         let used_view =
             resolve_visible(&used_settings, &enabled, &limits, appearance(false)).remove(0);
-        assert_eq!(used_view.rows[0].value, "168%");
+        assert_eq!(used_view.rows[0].value, "200%");
         let used_5h = used_view.card[0]
             .rows
             .iter()
             .find(|row| row.full_label == "Gemini 5h")
             .expect("Gemini 5h used card row");
-        assert_eq!(used_5h.value, "168%");
+        assert_eq!(used_5h.value, "200%");
         assert_eq!(used_5h.segments[0].0, 1.0);
     }
 
@@ -2907,7 +2908,7 @@ mod tests {
             id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
             title: "Gemini weekly".into(),
             window: LimitWindow {
-                used_percent: Some(98),
+                used_percent: Some(97),
                 resets_at: Some(now + chrono::Duration::days(3)),
                 duration_minutes: Some(10_080),
             },

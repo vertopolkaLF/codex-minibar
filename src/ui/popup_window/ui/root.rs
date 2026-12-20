@@ -527,7 +527,7 @@ impl PopupRoot {
             }
         });
         Self {
-            limits: Rc::new(state.current_limits()),
+            limits: Rc::new(state.current_limits().for_display()),
             forced_resets: Rc::new(state.current_forced_resets()),
             provider_statuses: Rc::new(state.current_provider_statuses()),
             state,
@@ -627,7 +627,7 @@ impl PopupRoot {
         }
         // Rate-limit data lives only in AppState; re-read it with every
         // published UiState so the popup renders the tray's exact snapshot.
-        self.limits = Rc::new(self.state.current_limits());
+        self.limits = Rc::new(self.state.current_limits().for_display());
         self.forced_resets = Rc::new(self.state.current_forced_resets());
         self.provider_statuses = Rc::new(self.state.current_provider_statuses());
         self.ui = Rc::new(ui);
@@ -1106,7 +1106,7 @@ impl PopupRoot {
         // The system accent can change while the popup is hidden.
         self.accent = crate::ui::theme::accent_ramp(self.ui.settings.accent_color);
         self.refresh_palette(window);
-        self.limits = Rc::new(self.state.current_limits());
+        self.limits = Rc::new(self.state.current_limits().for_display());
         self.forced_resets = Rc::new(self.state.current_forced_resets());
         self.provider_statuses = Rc::new(self.state.current_provider_statuses());
         if !already_visible {
@@ -1185,7 +1185,7 @@ impl PopupRoot {
         self.host.scale = monitor.scale() as f32;
         self.host.placement = super::Placement::default();
         self.refresh_palette(window);
-        self.limits = Rc::new(self.state.current_limits());
+        self.limits = Rc::new(self.state.current_limits().for_display());
         self.forced_resets = Rc::new(self.state.current_forced_resets());
         self.provider_statuses = Rc::new(self.state.current_provider_statuses());
         let target_height = self.target_height(self.pager.current);
