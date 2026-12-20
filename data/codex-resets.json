@@ -1,1 +1,1 @@
-{"schema_version": 2, "resets": [{"id": "forced-2026-12-20T00:00:00Z", "type": "forced", "timing": "before", "not_before": "2026-12-19T05:41:43Z", "source_url": "https://x.com/thsottiaux/status/2134162240869916889", "label": "Reset by 4pm PST Dec 19", "reset_at": "2026-12-20T00:00:00Z"}]}
+{"schema_version": 2, "resets": []}
