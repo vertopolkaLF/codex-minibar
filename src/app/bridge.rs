@@ -1172,7 +1172,11 @@ impl Bridge {
                     result.secondary_reset,
                 ),
             ] {
-                if deferred {
+                // Activating the other pool can replace the snapshot again.
+                if deferred
+                    && (provider.kind() != ProviderKind::Antigravity
+                        || limits.antigravity_session_available(pool))
+                {
                     if did_reset {
                         notifications::show_activation_succeeded_after_reset(
                             provider, pool, limits,

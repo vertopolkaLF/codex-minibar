@@ -1023,7 +1023,10 @@ fn tick(
                         if let Ok(fresh) = fresh_read {
                             limits = fresh;
                         }
-                        let confirmed = if limits.activation_window_is_unactivated(pool) {
+                        let antigravity = provider_kind == Some(ProviderKind::Antigravity);
+                        let confirmed = if limits.activation_window_is_unactivated(pool)
+                            || (antigravity && !fresh_read_ok)
+                        {
                             confirm_unactivated_session(
                                 provider,
                                 &mut limits,
@@ -1037,7 +1040,10 @@ fn tick(
                         let sample_at = limits.sampled_at;
                         let fresh_window = limits.activation_window(pool).clone();
                         let fresh_unactivated = limits.activation_window_is_unactivated(pool);
-                        if confirmed {
+                        // Antigravity can drop the session or exhaust its weekly
+                        // quota during activation, even when the CLI succeeded.
+                        if confirmed && (!antigravity || limits.antigravity_session_available(pool))
+                        {
                             // Treat the window as established so the next poll cannot
                             // spend another exec against the same 5-hour session.
                             let pool_state = state.for_pool_mut(pool);
@@ -2727,6 +2733,47 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_rejects_unavailable_sessions_after_activation() {
+        let active = agy_5h_window(1, Some(Utc::now() + ChronoDuration::hours(4)));
+        for (session, weekly_used) in [
+            (LimitWindow::default(), 100),
+            (LimitWindow::default(), 10),
+            (agy_5h_window(0, None), 10),
+            (
+                agy_5h_window(0, Some(Utc::now() - ChronoDuration::minutes(1))),
+                10,
+            ),
+            (active.clone(), 98),
+            (active.clone(), 100),
+            (agy_5h_window(100, active.resets_at), 10),
+        ] {
+            let mut activator = MultiPoolActivator::new();
+            let events = tick(
+                &mut ScriptedProvider::new(vec![
+                    antigravity_limits(agy_5h_window(0, None), active.clone(), 10, 10),
+                    antigravity_limits(session, active.clone(), weekly_used, 10),
+                ]),
+                Some(&mut activator),
+                &mut ActivationState::default(),
+                true,
+                false,
+                &[],
+                &[],
+            )
+            .unwrap();
+            assert!(events.iter().any(|event| matches!(
+                event,
+                WorkerEvent::ActivationFailed(ActivationPool::Primary, _)
+            )));
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, WorkerEvent::ActivationSucceeded(_)))
+            );
+        }
+    }
+
+    #[test]
     fn antigravity_pools_activate_independently_and_respect_own_weekly_quotas() {
         let inactive = agy_5h_window(0, None);
         let full_active = agy_5h_window(100, Some(Utc::now() + ChronoDuration::hours(4)));
@@ -2826,13 +2873,12 @@ mod tests {
         let mut activator = MultiPoolActivator::new();
         activator.fail_pool = Some(ActivationPool::Secondary);
         let mut state = ActivationState::default();
+        let active = agy_5h_window(1, Some(Utc::now() + ChronoDuration::hours(4)));
         let events = tick(
-            &mut ScriptedProvider::new(vec![antigravity_limits(
-                inactive.clone(),
-                inactive.clone(),
-                10,
-                10,
-            )]),
+            &mut ScriptedProvider::new(vec![
+                antigravity_limits(inactive.clone(), inactive.clone(), 10, 10),
+                antigravity_limits(active.clone(), inactive.clone(), 10, 10),
+            ]),
             Some(&mut activator),
             &mut state,
             false,
@@ -2859,12 +2905,10 @@ mod tests {
         activator.calls.clear();
         activator.fail_pool = None;
         let events = tick(
-            &mut ScriptedProvider::new(vec![antigravity_limits(
-                inactive.clone(),
-                inactive,
-                10,
-                10,
-            )]),
+            &mut ScriptedProvider::new(vec![
+                antigravity_limits(active.clone(), inactive, 10, 10),
+                antigravity_limits(active.clone(), active, 10, 10),
+            ]),
             Some(&mut activator),
             &mut state,
             false,

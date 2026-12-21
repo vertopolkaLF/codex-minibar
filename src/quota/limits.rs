@@ -478,6 +478,16 @@ impl RateLimits {
         }
     }
 
+    pub(crate) fn antigravity_session_available(&self, pool: ActivationPool) -> bool {
+        let session = self.activation_window(pool);
+        session
+            .resets_at
+            .is_some_and(|reset| reset > self.sampled_at)
+            && session.duration_minutes == Some(FIVE_HOUR_WINDOW_MINUTES)
+            && session.remaining_percent() != Some(0)
+            && !self.weekly_exhausted_for(ProviderKind::Antigravity, pool)
+    }
+
     pub(crate) fn apply_session_availability(&mut self, kind: ProviderKind) {
         if kind != ProviderKind::Antigravity {
             return;
