@@ -232,8 +232,16 @@ fn driver_card(
     .selected(selected);
     if blocked.is_some() {
         card = card.trailing(kit::chip(k, crate::i18n::tr("added")));
-    } else if let Some(on_click) = on_click {
-        card = card.on_click(on_click);
+    } else {
+        if crate::providers::registry::descriptor(driver).beta {
+            card = card.trailing(kit::beta_chip(
+                k,
+                format!("dlg-driver-beta-{}", driver.id()),
+            ));
+        }
+        if let Some(on_click) = on_click {
+            card = card.on_click(on_click);
+        }
     }
     let card = card.render(k).when(blocked.is_some(), |el| el.opacity(0.5));
     let card = match blocked {
@@ -1125,11 +1133,17 @@ impl SettingsWindow {
                     k,
                     crate::i18n::format("for", &[("v0", (instance_name(provider)).to_string())]),
                 ));
+                let (label, placeholder) = match provider.kind() {
+                    ProviderKind::Copilot => (crate::i18n::tr("github-token"), "gho_…"),
+                    ProviderKind::Groq => (crate::i18n::tr("api-key"), "gsk_…"),
+                    ProviderKind::Zai | ProviderKind::Kimi => (crate::i18n::tr("api-key"), ""),
+                    _ => (crate::i18n::tr("api-key"), "sk-…"),
+                };
                 fields.push(self.dialog_input(
                     k,
                     FIELD_KEY,
-                    crate::i18n::tr("api-key"),
-                    "sk-…",
+                    label,
+                    placeholder,
                     "",
                     true,
                     Some(crate::i18n::tr(if cfg!(windows) {
@@ -1185,7 +1199,15 @@ impl SettingsWindow {
                 fields.push(kit::caption(
                     k,
                     crate::i18n::format(
-                        "minibar-forgets-the-saved-key-of-it-keeps-working-with-opencode",
+                        match provider.kind() {
+                            ProviderKind::OpenCodeZen | ProviderKind::OpenCodeGo => {
+                                "minibar-forgets-the-saved-key-of-it-keeps-working-with-opencode"
+                            }
+                            ProviderKind::Copilot if provider.is_primary() => {
+                                "minibar-forgets-the-saved-token-of-name-copilot"
+                            }
+                            _ => "minibar-forgets-the-saved-key-of-name",
+                        },
                         &[("v0", (instance_name(provider)).to_string())],
                     ),
                 ));
@@ -1708,33 +1730,52 @@ impl SettingsWindow {
                 if key.is_empty() {
                     return self.fail_dialog(crate::i18n::tr("paste-a-key-first"), cx);
                 }
+                let is_opencode = matches!(
+                    provider.kind(),
+                    ProviderKind::OpenCodeZen | ProviderKind::OpenCodeGo
+                );
                 let target = key_id
                     .unwrap_or_else(|| crate::settings::OpenCodeKeys::LEGACY_KEY_ID.to_owned());
                 self.run_dialog_then(
                     cx,
                     move || {
-                        let rollback =
-                            crate::providers::opencode::apply_key(provider, &target, Some(&key))
-                                .map_err(|error| {
-                                    anyhow::anyhow!(crate::i18n::format(
-                                        "could-not-save-the-key-error",
-                                        &[("error", format!("{:#}", error))],
-                                    ))
-                                })?;
-                        let tracked = target.clone();
-                        rollback.commit_with(|| {
-                            persist_instance(provider, move |instance| {
-                                let keys = instance
-                                    .opencode
-                                    .get_or_insert_with(crate::settings::OpenCodeKeys::legacy);
-                                if !keys.key_ids.iter().any(|id| id == &tracked) {
-                                    keys.key_ids.push(tracked.clone());
-                                }
-                                instance.credentials_revision =
-                                    instance.credentials_revision.wrapping_add(1);
-                                Ok(())
+                        if is_opencode {
+                            let rollback = crate::providers::opencode::apply_key(
+                                provider,
+                                &target,
+                                Some(&key),
+                            )
+                            .map_err(|error| {
+                                anyhow::anyhow!(crate::i18n::format(
+                                    "could-not-save-the-key-error",
+                                    &[("error", format!("{:#}", error))],
+                                ))
+                            })?;
+                            let tracked = target.clone();
+                            rollback.commit_with(|| {
+                                persist_instance(provider, move |instance| {
+                                    let keys = instance
+                                        .opencode
+                                        .get_or_insert_with(crate::settings::OpenCodeKeys::legacy);
+                                    if !keys.key_ids.iter().any(|id| id == &tracked) {
+                                        keys.key_ids.push(tracked.clone());
+                                    }
+                                    instance.credentials_revision =
+                                        instance.credentials_revision.wrapping_add(1);
+                                    Ok(())
+                                })
                             })
-                        })
+                        } else {
+                            let rollback =
+                                crate::providers::keys::apply_manual_key(provider, Some(&key))
+                                    .map_err(|error| {
+                                        anyhow::anyhow!(crate::i18n::format(
+                                            "could-not-save-the-key-error",
+                                            &[("error", format!("{:#}", error))],
+                                        ))
+                                    })?;
+                            rollback.commit_with(|| bump_credentials(provider))
+                        }
                     },
                     |this, (), cx| {
                         this.reload_settings();
@@ -1783,6 +1824,10 @@ impl SettingsWindow {
                 );
             }
             ProviderDialogKind::RemoveOpenCodeKey { provider, key_id } => {
+                let is_opencode = matches!(
+                    provider.kind(),
+                    ProviderKind::OpenCodeZen | ProviderKind::OpenCodeGo
+                );
                 let target = key_id
                     .unwrap_or_else(|| crate::settings::OpenCodeKeys::LEGACY_KEY_ID.to_owned());
                 self.run_dialog_then(
@@ -1790,38 +1835,56 @@ impl SettingsWindow {
                     move || {
                         // Preserve the previous ciphertext until the settings
                         // commit succeeds, just as when replacing a key.
-                        let rollback =
-                            crate::providers::opencode::apply_key(provider, &target, None)
+                        if is_opencode {
+                            let rollback =
+                                crate::providers::opencode::apply_key(provider, &target, None)
+                                    .map_err(|error| {
+                                        anyhow::anyhow!(crate::i18n::format(
+                                            "could-not-remove-the-key-error",
+                                            &[("error", format!("{:#}", error))],
+                                        ))
+                                    })?;
+                            let tracked = target.clone();
+                            rollback
+                                .commit_with(|| {
+                                    persist_instance(provider, move |instance| {
+                                        let keys = instance.opencode.get_or_insert_with(
+                                            crate::settings::OpenCodeKeys::legacy,
+                                        );
+                                        // The last slot stays so the instance keeps one
+                                        // row; only its secret is cleared.
+                                        if keys.key_ids.len() > 1 {
+                                            keys.key_ids.retain(|id| id != &tracked);
+                                        }
+                                        keys.key_names.remove(&tracked);
+                                        instance.credentials_revision =
+                                            instance.credentials_revision.wrapping_add(1);
+                                        Ok(())
+                                    })
+                                })
                                 .map_err(|error| {
                                     anyhow::anyhow!(crate::i18n::format(
                                         "could-not-remove-the-key-error",
                                         &[("error", format!("{:#}", error))],
                                     ))
                                 })?;
-                        let tracked = target.clone();
-                        rollback
-                            .commit_with(|| {
-                                persist_instance(provider, move |instance| {
-                                    let keys = instance
-                                        .opencode
-                                        .get_or_insert_with(crate::settings::OpenCodeKeys::legacy);
-                                    // The last slot stays so the instance keeps one
-                                    // row; only its secret is cleared.
-                                    if keys.key_ids.len() > 1 {
-                                        keys.key_ids.retain(|id| id != &tracked);
-                                    }
-                                    keys.key_names.remove(&tracked);
-                                    instance.credentials_revision =
-                                        instance.credentials_revision.wrapping_add(1);
-                                    Ok(())
-                                })
-                            })
-                            .map_err(|error| {
-                                anyhow::anyhow!(crate::i18n::format(
-                                    "could-not-remove-the-key-error",
-                                    &[("error", format!("{:#}", error))],
-                                ))
-                            })?;
+                        } else {
+                            let rollback = crate::providers::keys::apply_manual_key(provider, None)
+                                .map_err(|error| {
+                                    anyhow::anyhow!(crate::i18n::format(
+                                        "could-not-remove-the-key-error",
+                                        &[("error", format!("{:#}", error))],
+                                    ))
+                                })?;
+                            rollback
+                                .commit_with(|| bump_credentials(provider))
+                                .map_err(|error| {
+                                    anyhow::anyhow!(crate::i18n::format(
+                                        "could-not-remove-the-key-error",
+                                        &[("error", format!("{:#}", error))],
+                                    ))
+                                })?;
+                        }
                         Ok(())
                     },
                     |this, (), cx| {

@@ -100,6 +100,12 @@ test("every built-in provider icon renders its own logo instead of falling back 
     workbuddy: "M7.2 8.4",
     freebuff: "M0 31.07",
     muse: "M63.043 0",
+    copilot: "M79.7057 21.6044",
+    zai: "M52.3767 10.0721",
+    kimi: "M21.7202 0.939941",
+    deepseek: "M27.501 8.46875",
+    zed: "M2.25 1.5a.75.75",
+    groq: "M12.036 2c-3.853",
   };
 
   for (const [icon, snippet] of Object.entries(expectedSnippets)) {

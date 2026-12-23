@@ -430,6 +430,9 @@ pub struct ProviderInstance {
     /// OpenCode Go key identities; the key material lives in protected storage.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opencode: Option<OpenCodeKeys>,
+    /// Model queried when reading Groq rate-limit headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groq_model: Option<String>,
     /// Advanced when this instance's credential changes so queued results from
     /// the replaced worker are rejected.
     pub credentials_revision: u64,
@@ -526,6 +529,7 @@ impl ProviderInstance {
                 ..OpenRouterAccount::legacy()
             }),
             opencode: (driver == ProviderKind::OpenCodeGo).then(OpenCodeKeys::legacy),
+            groq_model: None,
             credentials_revision: 0,
         }
     }
@@ -650,6 +654,7 @@ impl ProviderInstance {
                 .as_ref()
                 .map(|account| account.api_key_ids.clone()),
             self.opencode.as_ref().map(|keys| keys.key_ids.clone()),
+            self.groq_model.clone(),
             self.credentials_revision,
         )
     }
@@ -986,9 +991,48 @@ impl Capabilities {
     }
 }
 
+/// Enabled-instance masks for combination tests: every subset of the first
+/// 12 instances, and for all of them each one alone, every pair, all but one
+/// or two, all and none. Testing every subset of every instance doubles the
+/// run time with each provider added.
+#[cfg(test)]
+pub(crate) fn test_masks(count: usize) -> Vec<u32> {
+    test_masks_with(count, 12)
+}
+
+/// [`test_masks`] with every subset of only the first `exhaustive` slots, for
+/// tests that do more work per mask.
+#[cfg(test)]
+pub(crate) fn test_masks_with(count: usize, exhaustive: usize) -> Vec<u32> {
+    assert!(count < 32);
+    let all = (1_u32 << count) - 1;
+    let mut masks = std::collections::BTreeSet::new();
+    masks.extend(0..(1_u32 << count.min(exhaustive)));
+    for first in 0..count {
+        for second in first..count {
+            let pair = (1 << first) | (1 << second);
+            masks.insert(pair);
+            masks.insert(all & !pair);
+        }
+    }
+    masks.insert(all);
+    masks.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_masks_cover_singles_pairs_all_and_none() {
+        let masks = test_masks(20);
+        let all = (1_u32 << 20) - 1;
+        for must in [0, all, 1 << 19, (1 << 3) | (1 << 18), all & !(1 << 17)] {
+            assert!(masks.contains(&must), "{must:b}");
+        }
+        assert!(masks.len() < 5_000);
+        assert_eq!(test_masks(5).len(), 32);
+    }
 
     #[test]
     fn badges_use_initials_or_first_letters_and_honor_overrides() {

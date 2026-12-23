@@ -488,6 +488,12 @@ impl OnboardingWindow {
             )
             .icon(mark)
             .description(k, detection_note(driver, found));
+            if crate::providers::registry::descriptor(driver).beta {
+                row = row.trailing(kit::beta_chip(
+                    k,
+                    format!("onboarding-beta-{}", driver.id()),
+                ));
+            }
             if found {
                 row = row.trailing(kit::chip(k, crate::i18n::tr("detected")));
             }

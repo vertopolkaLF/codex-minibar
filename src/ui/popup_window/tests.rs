@@ -1343,6 +1343,44 @@ fn freebuff_has_the_same_daily_limit_and_wallet_on_home_and_provider_tab() {
 }
 
 #[test]
+fn copilot_free_shows_both_premium_and_chat_cards() {
+    let limits = RateLimits {
+        plan_type: Some("Copilot Free".into()),
+        primary: LimitWindow {
+            used_percent: Some(25),
+            ..LimitWindow::default()
+        },
+        secondary: LimitWindow {
+            used_percent: Some(30),
+            ..LimitWindow::default()
+        },
+        ..RateLimits::default()
+    };
+    let cards = test_cards(
+        ProviderKind::Copilot,
+        true,
+        &limits,
+        &all_visible(),
+        PopupSurface::ProviderTab,
+        true,
+        false,
+        true,
+    );
+    assert!(cards.iter().any(|card| matches!(
+        card,
+        Card::Limit { title, window, .. }
+            if title == &crate::i18n::tr("premium-requests").to_uppercase()
+            && window.used_percent == Some(25)
+    )));
+    assert!(cards.iter().any(|card| matches!(
+        card,
+        Card::Limit { title, window, .. }
+            if title == &crate::i18n::tr("chat").to_uppercase()
+            && window.used_percent == Some(30)
+    )));
+}
+
+#[test]
 fn pager_slides_clear_both_pages_for_every_compact_and_wide_view_pair() {
     let views = std::iter::once(PopupView::Home)
         .chain(std::iter::once(PopupView::Usage))
@@ -1398,7 +1436,7 @@ fn every_enabled_instance_combination_has_matching_tabs() {
     let mut base = instance_fixture();
     base.add_instance(ProviderInstance::new(ProviderKind::Antigravity, "Work"));
     let count = base.instances.len();
-    for mask in 0..(1_u32 << count) {
+    for mask in crate::providers::instances::test_masks(count) {
         let mut settings = base.clone();
         for (index, instance) in settings.instances.iter_mut().enumerate() {
             instance.enabled = mask & (1 << index) != 0;

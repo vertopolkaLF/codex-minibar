@@ -41,9 +41,16 @@ Codex Minibar reads quota data from locally authenticated provider sessions and 
 
 Click the tray icon for a native popup with the current plan, five-hour and weekly windows,
 credits, reset countdowns and usage pace of every enabled provider: Codex, Claude, Cursor,
-OpenCode Zen, OpenCode Go, OpenRouter, Antigravity, Grok, Kiro, Command Code, Freebuff, and Muse Code. Providers are
+OpenCode Zen, OpenCode Go, OpenRouter, Antigravity, Grok, Kiro, Command Code, Freebuff, Muse Code,
+GitHub Copilot, Z.ai, Kimi, DeepSeek, Zed and Groq. Providers are
 enabled independently in **Settings → Providers** and refresh independently. Antigravity, Grok,
 Kiro and Command Code show subscription quota rather than unrelated API billing.
+
+Providers marked **Beta** in Settings (OpenCode Zen, OpenCode Go, Copilot, Z.ai, Kimi, DeepSeek,
+Zed and Groq) are new or rarely tested against real accounts. The Copilot, Z.ai, Kimi, DeepSeek,
+Zed and Groq marks and several quota conventions follow
+[CodexBar](https://github.com/steipete/CodexBar); please
+[report](https://github.com/vertopolkaLF/codex-minibar/issues) anything that looks wrong.
 
 Freebuff shows your daily hours, reset time, and wallet balance. Enable Freebuff
 in **Settings → Providers** after signing in to Freebuff Desktop or the CLI.
@@ -195,6 +202,28 @@ idle, so they then show as unknown rather than 0%. Usage statistics come from th
 session logs in `~/.local/share/muse/sessions` (or `MUSE_SESSIONS_DIR`); Muse models have no public
 API price, so they count tokens without an estimated cost.
 Browser-session access is not used.
+
+The Beta providers read:
+
+- **GitHub Copilot:** premium-request (or completions on Copilot Free) and chat quotas from an
+  editor extension sign-in (`github-copilot/apps.json` or `hosts.json`), the GitHub CLI (`gh`)
+  sign-in, or a GitHub token saved in Settings.
+- **Z.ai:** the 5-hour, weekly and MCP quotas of a GLM Coding Plan from `api.z.ai` or
+  `open.bigmodel.cn` (falling back to the BigModel prepaid balance when no Coding Plan exists),
+  using a saved API key, `Z_AI_API_KEY` / `BIGMODEL_API_KEY` / `ZHIPU_API_KEY` / `GLM_API_KEY`,
+  or local BigModel relay key files.
+- **Kimi:** the 5-hour, weekly and monthly Kimi Code quotas from `api.kimi.com` or `api.kimi.ai`,
+  using a Kimi Code API key (or `KIMI_CODE_API_KEY`) or a read-only Kimi Code CLI credential
+  (`~/.kimi-code/credentials/kimi-code.json`).
+- **DeepSeek:** the API balance, with an API key (or `DEEPSEEK_API_KEY` / `DEEPSEEK_KEY`).
+- **Zed:** edit predictions used this billing period and the plan, from the Zed editor's own
+  sign-in (Windows Credential Manager or the Linux login keyring). Sign in from Zed first.
+- **Groq:** per-model daily request and per-minute token rate-limit headers from GroqCloud
+  (`api.groq.com`), using an API key (or `GROQ_API_KEY`). Reading headers sends a minimal
+  `max_completion_tokens: 1` request, so the default refresh interval is 30 minutes.
+
+Pasted keys and tokens are encrypted like other saved credentials and never written to the
+settings file. Each keyed provider supports several accounts.
 
 ### Add another OpenCode Go key
 
