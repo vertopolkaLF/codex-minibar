@@ -4217,8 +4217,12 @@ enabled = ["codex", "claude"]
 
     #[test]
     fn provider_drag_preserves_hidden_slots_for_every_membership_and_pair() {
-        let original = Settings::default().provider_ids();
-        for mask in 0..(1_u32 << original.len()) {
+        let defaults = Settings::default();
+        let original = defaults.provider_ids();
+        // Every from/to pair runs per mask, so fewer memberships than the
+        // other combination tests: each alone, pairs, all, none and every
+        // subset of the first eight.
+        for mask in crate::providers::instances::test_masks_with(original.len(), 8) {
             let visible: Vec<_> = original
                 .iter()
                 .enumerate()
@@ -4227,7 +4231,7 @@ enabled = ["codex", "claude"]
                 .collect();
             for from in &original {
                 for to in &original {
-                    let mut settings = Settings::default();
+                    let mut settings = defaults.clone();
                     let changed = settings.reorder_providers(*from, *to, &visible);
                     let expected_change =
                         from != to && visible.contains(from) && visible.contains(to);

@@ -2,12 +2,18 @@ pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod commandcode;
+pub mod copilot;
 pub mod cursor;
+pub mod deepseek;
 pub(crate) mod drivers;
 pub mod fake;
 pub mod freebuff;
 pub mod grok;
+pub mod groq;
+pub(crate) mod http;
 pub mod instances;
+pub mod keys;
+pub mod kimi;
 pub mod kiro;
 pub mod muse;
 pub mod opencode;
@@ -19,6 +25,8 @@ pub(crate) mod support;
 pub mod t3_sync;
 pub mod workbuddy;
 pub mod worker;
+pub mod zai;
+pub mod zed;
 
 use std::{collections::HashMap, path::PathBuf, sync::mpsc::Sender, thread, time::Duration};
 

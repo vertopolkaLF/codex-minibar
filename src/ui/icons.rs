@@ -75,6 +75,12 @@ pub fn svg_source(name: &str) -> Option<&'static str> {
         "workbuddy" => include_str!("../../assets/icons/workbuddy.svg"),
         "freebuff" => include_str!("../../assets/icons/freebuff.svg"),
         "muse" => include_str!("../../assets/icons/muse.svg"),
+        "copilot" => include_str!("../../assets/icons/copilot.svg"),
+        "zai" => include_str!("../../assets/icons/zai.svg"),
+        "kimi" => include_str!("../../assets/icons/kimi.svg"),
+        "deepseek" => include_str!("../../assets/icons/deepseek.svg"),
+        "zed" => include_str!("../../assets/icons/zed.svg"),
+        "groq" => include_str!("../../assets/icons/groq.svg"),
         "chatgpt" => include_str!("../../assets/icons/chatgpt-iconify.svg"),
         "fluent-folder" => include_str!("../../assets/icons/fluent-folder-16-filled.svg"),
         "fluent-dismiss" => include_str!("../../assets/icons/fluent-dismiss-16-regular.svg"),
@@ -261,6 +267,12 @@ mod tests {
         }
         for descriptor in crate::providers::registry::PROVIDERS {
             assert!(svg_source(descriptor.icon).is_some(), "{}", descriptor.icon);
+            assert!(
+                rasterize_alpha(descriptor.icon, 24)
+                    .is_some_and(|alpha| alpha.iter().any(|&px| px > 0)),
+                "{} did not rasterize",
+                descriptor.icon
+            );
         }
         assert!(svg_source("chatgpt").is_some());
         assert!(svg_source("gemini").is_some());

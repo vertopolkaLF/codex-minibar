@@ -24,6 +24,31 @@ enum Dot {
     Caution,
 }
 
+/// What the API key row says while no key is saved.
+fn missing_key_description(instance: &ProviderInstance) -> String {
+    if !instance.is_primary() {
+        return crate::i18n::tr("add-the-key-of-the-account-this-instance-tracks").into();
+    }
+    match instance.driver {
+        ProviderKind::OpenCodeZen | ProviderKind::OpenCodeGo => {
+            crate::i18n::tr("optional-only-needed-without-opencode-sign-in-on-this-pc").into()
+        }
+        ProviderKind::Copilot => {
+            crate::i18n::tr("optional-only-needed-without-a-copilot-sign-in-in-your-editor").into()
+        }
+        ProviderKind::Kimi => {
+            crate::i18n::tr("optional-only-needed-without-kimi-cli-or-env").into()
+        }
+        driver => match crate::providers::keys::environment_names(driver).first() {
+            Some(name) => crate::i18n::format(
+                "add-the-api-key-of-the-account-to-track-or-set-env",
+                &[("env", (*name).to_owned())],
+            ),
+            None => crate::i18n::tr("add-the-key-of-the-account-this-instance-tracks").into(),
+        },
+    }
+}
+
 /// One-line status shared by the page header and the sidebar dot.
 fn status_line(instance: &ProviderInstance, status: &InstallStatus) -> (String, Option<Dot>) {
     let copy = crate::providers::drivers::settings_copy(instance.driver);
@@ -70,36 +95,72 @@ fn status_line(instance: &ProviderInstance, status: &InstallStatus) -> (String, 
         {
             copy.not_found.to_owned()
         }
-        ProviderReadiness::NeedsSetup => match copy.credential {
-            Credential::ApiKey => {
-                if instance.is_primary() {
-                    crate::i18n::tr("needs-an-api-key-or-opencode-sign-in").to_owned()
-                } else {
-                    crate::i18n::tr("needs-an-api-key").to_owned()
-                }
+        ProviderReadiness::NeedsSetup => match instance.driver {
+            ProviderKind::Copilot if instance.is_primary() => {
+                crate::i18n::tr("needs-a-copilot-sign-in-or-a-github-token").to_owned()
             }
-            _ => crate::i18n::tr("not-found-set-its-folder-under-runtime").to_owned(),
+            ProviderKind::Copilot => crate::i18n::tr("needs-a-github-token").to_owned(),
+            ProviderKind::Zai
+            | ProviderKind::Kimi
+            | ProviderKind::DeepSeek
+            | ProviderKind::Groq => crate::i18n::tr("needs-an-api-key").to_owned(),
+            ProviderKind::Zed => crate::i18n::tr("sign-in-to-zed-first").to_owned(),
+            _ => match copy.credential {
+                Credential::ApiKey => {
+                    if instance.is_primary() {
+                        crate::i18n::tr("needs-an-api-key-or-opencode-sign-in").to_owned()
+                    } else {
+                        crate::i18n::tr("needs-an-api-key").to_owned()
+                    }
+                }
+                _ => crate::i18n::tr("not-found-set-its-folder-under-runtime").to_owned(),
+            },
         },
-        ProviderReadiness::Ready => match copy.credential {
-            Credential::ApiKey => {
-                if crate::providers::opencode::has_saved_key(instance) {
+        ProviderReadiness::Ready => match instance.driver {
+            ProviderKind::Zed => crate::i18n::tr("using-the-zed-editor-sign-in").to_owned(),
+            ProviderKind::Copilot
+            | ProviderKind::Zai
+            | ProviderKind::Kimi
+            | ProviderKind::DeepSeek
+            | ProviderKind::Groq => {
+                if crate::providers::keys::has_saved_key(instance.provider_id()) {
                     crate::i18n::tr("using-a-saved-api-key").to_owned()
+                } else if instance.driver == ProviderKind::Copilot {
+                    if crate::providers::copilot::has_editor_token() {
+                        crate::i18n::tr("using-the-copilot-sign-in-from-your-editor").to_owned()
+                    } else {
+                        crate::i18n::tr("using-github-cli-sign-in").to_owned()
+                    }
+                } else if instance.driver == ProviderKind::Kimi
+                    && crate::providers::keys::resolve_env(ProviderKind::Kimi).is_none()
+                    && crate::providers::kimi::has_cli_credentials()
+                {
+                    crate::i18n::tr("using-kimi-code-cli-sign-in").to_owned()
                 } else {
-                    crate::i18n::tr("using-opencode-sign-in-or-local-history").to_owned()
+                    crate::i18n::tr("using-an-api-key-from-the-environment").to_owned()
                 }
             }
-            _ => match status.used {
-                Some(InstallSource::Cli) => {
-                    crate::i18n::format("reading-cli", &[("cli", copy.cli.to_string())])
+            _ => match copy.credential {
+                Credential::ApiKey => {
+                    if crate::providers::opencode::has_saved_key(instance) {
+                        crate::i18n::tr("using-a-saved-api-key").to_owned()
+                    } else {
+                        crate::i18n::tr("using-opencode-sign-in-or-local-history").to_owned()
+                    }
                 }
-                Some(InstallSource::Crew) => {
-                    crate::i18n::format("reading-crew", &[("crew", copy.crew.to_string())])
-                }
-                Some(InstallSource::App) => {
-                    crate::i18n::format("reading-app", &[("app", copy.app.to_string())])
-                }
-                // Read straight from the sign-in, without the app or CLI.
-                None => crate::i18n::tr("found-on-this-pc").to_owned(),
+                _ => match status.used {
+                    Some(InstallSource::Cli) => {
+                        crate::i18n::format("reading-cli", &[("cli", copy.cli.to_string())])
+                    }
+                    Some(InstallSource::Crew) => {
+                        crate::i18n::format("reading-crew", &[("crew", copy.crew.to_string())])
+                    }
+                    Some(InstallSource::App) => {
+                        crate::i18n::format("reading-app", &[("app", copy.app.to_string())])
+                    }
+                    // Read straight from the sign-in, without the app or CLI.
+                    None => crate::i18n::tr("found-on-this-pc").to_owned(),
+                },
             },
         },
     };
@@ -197,7 +258,7 @@ impl SettingsWindow {
         }
         let mut sections = Vec::new();
         sections.extend(self.general_section(&instance, k, window, cx));
-        sections.extend(self.account_section(&instance, k, cx));
+        sections.extend(self.account_section(&instance, k, window, cx));
         sections.extend(self.runtime_section(&instance, &status, k, window, cx));
         sections.extend(self.features_section(&instance, k, cx));
         sections.push(kit::section_heading(k, crate::i18n::tr("appearance")));
@@ -274,6 +335,9 @@ impl SettingsWindow {
         status_row = status_row.child(kit::text(status_text, 13.0, theme.text_secondary));
         if crate::providers::instances::Capabilities::of(instance).limits_only() {
             status_row = status_row.child(kit::chip(k, crate::i18n::tr("limits-only")));
+        }
+        if crate::providers::registry::descriptor(instance.driver).beta {
+            status_row = status_row.child(kit::beta_chip(k, "provider-beta"));
         }
         let color = if instance.enabled {
             crate::ui::gui::color::brand(instance.driver, theme.dark)
@@ -637,6 +701,7 @@ impl SettingsWindow {
         &mut self,
         instance: &ProviderInstance,
         k: &mut Kit,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let provider = instance.provider_id();
@@ -648,7 +713,7 @@ impl SettingsWindow {
             Credential::ApiKey if instance.driver == ProviderKind::OpenCodeGo => {
                 return self.opencode_go_keys_section(instance, k, cx);
             }
-            Credential::ApiKey => return self.opencode_key_section(instance, k, cx),
+            Credential::ApiKey => return self.api_key_section(instance, k, window, cx),
             Credential::Login
                 if !crate::providers::registry::descriptor(instance.driver).config_folder =>
             {
@@ -772,7 +837,15 @@ impl SettingsWindow {
         let provider = instance.provider_id();
         let driver = instance.driver;
         let copy = crate::providers::drivers::settings_copy(driver);
-        if copy.credential == Credential::KeyAccounts {
+        if matches!(
+            driver,
+            ProviderKind::OpenRouter
+                | ProviderKind::Copilot
+                | ProviderKind::Zai
+                | ProviderKind::Kimi
+                | ProviderKind::DeepSeek
+                | ProviderKind::Groq
+        ) {
             return Vec::new();
         }
         let mut out = vec![kit::section_header(
@@ -787,6 +860,10 @@ impl SettingsWindow {
             ),
             None,
         )];
+        if driver == ProviderKind::Zed {
+            out.push(self.zed_source_card(status, k));
+            return out;
+        }
         if copy.credential == Credential::ApiKey {
             if instance.is_primary() {
                 out.push(self.opencode_source_card(status, k));
@@ -1385,19 +1462,61 @@ impl SettingsWindow {
         kit::row_card(k, row)
     }
 
-    fn opencode_key_section(
+    fn zed_source_card(&self, status: &InstallStatus, k: &Kit) -> AnyElement {
+        if status.checking {
+            return kit::row_card(
+                k,
+                Row::new("sources-checking", checking_message(status))
+                    .icon(kit::row_icon(k, "arrow-clockwise-bold")),
+            );
+        }
+        let found = status.signed_in;
+        let mut row = Row::new("source-zed", crate::i18n::tr("zed-sign-in"))
+            .icon(kit::row_icon(k, "key-fill"))
+            .description(
+                k,
+                if found {
+                    crate::i18n::tr("found-a-zed-sign-in-on-this-pc")
+                } else {
+                    crate::i18n::tr("not-found-sign-in-to-zed-before-enabling-it")
+                },
+            );
+        if found {
+            row = row.trailing(kit::status_dot(k.theme.success));
+        }
+        row = row.trailing(
+            kit::text(
+                if found {
+                    crate::i18n::tr("found")
+                } else {
+                    crate::i18n::tr("not-found")
+                },
+                12.0,
+                k.theme.text_secondary,
+            )
+            .into_any_element(),
+        );
+        kit::row_card(k, row)
+    }
+
+    fn api_key_section(
         &mut self,
         instance: &ProviderInstance,
         k: &mut Kit,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let provider = instance.provider_id();
-        let saved_key = crate::providers::opencode::manual_key(provider)
+        let saved_key = crate::providers::keys::manual_key(provider)
             .ok()
             .flatten()
             .filter(|value| !value.trim().is_empty());
-        let row = Row::new("opencode-api-key", crate::i18n::tr("api-key"))
-            .icon(kit::row_icon(k, "key-fill"));
+        let label = if instance.driver == ProviderKind::Copilot {
+            crate::i18n::tr("github-token")
+        } else {
+            crate::i18n::tr("api-key")
+        };
+        let row = Row::new("opencode-api-key", label).icon(kit::row_icon(k, "key-fill"));
         let row = match saved_key {
             Some(key) => row
                 .description(
@@ -1435,14 +1554,7 @@ impl SettingsWindow {
                     }),
                 )),
             None => row
-                .description(
-                    k,
-                    if instance.is_primary() {
-                        crate::i18n::tr("optional-only-needed-without-opencode-sign-in-on-this-pc")
-                    } else {
-                        crate::i18n::tr("add-the-key-of-the-account-this-instance-tracks")
-                    },
-                )
+                .description(k, missing_key_description(instance))
                 .trailing(
                     Button::new("opencode-add-key", crate::i18n::tr("add-api-key"))
                         .with_icon("plus-bold")
@@ -1460,9 +1572,39 @@ impl SettingsWindow {
                         .render(k),
                 ),
         };
+        let mut rows = vec![row.render(k)];
+        if instance.driver == ProviderKind::Groq {
+            let model_input = self.input(
+                format!("provider-{}-groq-model", provider.id()),
+                instance.groq_model.as_deref().unwrap_or(""),
+                crate::providers::groq::DEFAULT_MODEL,
+                false,
+                false,
+                window,
+                cx,
+                move |this, value, _, _, cx| {
+                    let next = (!value.trim().is_empty()).then(|| value.trim().to_owned());
+                    if this
+                        .instance(provider)
+                        .is_some_and(|instance| instance.groq_model != next)
+                    {
+                        this.edit_instance(cx, provider, move |instance| {
+                            instance.groq_model = next.clone();
+                        });
+                    }
+                },
+            );
+            rows.push(
+                Row::new("groq-model", crate::i18n::tr("groq-model"))
+                    .icon(kit::row_icon(k, "sparkle-fill"))
+                    .description(k, crate::i18n::tr("groq-model-description"))
+                    .trailing(kit::text_field(k, &model_input, Some(220.0), window, cx))
+                    .render(k),
+            );
+        }
         vec![
             kit::section_heading(k, crate::i18n::tr("account")),
-            kit::row_card(k, row),
+            kit::card(k, rows),
         ]
     }
 

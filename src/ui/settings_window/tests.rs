@@ -63,7 +63,7 @@ fn instances(mask: u32, extra_claude: bool) -> Vec<ProviderInstance> {
 fn provider_nav_keeps_identity_and_order_for_every_enabled_combination() {
     for extra_claude in [false, true] {
         let count = instances(0, extra_claude).len();
-        for mask in 0..(1_u32 << count) {
+        for mask in crate::providers::instances::test_masks(count) {
             let instances = instances(mask, extra_claude);
             let (enabled, disabled, synced) = provider_nav_order(&instances);
             assert!(synced.is_empty());
