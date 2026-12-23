@@ -79,8 +79,9 @@ fn settings_copy() -> SettingsCopy {
 struct CopilotClient {
     agent: ureq::Agent,
     provider: ProviderId,
-    /// Login fetched from `/user` when the token source does not include one.
-    cached_user: Option<Option<String>>,
+    /// Login fetched from `/user` when the token source does not include one,
+    /// bound to the token it was resolved for.
+    cached_user: Option<(String, String)>,
 }
 
 impl CopilotClient {
@@ -93,32 +94,44 @@ impl CopilotClient {
     }
 
     fn fetch_login(&mut self, token: &str) -> Option<String> {
-        if let Some(cached) = &self.cached_user {
-            return cached.clone();
+        let agent = self.agent.clone();
+        self.fetch_login_with(token, || {
+            let body = Request {
+                provider: "Copilot",
+                unauthorized: "GitHub rejected the Copilot token; sign in to Copilot again or replace the token",
+            }
+            .get_json(
+                &agent,
+                USER_URL,
+                &[
+                    ("Authorization", &format!("token {token}")),
+                    ("User-Agent", USER_AGENT),
+                    ("X-Github-Api-Version", API_VERSION),
+                ],
+            )
+            .ok()?;
+            body.get("login")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|login| !login.is_empty())
+                .map(str::to_owned)
+        })
+    }
+
+    fn fetch_login_with(
+        &mut self,
+        token: &str,
+        lookup: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        if let Some((cached_token, login)) = &self.cached_user
+            && cached_token == token
+        {
+            return Some(login.clone());
         }
-        let body = Request {
-            provider: "Copilot",
-            unauthorized: "GitHub rejected the Copilot token; sign in to Copilot again or replace the token",
-        }
-        .get_json(
-            &self.agent,
-            USER_URL,
-            &[
-                ("Authorization", &format!("token {token}")),
-                ("User-Agent", USER_AGENT),
-                ("X-Github-Api-Version", API_VERSION),
-            ],
-        )
-        .ok();
-        let login = body
-            .as_ref()
-            .and_then(|value| value.get("login"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|login| !login.is_empty())
-            .map(str::to_owned);
-        self.cached_user = Some(login.clone());
-        login
+        self.cached_user = None;
+        let login = lookup()?;
+        self.cached_user = Some((token.to_owned(), login.clone()));
+        Some(login)
     }
 }
 
@@ -693,5 +706,34 @@ mod tests {
         assert_eq!(entry.user.as_deref(), Some("octocat"));
         assert_eq!(entry.oauth_token.as_deref(), Some("gho_cli"));
         assert!(parse_gh_hosts("ghe.example.com:\n  user: other\n").is_none());
+    }
+
+    #[test]
+    fn login_cache_is_bound_to_token_and_never_caches_failures() {
+        let mut client = CopilotClient::new(ProviderId::primary(
+            crate::providers::registry::ProviderKind::Copilot,
+        ));
+        assert_eq!(client.fetch_login_with("tok_a", || None), None);
+        assert_eq!(client.cached_user, None);
+
+        let mut calls = 0;
+        let first = client.fetch_login_with("tok_a", || {
+            calls += 1;
+            Some("octocat".into())
+        });
+        assert_eq!(first.as_deref(), Some("octocat"));
+        let second = client.fetch_login_with("tok_a", || {
+            calls += 1;
+            Some("wrong".into())
+        });
+        assert_eq!(second.as_deref(), Some("octocat"));
+        assert_eq!(calls, 1);
+
+        let switched_fail = client.fetch_login_with("tok_b", || None);
+        assert_eq!(switched_fail, None);
+        assert_eq!(client.cached_user, None);
+
+        let switched_ok = client.fetch_login_with("tok_b", || Some("mona".into()));
+        assert_eq!(switched_ok.as_deref(), Some("mona"));
     }
 }

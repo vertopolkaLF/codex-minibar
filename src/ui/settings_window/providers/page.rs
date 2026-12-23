@@ -1590,6 +1590,8 @@ impl SettingsWindow {
                     {
                         this.edit_instance(cx, provider, move |instance| {
                             instance.groq_model = next.clone();
+                            instance.credentials_revision =
+                                instance.credentials_revision.wrapping_add(1);
                         });
                     }
                 },

@@ -208,7 +208,10 @@ fn more_used(ratio: Option<LimitWindow>, count: Option<LimitWindow>) -> LimitWin
                 _ => true,
             };
             if same_duration && same_reset && count.used_percent > ratio.used_percent {
-                count
+                LimitWindow {
+                    resets_at: count.resets_at.or(ratio.resets_at),
+                    ..count
+                }
             } else {
                 ratio
             }
@@ -309,6 +312,7 @@ fn parse_usage(body: &Value, now: DateTime<Utc>) -> Result<RateLimits> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
     use serde_json::json;
 
     fn now() -> DateTime<Utc> {
@@ -360,6 +364,17 @@ mod tests {
                 .secondary
                 .used_percent,
             Some(10)
+        );
+
+        let missing_count_reset = json!({
+            "usages": {"limit_7d": {"used_ratio": 0.25, "reset_time": "2026-12-27T00:00:00Z"}},
+            "usage": {"limit": 100, "used": 40}
+        });
+        let secondary = parse_usage(&missing_count_reset, now()).unwrap().secondary;
+        assert_eq!(secondary.used_percent, Some(40));
+        assert_eq!(
+            secondary.resets_at,
+            Some(Utc.with_ymd_and_hms(2026, 12, 27, 0, 0, 0).unwrap())
         );
     }
 

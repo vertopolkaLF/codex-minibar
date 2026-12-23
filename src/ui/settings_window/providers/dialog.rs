@@ -1203,7 +1203,7 @@ impl SettingsWindow {
                             ProviderKind::OpenCodeZen | ProviderKind::OpenCodeGo => {
                                 "minibar-forgets-the-saved-key-of-it-keeps-working-with-opencode"
                             }
-                            ProviderKind::Copilot => {
+                            ProviderKind::Copilot if provider.is_primary() => {
                                 "minibar-forgets-the-saved-token-of-name-copilot"
                             }
                             _ => "minibar-forgets-the-saved-key-of-name",

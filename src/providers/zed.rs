@@ -126,9 +126,84 @@ fn resolve_endpoint() -> Endpoint {
     parse_endpoint(raw.as_deref())
 }
 
+fn strip_jsonc(input: &str) -> String {
+    let mut no_comments = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(ch) = chars.next() {
+        if in_string {
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            no_comments.push(ch);
+        } else if ch == '/' && chars.peek() == Some(&'/') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    no_comments.push('\n');
+                    break;
+                }
+            }
+        } else if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut prev = '\0';
+            for next in chars.by_ref() {
+                if prev == '*' && next == '/' {
+                    break;
+                }
+                prev = next;
+            }
+        } else {
+            no_comments.push(ch);
+        }
+    }
+
+    let mut out = String::with_capacity(no_comments.len());
+    let mut chars = no_comments.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(ch) = chars.next() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else if ch == ',' {
+            let mut lookahead = chars.clone();
+            let next_sig = lookahead.find(|c| !c.is_ascii_whitespace());
+            if !matches!(next_sig, Some('}' | ']')) {
+                out.push(ch);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn parse_endpoint(raw: Option<&str>) -> Endpoint {
     let json = raw
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .map(strip_jsonc)
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .unwrap_or(Value::Null);
     let server = json
         .get("server_url")
@@ -145,9 +220,11 @@ fn parse_endpoint(raw: Option<&str>) -> Endpoint {
         .map(|url| url.trim_end_matches('/'))
         .unwrap_or(server)
         .to_owned();
-    let api_url = if server == ZED_URL || server == STAGING_ZED_URL {
+    let api_url = if service_url != server {
+        None
+    } else if server == ZED_URL || server == STAGING_ZED_URL {
         Some(USER_URL.to_owned())
-    } else if service_url == server && server.starts_with("https://") && server.len() > 8 {
+    } else if server.starts_with("https://") && server.len() > 8 {
         Some(format!("{server}/client/users/me"))
     } else {
         None
@@ -159,7 +236,9 @@ fn parse_endpoint(raw: Option<&str>) -> Endpoint {
 }
 
 fn credentials(allow_prompt: bool) -> Option<(String, String)> {
-    credentials_for(&resolve_endpoint().service_url, allow_prompt)
+    let endpoint = resolve_endpoint();
+    endpoint.api_url.as_ref()?;
+    credentials_for(&endpoint.service_url, allow_prompt)
 }
 
 #[cfg(windows)]
@@ -389,6 +468,37 @@ mod tests {
         assert_eq!(
             parse_endpoint(Some(r#"{"server_url":"http://zed.example.com"}"#)).api_url,
             None
+        );
+        // Default and staging routes must also reject mismatched credentials_url.
+        assert_eq!(
+            parse_endpoint(Some(r#"{"credentials_url":"https://evil.example.com"}"#)).api_url,
+            None
+        );
+        assert_eq!(
+            parse_endpoint(Some(r#"{"server_url":"https://staging.zed.dev"}"#)),
+            Endpoint {
+                service_url: STAGING_ZED_URL.into(),
+                api_url: Some(USER_URL.into()),
+            }
+        );
+        assert_eq!(
+            parse_endpoint(Some(
+                r#"{"server_url":"https://staging.zed.dev","credentials_url":"https://evil.example.com"}"#
+            ))
+            .api_url,
+            None
+        );
+        // JSONC comments, URL slashes inside strings, and trailing commas are honored.
+        let jsonc = r#"{
+            // Zed custom endpoint
+            "server_url": "https://zed.example.com", /* trailing block comment */
+        }"#;
+        assert_eq!(
+            parse_endpoint(Some(jsonc)),
+            Endpoint {
+                service_url: "https://zed.example.com".into(),
+                api_url: Some("https://zed.example.com/client/users/me".into()),
+            }
         );
     }
 
