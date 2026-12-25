@@ -55,6 +55,11 @@ pub fn capitalize_plan_name(plan: &str) -> String {
     if plan.is_empty() {
         return String::new();
     }
+    // Codex PlanType identifiers are also used for usage attribution. Keep
+    // their wire values intact and expand compound names only for display.
+    if let Some(label) = codex_plan_label(plan) {
+        return label.to_owned();
+    }
     if let Some(formatted) = format_google_plan_name(plan) {
         return formatted;
     }
@@ -62,6 +67,24 @@ pub fn capitalize_plan_name(plan: &str) -> String {
         return plan.to_owned();
     }
     sentence_case(plan)
+}
+
+fn codex_plan_label(plan: &str) -> Option<&'static str> {
+    Some(match plan.to_ascii_lowercase().as_str() {
+        "prolite" | "pro_lite" | "pro-lite" | "pro lite" => "Pro Lite",
+        "promax" | "pro_max" | "pro-max" | "pro max" => "Pro Max",
+        "self_serve_business_prolite" => "Self-Serve Business Pro Lite",
+        "self_serve_business_usage_based" => "Self-Serve Business Usage-Based",
+        "ent26" => "Ent 26",
+        "hc_consumption" => "HC Consumption",
+        "finserv" => "FinServ",
+        "enterprise_cbp_automation" => "Enterprise CBP Automation",
+        "enterprise_cbp_usage_based" => "Enterprise CBP Usage-Based",
+        "edu_plus" => "Edu Plus",
+        "edu_pro" => "Edu Pro",
+        "sci_plus" => "Sci Plus",
+        _ => return None,
+    })
 }
 
 fn format_google_plan_name(plan: &str) -> Option<String> {
@@ -281,6 +304,26 @@ mod tests {
                 "GEMINI_CODE_ASSIST_FOR_INDIVIDUALS",
                 "Gemini Code Assist for Individuals",
             ),
+            ("prolite", "Pro Lite"),
+            ("  PRO_LITE  ", "Pro Lite"),
+            ("ProLite", "Pro Lite"),
+            ("promax", "Pro Max"),
+            (
+                "self_serve_business_prolite",
+                "Self-Serve Business Pro Lite",
+            ),
+            (
+                "self_serve_business_usage_based",
+                "Self-Serve Business Usage-Based",
+            ),
+            ("ent26", "Ent 26"),
+            ("hc_consumption", "HC Consumption"),
+            ("finserv", "FinServ"),
+            ("enterprise_cbp_automation", "Enterprise CBP Automation"),
+            ("enterprise_cbp_usage_based", "Enterprise CBP Usage-Based"),
+            ("edu_plus", "Edu Plus"),
+            ("edu_pro", "Edu Pro"),
+            ("sci_plus", "Sci Plus"),
             ("PLUS", "Plus"),
             ("  pro  ", "Pro"),
             ("max 5x", "Max 5x"),

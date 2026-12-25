@@ -290,7 +290,8 @@ fn provider_row_subtitle(provider: ProviderId, limits: &RateLimits, title: &str)
         .plan_type
         .as_deref()
         .map(str::trim)
-        .filter(|plan| !plan.is_empty());
+        .filter(|plan| !plan.is_empty())
+        .map(crate::format::capitalize_plan_name);
     let account = limits
         .account_name
         .as_deref()
@@ -298,7 +299,7 @@ fn provider_row_subtitle(provider: ProviderId, limits: &RateLimits, title: &str)
         .filter(|name| !name.is_empty() && *name != title);
     match (plan, account) {
         (Some(plan), Some(account)) => Some(format!("{plan} · {account}")),
-        (Some(plan), None) => Some(plan.to_owned()),
+        (Some(plan), None) => Some(plan),
         (None, Some(account)) => Some(account.to_owned()),
         (None, None) => None,
     }
