@@ -117,8 +117,132 @@ pub(crate) struct UsageCache {
     pub(crate) files: BTreeMap<String, CachedSessionFile>,
 }
 
+/// Shared rollout directories need a partition, even when the two CODEX_HOME
+/// paths differ. Only a unique plan can select a secondary instance. Keep
+/// ambiguous records on one reader, with the usual login attribution there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum RolloutFilter {
+    #[default]
+    All,
+    Only(String),
+    Except(BTreeSet<String>),
+    None,
+}
+
+impl RolloutFilter {
+    fn accepts(&self, plan: Option<&str>) -> bool {
+        match self {
+            Self::All => true,
+            Self::None => false,
+            Self::Only(expected) => plan.is_some_and(|p| p.trim().eq_ignore_ascii_case(expected)),
+            Self::Except(plans) => {
+                !plan.is_some_and(|p| plans.contains(&p.trim().to_ascii_lowercase()))
+            }
+        }
+    }
+
+    fn partition(provider: ProviderId, peers: &[(ProviderId, Option<String>)]) -> Self {
+        if peers.len() < 2 {
+            return Self::All;
+        }
+        let owner = peers
+            .iter()
+            .map(|(id, _)| *id)
+            .min_by_key(|id| (!id.is_primary(), id.id()))
+            .unwrap();
+        let mut unique = BTreeMap::new();
+        for (id, plan) in peers {
+            let Some(plan) = plan.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+                // Until all plans are known we cannot establish uniqueness.
+                return if provider == owner {
+                    Self::All
+                } else {
+                    Self::None
+                };
+            };
+            unique
+                .entry(plan.to_ascii_lowercase())
+                .and_modify(|v| *v = None)
+                .or_insert(Some(*id));
+        }
+        if provider == owner {
+            let excluded = unique
+                .into_iter()
+                .filter_map(|(plan, id)| id.filter(|id| *id != owner).map(|_| plan))
+                .collect::<BTreeSet<_>>();
+            if excluded.is_empty() {
+                Self::All
+            } else {
+                Self::Except(excluded)
+            }
+        } else {
+            unique
+                .into_iter()
+                .find_map(|(plan, id)| (id == Some(provider)).then_some(Self::Only(plan)))
+                .unwrap_or(Self::None)
+        }
+    }
+}
+
+#[derive(Default)]
+struct RolloutFilters {
+    active: RolloutFilter,
+    archived: RolloutFilter,
+}
+
+impl RolloutFilters {
+    fn load(provider: ProviderId, root: &Path) -> Result<Self> {
+        let settings = crate::settings::Settings::read(&crate::platform::paths::settings()?)?;
+        let homes: Vec<_> = settings
+            .instances
+            .iter()
+            .filter(|i| i.driver == ProviderKind::Codex && i.enabled && i.collects_usage_stats())
+            .map(|i| {
+                (
+                    i.provider_id(),
+                    i.config_folder().unwrap_or_else(codex_home),
+                )
+            })
+            .collect();
+        if homes.len() < 2 {
+            return Ok(Self::default());
+        }
+        let plans = store::with_store(|store| {
+            homes
+                .iter()
+                .map(|(id, _)| Ok((*id, store.load_limits(*id)?.and_then(|l| l.plan_type))))
+                .collect::<Result<BTreeMap<_, _>>>()
+        })?;
+        let filter = |dir: &str| {
+            let Ok(target) = root.join(dir).canonicalize() else {
+                return RolloutFilter::All;
+            };
+            let peers = homes
+                .iter()
+                .filter(|(_, home)| home.join(dir).canonicalize().as_ref().ok() == Some(&target))
+                .map(|(id, _)| (*id, plans[id].clone()))
+                .collect::<Vec<_>>();
+            RolloutFilter::partition(provider, &peers)
+        };
+        Ok(Self {
+            active: filter("sessions"),
+            archived: filter("archived_sessions"),
+        })
+    }
+
+    fn for_source(&self, source: &str) -> &RolloutFilter {
+        if source.starts_with("archived_sessions/") {
+            &self.archived
+        } else {
+            &self.active
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct CachedSessionFile {
+    #[serde(default)]
+    pub(crate) filter: RolloutFilter,
     #[serde(default)]
     pub(crate) file_identity: Option<String>,
     /// Number of complete JSONL bytes already incorporated into `daily`.
@@ -162,12 +286,22 @@ pub(crate) struct CachedSessionFile {
 }
 
 impl CachedSessionFile {
+    // Offsets and aggregates from before a directory was shared (or before
+    // plans were known) must never be reused under a different partition.
+    fn set_filter(&mut self, filter: &RolloutFilter) {
+        if self.filter != *filter {
+            self.reset_scan_state();
+            self.filter = filter.clone();
+        }
+    }
+
     fn reset_scan_state(&mut self) {
         // A replacement may omit context that existed in the previous log.
         // Keep only the filesystem identity; never inherit its project,
         // pricing model, service tier or event state into the rebuilt scan.
         *self = Self {
             file_identity: self.file_identity.take(),
+            filter: std::mem::take(&mut self.filter),
             ..Self::default()
         };
     }
@@ -259,6 +393,7 @@ pub fn refresh_usage_statistics(
         cache.pricing_rebuild_needed = false;
         cache.version = CODEX_CACHE_VERSION;
     }
+    let filters = RolloutFilters::load(provider, &codex_root)?;
     let files = collect_codex_session_files(&codex_root)?;
     let known_paths: BTreeSet<String> = files.iter().map(|(_, key)| key.clone()).collect();
     cache.files.retain(|path, _| known_paths.contains(path));
@@ -268,6 +403,7 @@ pub fn refresh_usage_statistics(
     let mut rebuilt_sources = Vec::new();
     for (path, key) in files {
         let cached = cache.files.entry(key.clone()).or_default();
+        cached.set_filter(filters.for_source(&key));
         // Older caches kept daily totals but dropped per-model rows on load.
         // Rescanning from zero rebuilds the breakdown without double-counting.
         // Current scans only add a daily row together with a non-empty model
@@ -306,8 +442,7 @@ pub fn refresh_usage_statistics(
     load_cached_usage_statistics(provider, history_days)
 }
 
-/// Additional Codex instances read their own `CODEX_HOME`, which only ever
-/// holds that instance's account, so no cross-account attribution is needed.
+/// Additional homes may link their active or archived logs to another home.
 fn refresh_instance_usage_statistics(
     provider: ProviderId,
     home: Option<&Path>,
@@ -322,6 +457,7 @@ fn refresh_instance_usage_statistics(
         cache.pricing_rebuild_needed = false;
         cache.version = CODEX_CACHE_VERSION;
     }
+    let filters = RolloutFilters::load(provider, home)?;
     let files = collect_codex_session_files(home)?;
     let known_paths: BTreeSet<String> = files.iter().map(|(_, key)| key.clone()).collect();
     cache.files.retain(|path, _| known_paths.contains(path));
@@ -344,6 +480,7 @@ fn refresh_instance_usage_statistics(
     let mut hourly = BTreeMap::<DateTime<Local>, TokenUsage>::new();
     for (path, key) in files {
         let cached = cache.files.entry(key.clone()).or_default();
+        cached.set_filter(filters.for_source(&key));
         if cached.model_daily.is_empty() && !cached.daily.is_empty() {
             cached.reset_scan_state();
         }
@@ -356,7 +493,7 @@ fn refresh_instance_usage_statistics(
             .is_ok_and(|modified| modified >= recent_since)
         {
             let scan = scans.entry(path.clone()).or_default();
-            scan.refresh(&path, &key, hourly_from)?;
+            scan.refresh_filtered(&path, &key, hourly_from, filters.for_source(&key))?;
             for (at, usage) in &scan.hourly {
                 hourly.entry(*at).or_default().add(usage);
             }
@@ -383,19 +520,32 @@ struct HourlyFileScan {
 }
 
 impl HourlyFileScan {
+    #[cfg(test)]
     fn refresh(&mut self, path: &Path, source: &str, from: DateTime<Local>) -> Result<()> {
+        self.refresh_filtered(path, source, from, &RolloutFilter::All)
+    }
+
+    fn refresh_filtered(
+        &mut self,
+        path: &Path,
+        source: &str,
+        from: DateTime<Local>,
+        filter: &RolloutFilter,
+    ) -> Result<()> {
         let metadata = fs::metadata(path)?;
         let modified = metadata.modified().ok();
         let generation = pricing::catalog_generation();
         // Appends preserve parser/dedupe state. A rewrite, replacement or new
         // price catalog requires a clean rebuild, just as a cold scan does.
-        if self.from.is_some_and(|previous| from < previous)
+        if self.state.filter != *filter
+            || self.from.is_some_and(|previous| from < previous)
             || generation != self.pricing_generation
             || metadata.len() < self.size
             || session_file_identity(&metadata) != self.state.file_identity
             || (metadata.len() == self.size && modified != self.modified)
         {
             *self = Self::default();
+            self.state.set_filter(filter);
         }
         if self.from.is_some() && metadata.len() == self.size && modified == self.modified {
             // Also skip unchanged unfinished lines; offset intentionally stays
@@ -909,6 +1059,15 @@ fn ingest_codex_line(
         cached.suppressing_fork_copies = false;
     }
 
+    // Advance the signature and fork state for every record, including
+    // re-emissions that carry different rate-limit metadata.
+    if !cached.filter.accepts(
+        payload
+            .pointer("/rate_limits/plan_type")
+            .and_then(Value::as_str),
+    ) {
+        return None;
+    }
     let token = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
     let input_tokens = token("input_tokens");
     let cached_input_tokens = token("cached_input_tokens").max(token("cache_read_input_tokens"));
@@ -1490,6 +1649,83 @@ mod tests {
             }
         }
         rows
+    }
+
+    #[test]
+    fn shared_codex_rollout_repartitions_cached_days_and_hours() {
+        let main = ProviderId::primary(ProviderKind::Codex);
+        let second = ProviderId::new(ProviderKind::Codex, "codex-other");
+        let peers = [
+            (second, Some("Plus".into())),
+            (main, Some("prolite".into())),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.jsonl");
+        let now = Utc::now();
+        let from = truncate_hour(now.with_timezone(&Local)) - Duration::hours(1);
+        let line = |tokens, plan: &str| {
+            let mut event: Value =
+                serde_json::from_str(&synthetic_codex_line(now, tokens)).unwrap();
+            event["payload"]["rate_limits"] = serde_json::json!({"plan_type": plan});
+            format!("{event}\n")
+        };
+        // Re-emitting the same usage under different metadata is still one request.
+        fs::write(
+            &path,
+            line(10, "prolite")
+                + &line(10, "plus")
+                + &line(20, "plus")
+                + &synthetic_codex_line(now, 30),
+        )
+        .unwrap();
+        let mut cached = CachedSessionFile::default();
+        let mut hourly = HourlyFileScan::default();
+        scan_file_delta(&path, "fixture", &mut cached).unwrap();
+        hourly.refresh(&path, "fixture", from).unwrap();
+        assert_eq!(cached.daily[0].usage.requests, 3);
+        for (id, expected, requests) in [(main, 40, 2), (second, 20, 1)] {
+            let filter = RolloutFilter::partition(id, &peers);
+            cached.set_filter(&filter);
+            let delta = scan_file_delta(&path, "fixture", &mut cached).unwrap();
+            assert!(delta.rebuilt);
+            assert_eq!(delta.events.len() as u64, requests);
+            assert_eq!(cached.daily[0].usage.input_tokens, expected);
+            assert_eq!(cached.model_daily["gpt-5.4"][0].usage.requests, requests);
+            hourly
+                .refresh_filtered(&path, "fixture", from, &filter)
+                .unwrap();
+            assert_eq!(
+                hourly.hourly.values().next().unwrap(),
+                &cached.daily[0].usage
+            );
+            cached.set_filter(&filter);
+            assert!(
+                scan_file_delta(&path, "fixture", &mut cached)
+                    .unwrap()
+                    .events
+                    .is_empty()
+            );
+        }
+        cached.set_filter(&RolloutFilter::All);
+        scan_file_delta(&path, "fixture", &mut cached).unwrap();
+        assert_eq!(cached.daily[0].usage.requests, 3);
+    }
+
+    #[test]
+    fn shared_codex_ambiguous_plans_count_once_regardless_of_order() {
+        let main = ProviderId::primary(ProviderKind::Codex);
+        let second = ProviderId::new(ProviderKind::Codex, "codex-other");
+        for plan in [Some(" Plus ".into()), None] {
+            let peers = [(second, plan), (main, Some("plus".into()))];
+            for event in [Some("plus"), Some("unknown"), None] {
+                assert!(RolloutFilter::partition(main, &peers).accepts(event));
+                assert!(!RolloutFilter::partition(second, &peers).accepts(event));
+            }
+            assert_eq!(
+                RolloutFilter::partition(second, &peers[..1]),
+                RolloutFilter::All
+            );
+        }
     }
 
     #[test]

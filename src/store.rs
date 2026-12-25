@@ -900,6 +900,7 @@ impl ProviderStore {
                     path,
                     CachedSessionFile {
                         offset,
+                        filter: meta.filter,
                         file_identity: meta.file_identity,
                         daily: Vec::new(),
                         current_model: meta.current_model,
@@ -1035,6 +1036,7 @@ impl ProviderStore {
                 )?;
                 for (path, file) in cache.files.iter().filter(|(_, file)| !file.persisted) {
                     let meta = serde_json::to_string(&CodexFileMeta {
+                        filter: file.filter.clone(),
                         file_identity: file.file_identity.clone(),
                         current_model: file.current_model.clone(),
                         fast_service_tier: file.fast_service_tier,
@@ -2057,6 +2059,8 @@ struct ClaudeFileMeta {
 #[derive(Default, Serialize, Deserialize)]
 struct CodexFileMeta {
     #[serde(default)]
+    filter: crate::usage::RolloutFilter,
+    #[serde(default)]
     file_identity: Option<String>,
     current_model: Option<String>,
     #[serde(default)]
@@ -2648,6 +2652,19 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap()
+    }
+
+    #[test]
+    fn codex_rollout_filter_survives_reopening_the_cache() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("test.sqlite"));
+        let codex = id(ProviderKind::Codex);
+        let mut cache = sample_codex_cache();
+        let filter = crate::usage::RolloutFilter::Only("plus".into());
+        cache.files.values_mut().next().unwrap().filter = filter.clone();
+        store.save_codex_cache(codex, &cache, Vec::new()).unwrap();
+        let loaded = store.load_codex_cache(codex).unwrap();
+        assert_eq!(loaded.files["sessions/sample.jsonl"].filter, filter);
     }
 
     #[test]
