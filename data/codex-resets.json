@@ -1,1 +1,14 @@
-{"schema_version": 2, "resets": [{"id": "forced-2026-12-25T21:00:00Z", "type": "forced", "timing": "before", "not_before": "2026-12-25T19:39:35Z", "source_url": "https://x.com/thsottiaux/status/2136547424890200433", "label": "Reset before 1pm PST Dec 25", "reset_at": "2026-12-25T21:00:00Z"}]}
+{
+  "schema_version": 2,
+  "resets": [
+    {
+      "id": "forced-2026-12-27T00:00:00Z",
+      "type": "forced",
+      "timing": "before",
+      "not_before": "2026-12-25T22:49:48Z",
+      "source_url": "https://x.com/thsottiaux/status/2136595292728484104",
+      "label": "Second reset before 4pm PST Dec 26",
+      "reset_at": "2026-12-27T00:00:00Z"
+    }
+  ]
+}
