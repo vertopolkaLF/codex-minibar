@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::{OnceLock, mpsc},
     thread,
     time::Duration as StdDuration,
@@ -127,59 +127,102 @@ impl CodexActivator {
         // Persist a real (tiny) session so the ChatGPT 5-hour window starts.
         // `--ephemeral` exits 0 without opening the window.
         let workspace = activation_workspace_dir(self.home.as_deref())?;
-        let last_message_path = workspace.join("last-message.txt");
         crate::platform::logger::info(format!(
             "Codex activation exec model={} reasoning_effort=low",
             ACTIVATION_MODEL
         ));
-        let args = activation_args(&workspace, &last_message_path);
         let prepared = crate::providers::codex::discovery::prepare(&self.executable)?;
-        let mut command = command_for_codex(&prepared.path, &args, self.home.as_deref());
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child = spawn_command(command)
-            .with_context(|| format!("launch activation through {}", self.executable.display()))?;
-        let stderr = child.stderr.take();
-        let stderr_reader = thread::spawn(move || {
-            let mut buf = String::new();
-            if let Some(mut stderr) = stderr {
-                let _ = stderr.read_to_string(&mut buf);
-            }
-            buf
-        });
-        let Some(status) = crate::providers::support::wait_with_timeout(&mut child, self.timeout)
-            .context("wait for Codex activation")?
-        else {
-            let stderr = stderr_reader.join().unwrap_or_default().trim().to_owned();
-            if stderr.is_empty() {
-                bail!("Codex activation timed out after {:?}", self.timeout);
-            }
-            bail!(
-                "Codex activation timed out after {:?}: {stderr}",
-                self.timeout
-            );
+        let run = |legacy_effort| {
+            let args = activation_args(&workspace, legacy_effort);
+            self.run_activation(command_for_codex(
+                &prepared.path,
+                &args,
+                self.home.as_deref(),
+            ))
         };
-        let stderr = stderr_reader.join().unwrap_or_default();
-        let stderr = stderr.trim();
-        if !status.success() {
-            if stderr.is_empty() {
-                bail!("Codex activation exited with {status}");
-            }
-            bail!("Codex activation exited with {status}: {stderr}");
+        let (mut status, mut reply, mut stderr) = run(false)?;
+        // Older CLIs reject --effort during argument parsing. Never retry a turn
+        // that could already have reached the model.
+        if status.code() == Some(2) && stderr.contains("unexpected argument '--effort'") {
+            (status, reply, stderr) = run(true)?;
         }
-        let reply = fs::read_to_string(&last_message_path).unwrap_or_default();
+        if !status.success() {
+            bail!(
+                "Codex activation exited with {status}{}",
+                activation_diagnostic(&stderr)
+            );
+        }
         let reply = reply.trim();
         if reply.is_empty() {
-            if stderr.is_empty() {
-                bail!("Codex activation produced no model output");
-            }
-            bail!("Codex activation produced no model output: {stderr}");
+            bail!(
+                "Codex activation produced no model output{}",
+                activation_diagnostic(&stderr)
+            );
         }
         crate::platform::logger::info(format!("Codex activation reply: {reply}"));
         Ok(())
     }
+
+    fn run_activation(&self, mut command: Command) -> Result<(ExitStatus, String, String)> {
+        // exec prints the final answer on stdout. --output-last-message rejects
+        // symlinked profile folders and a shared file can hold a stale reply.
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_command(command)
+            .with_context(|| format!("launch activation through {}", self.executable.display()))?;
+        let stdout = read_activation_pipe(child.stdout.take().expect("piped stdout"));
+        let stderr = read_activation_pipe(child.stderr.take().expect("piped stderr"));
+        let status = crate::providers::support::wait_with_timeout(&mut child, self.timeout)
+            .context("wait for Codex activation")?;
+        // A launcher can leave a descendant holding a pipe open after it exits.
+        let grace = StdDuration::from_secs(1);
+        let stderr = stderr.recv_timeout(grace).unwrap_or_default();
+        let Some(status) = status else {
+            bail!(
+                "Codex activation timed out after {:?}{}",
+                self.timeout,
+                activation_diagnostic(&stderr)
+            );
+        };
+        Ok((
+            status,
+            stdout.recv_timeout(grace).unwrap_or_default(),
+            stderr,
+        ))
+    }
+}
+
+fn read_activation_pipe(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        let _ = tx.send(String::from_utf8_lossy(&bytes).into_owned());
+    });
+    rx
+}
+
+fn activation_diagnostic(stderr: &str) -> String {
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        return String::new();
+    }
+    // Keep the full transcript in the log, but put the actual error in the toast.
+    let detail = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| {
+            line.get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("error:"))
+        })
+        .unwrap_or_else(|| stderr.lines().next_back().unwrap_or_default());
+    if detail != stderr {
+        crate::platform::logger::info(format!("Codex activation stderr: {stderr}"));
+    }
+    format!(": {detail}")
 }
 
 impl Activator for CodexActivator {
@@ -913,7 +956,7 @@ fn activation_workspace_dir(home: Option<&Path>) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn activation_args(workspace: &Path, last_message: &Path) -> Vec<String> {
+fn activation_args(workspace: &Path, legacy_effort: bool) -> Vec<String> {
     // Keep quota activation deterministic and cheap. Do not inherit the
     // user's interactive model or service tier from ~/.codex/config.toml.
     let mut args = vec![
@@ -922,9 +965,12 @@ fn activation_args(workspace: &Path, last_message: &Path) -> Vec<String> {
         "--model".into(),
         ACTIVATION_MODEL.into(),
     ];
+    if legacy_effort {
+        args.extend(["--config".into(), "model_reasoning_effort=\"low\"".into()]);
+    } else {
+        args.extend(["--effort".into(), "low".into()]);
+    }
     args.extend([
-        "--config".into(),
-        "model_reasoning_effort=\"low\"".into(),
         "--config".into(),
         "mcp_servers={}".into(),
         "--config".into(),
@@ -937,8 +983,6 @@ fn activation_args(workspace: &Path, last_message: &Path) -> Vec<String> {
         "never".into(),
         "--cd".into(),
         workspace.to_string_lossy().into_owned(),
-        "--output-last-message".into(),
-        last_message.to_string_lossy().into_owned(),
         "--disable".into(),
         "plugins".into(),
         "--disable".into(),
@@ -1341,18 +1385,81 @@ mod tests {
 
     #[test]
     fn activation_exec_persists_a_real_session_and_captures_the_reply() {
-        let args = activation_args(
-            Path::new("C:\\tmp\\act"),
-            Path::new("C:\\tmp\\act\\out.txt"),
-        );
-        assert!(args.contains(&"--output-last-message".into()));
+        let workspace = Path::new("minibar-activation");
+        let args = activation_args(workspace, false);
+        assert!(!args.contains(&"--output-last-message".into()));
         assert!(args.contains(&"--cd".into()));
         assert!(!args.iter().any(|arg| arg == "--ephemeral"));
         assert!(!args.iter().any(|arg| arg == "--ignore-user-config"));
         assert!(args.contains(&"--model".into()));
         assert!(args.contains(&ACTIVATION_MODEL.into()));
-        assert!(args.contains(&"model_reasoning_effort=\"low\"".into()));
+        assert!(args.windows(2).any(|pair| pair == ["--effort", "low"]));
         assert!(!args.iter().any(|arg| arg == "service_tier=\"priority\""));
+        let legacy = activation_args(workspace, true);
+        assert!(!legacy.contains(&"--effort".into()));
+        assert!(legacy.contains(&"model_reasoning_effort=\"low\"".into()));
+        assert!(!legacy.contains(&"--output-last-message".into()));
+    }
+
+    #[test]
+    fn activation_uses_only_the_current_invocations_stdout() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = activation_workspace_dir(Some(home.path())).unwrap();
+        let stale = workspace.join("last-message.txt");
+        fs::write(&stale, "old answer").unwrap();
+        // Simulate a pre-0.180 CLI that rejects --effort before starting a turn.
+        #[cfg(windows)]
+        let (shim, script) = (
+            home.path().join("codex.cmd"),
+            r#"@echo off
+if "%~5"=="--effort" (
+    echo error: unexpected argument '--effort' found 1>&2
+    exit /b 2
+)
+if exist "%CODEX_HOME%\reply" echo a
+exit /b 0
+"#,
+        );
+        #[cfg(not(windows))]
+        let (shim, script) = (
+            home.path().join("codex"),
+            r#"#!/bin/sh
+if [ "$5" = "--effort" ]; then
+    echo "error: unexpected argument '--effort' found" >&2
+    exit 2
+fi
+if [ -f "$CODEX_HOME/reply" ]; then echo a; fi
+"#,
+        );
+        fs::write(&shim, script).unwrap();
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let activator = CodexActivator::new(shim).with_home(Some(home.path().to_owned()));
+        let error = activator.activate_minimal().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Codex activation produced no model output"
+        );
+        fs::write(home.path().join("reply"), "").unwrap();
+        activator.activate_minimal().unwrap();
+        assert_eq!(fs::read_to_string(stale).unwrap(), "old answer");
+    }
+
+    #[test]
+    fn activation_diagnostic_skips_cli_noise_and_usage_hints() {
+        let stderr = "Warning: deprecated option\nReading additional input from stdin.\nError: failed to open file\n\nUsage: codex exec\n";
+        assert_eq!(
+            activation_diagnostic(stderr),
+            ": Error: failed to open file"
+        );
+        assert_eq!(activation_diagnostic("  \n"), "");
+        assert_eq!(
+            activation_diagnostic("setup\nlogin required\n"),
+            ": login required"
+        );
     }
 
     #[test]

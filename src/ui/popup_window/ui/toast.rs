@@ -929,7 +929,10 @@ impl ToastHost {
             text = text.child(
                 components::body(notification.body.clone(), palette.text_secondary)
                     .mt(px(BODY_GAP))
-                    .line_clamp(BODY_MAX_LINES),
+                    // Explicit newlines can exceed GPUI's soft-wrap limit.
+                    .max_h(px(LINE * BODY_MAX_LINES as f32))
+                    .line_clamp(BODY_MAX_LINES)
+                    .text_ellipsis(),
             );
         }
         let summary = notification.summary.as_deref();
@@ -1092,8 +1095,8 @@ impl ToastHost {
                     this.dismiss(id, cx);
                 }),
             )
-            // The summary follows the height glide instead of spilling past it.
-            .when(summary.is_some(), |card| card.overflow_hidden())
+            // Clip all content while the card glides to its measured height.
+            .overflow_hidden()
             .child(content)
             .child(close)
             .into_any_element()
