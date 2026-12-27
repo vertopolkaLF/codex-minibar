@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use ureq::Agent;
 
 use crate::{
+    quota::history::DuplicateReset,
     quota::reset_detection::{AnnouncedReset, Observation, ResetKind, ResetTiming, Track},
     settings::Settings,
 };
@@ -119,6 +120,7 @@ fn default_schema_version() -> u8 {
 pub fn start_worker(
     settings: &Settings,
     cache_path: PathBuf,
+    duplicates: Vec<DuplicateReset>,
     publish: impl Fn(ResetFeedSnapshot) + Send + 'static,
 ) -> ResetFeedWorker {
     let (commands, command_receiver) = mpsc::channel();
@@ -129,6 +131,7 @@ pub fn start_worker(
             enabled,
             interval,
             cache_path,
+            duplicates,
             command_receiver,
             Box::new(publish),
         )
@@ -310,10 +313,18 @@ fn run(
     enabled: bool,
     mut refresh_interval: Duration,
     cache_path: PathBuf,
+    duplicates: Vec<DuplicateReset>,
     commands: mpsc::Receiver<ResetFeedCommand>,
     publish: Box<dyn Fn(ResetFeedSnapshot) + Send>,
 ) {
-    let cache = load_cache(&cache_path, Utc::now());
+    let mut cache = load_cache(&cache_path, Utc::now());
+    for duplicate in &duplicates {
+        if let Some(track) = cache.tracks.get_mut(&duplicate.instance) {
+            track.unscheduled_resets.retain(|span| {
+                span.after.timestamp() != duplicate.after || span.by.timestamp() != duplicate.by
+            });
+        }
+    }
     crate::platform::logger::info(format!(
         "Codex reset feed starting: enabled={enabled}, interval={}s, cache={}, cached_resets={}, notified_ids={}, tracks={}",
         refresh_interval.as_secs(),
@@ -327,7 +338,7 @@ fn run(
         cache_path,
         cache,
         publish,
-        tracks_dirty: false,
+        tracks_dirty: !duplicates.is_empty(),
         last_save: Instant::now(),
     };
     if worker.enabled {

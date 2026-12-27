@@ -3134,6 +3134,13 @@ provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = 自動アクティベーション · { $pool }
 
 quota-history = 使用枠の履歴
+quota-history-reset = リセットを検出
+quota-history-before = リセット前 { $value }
+quota-history-since = { $when } から変化なし
+quota-history-gap = 測定データなし
+quota-zoom-in = 拡大
+quota-zoom-out = 縮小
+quota-zoom-help = ホイールで拡大・縮小、ドラッグで移動、ダブルクリックでズーム切り替え。
 quota-history-summary = 平均使用率 { $average }% · { $total } 期間中 { $hits } 回上限に到達
 quota-history-summary-left = 平均残量 { $average }% · { $total } 期間中 { $hits } 回上限に到達
 

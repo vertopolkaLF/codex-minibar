@@ -1113,8 +1113,8 @@ impl Bridge {
             limits.secondary.resets_at,
         ));
         warn_login_expiry(provider, &limits);
-        self.state.observe_reset_limits(provider, &limits);
         let mut limits = limits;
+        self.state.prepare_reset_limits(provider, &mut limits);
         // The running reader still has the names it started with.
         if let Some(instance) = self.ui.settings.instance(provider) {
             instance.apply_local_names(&mut limits);

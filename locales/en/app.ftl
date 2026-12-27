@@ -3154,6 +3154,13 @@ provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = Automatic activation · { $pool }
 
 quota-history = Quota history
+quota-history-reset = Reset detected
+quota-history-before = Before { $value }
+quota-history-since = Unchanged since { $when }
+quota-history-gap = No readings
+quota-zoom-in = Zoom in
+quota-zoom-out = Zoom out
+quota-zoom-help = Scroll to zoom. Drag to pan. Double-click to toggle zoom.
 quota-history-summary = Average used { $average }% · Limit reached in { $hits } of { $total } periods
 quota-history-summary-left = Average remaining { $average }% · Limit reached in { $hits } of { $total } periods
 

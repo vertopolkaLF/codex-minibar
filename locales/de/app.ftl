@@ -3155,6 +3155,13 @@ provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = Automatische Aktivierung · { $pool }
 
 quota-history = Limitverlauf
+quota-history-reset = Zurücksetzung erkannt
+quota-history-before = Zuvor { $value }
+quota-history-since = Unverändert seit { $when }
+quota-history-gap = Keine Messwerte
+quota-zoom-in = Vergrößern
+quota-zoom-out = Verkleinern
+quota-zoom-help = Mit dem Mausrad zoomen. Ziehen zum Verschieben. Doppelklick wechselt die Zoomstufe.
 quota-history-summary = Ø Verbrauch { $average }% · Limit in { $hits } von { $total } Zeiträumen erreicht
 quota-history-summary-left = Ø Rest { $average }% · Limit in { $hits } von { $total } Zeiträumen erreicht
 

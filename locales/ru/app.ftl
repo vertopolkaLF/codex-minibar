@@ -3160,7 +3160,14 @@ both = Оба
 provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = Автоматическая активация · { $pool }
 
-quota-history = История расхода
+quota-history = История квоты
+quota-history-reset = Сброс квоты
+quota-history-before = Было { $value }
+quota-history-since = Без изменений с { $when }
+quota-history-gap = Нет замеров
+quota-zoom-in = Приблизить
+quota-zoom-out = Отдалить
+quota-zoom-help = Крути колесо для изменения масштаба. Перетаскивай график для прокрутки. Двойной щелчок приближает или возвращает весь график.
 quota-history-summary = Средний расход { $average }% · Лимит исчерпан в { $hits } из { $total } периодов
 quota-history-summary-left = Средний остаток { $average }% · Лимит исчерпан в { $hits } из { $total } периодов
 

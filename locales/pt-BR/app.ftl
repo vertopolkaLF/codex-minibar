@@ -2256,6 +2256,13 @@ provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = Ativação automática · { $pool }
 
 quota-history = Histórico de cotas
+quota-history-reset = Redefinição detectada
+quota-history-before = Antes { $value }
+quota-history-since = Sem alterações desde { $when }
+quota-history-gap = Sem leituras
+quota-zoom-in = Ampliar
+quota-zoom-out = Reduzir
+quota-zoom-help = Use a roda do mouse para ajustar o zoom. Arraste para mover. Clique duas vezes para alternar o zoom.
 quota-history-summary = Uso médio de { $average }% · Limite atingido em { $hits } de { $total } períodos
 quota-history-summary-left = Saldo médio restante { $average }% · Limite atingido em { $hits } de { $total } períodos
 

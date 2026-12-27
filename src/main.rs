@@ -57,7 +57,7 @@ fn run() -> Result<()> {
     let settings = runtime::load_at_startup(&path)?;
     // Cached rates load before the first paint; refreshes run on their own thread.
     codex_minibar::format::currency::initialize(path.with_file_name("exchange-rates.json"));
-    let hydrated_limits = store::shared()
+    let mut hydrated_limits = store::shared()
         .and_then(|shared| {
             let store = shared
                 .lock()
@@ -72,6 +72,7 @@ fn run() -> Result<()> {
             logger::info(format!("failed to hydrate provider store: {error:#}"));
             Default::default()
         });
+    let duplicates = codex_minibar::quota::history::repair_codex_history(&mut hydrated_limits);
     // Settings start the taskbar widgets; they open on the stored quotas.
     codex_minibar::surfaces::taskbar::publish_limits(&hydrated_limits);
     let (settings_tx, settings_rx) = mpsc::channel();
@@ -101,12 +102,13 @@ fn run() -> Result<()> {
         };
 
     let (worker_events_tx, worker_events_rx) = mpsc::channel::<AppEvent>();
-    let reset_feed_worker = reset_feed::start_worker(&settings, paths::reset_feed_cache()?, {
-        let events = worker_events_tx.clone();
-        move |snapshot| {
-            let _ = events.send(AppEvent::ForcedResetsUpdated(snapshot));
-        }
-    });
+    let reset_feed_worker =
+        reset_feed::start_worker(&settings, paths::reset_feed_cache()?, duplicates, {
+            let events = worker_events_tx.clone();
+            move |snapshot| {
+                let _ = events.send(AppEvent::ForcedResetsUpdated(snapshot));
+            }
+        });
     let provider_status_worker =
         status::start_worker(&settings, paths::provider_status_cache()?, {
             let events = worker_events_tx.clone();

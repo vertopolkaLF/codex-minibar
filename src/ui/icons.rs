@@ -37,6 +37,7 @@ pub fn svg_source(name: &str) -> Option<&'static str> {
             include_str!("../../assets/icons/fluent-error-circle-16-filled.svg")
         }
         "fluent-warning" => include_str!("../../assets/icons/fluent-warning-16-filled.svg"),
+        "fluent-subtract" => include_str!("../../assets/icons/fluent-subtract-16-regular.svg"),
         "fluent-add" => include_str!("../../assets/icons/fluent-add-16-regular.svg"),
         "fluent-arrow-left" => {
             include_str!("../../assets/icons/fluent-arrow-left-16-regular.svg")

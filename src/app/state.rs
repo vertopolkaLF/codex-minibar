@@ -338,12 +338,13 @@ impl AppState {
     /// snapshot goes first: on the very first run it is the persisted sample
     /// from the last session, which lets a reset that landed while the app
     /// was closed be recognized. Samples the detector already has are ignored.
-    pub(crate) fn observe_reset_limits(&self, provider: ProviderId, current: &RateLimits) {
+    pub(crate) fn prepare_reset_limits(&self, provider: ProviderId, current: &mut RateLimits) {
         if provider.kind() != ProviderKind::Codex {
             return;
         }
         let previous = self.current_limits().get(provider).clone();
-        for limits in [&previous, current] {
+        crate::quota::history::filter_codex_replays(&previous, current);
+        for limits in [&previous, &*current] {
             if let Some(observation) =
                 crate::quota::reset_detection::Observation::from_limits(limits)
             {

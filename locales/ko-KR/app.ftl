@@ -3133,6 +3133,13 @@ provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = 자동 활성화 · { $pool }
 
 quota-history = 한도 기록
+quota-history-reset = 초기화 감지
+quota-history-before = 초기화 전 { $value }
+quota-history-since = { $when } 이후 변동 없음
+quota-history-gap = 측정값 없음
+quota-zoom-in = 확대
+quota-zoom-out = 축소
+quota-zoom-help = 마우스 휠로 확대하거나 축소합니다. 드래그하여 이동하고 두 번 클릭하여 확대를 전환합니다.
 quota-history-summary = 평균 사용률 { $average }% · { $total }개 기간 중 { $hits }회 한도 도달
 quota-history-summary-left = 평균 잔여량 { $average }% · { $total }개 기간 중 { $hits }회 한도 도달
 

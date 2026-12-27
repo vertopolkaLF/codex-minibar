@@ -3133,6 +3133,13 @@ provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = Otomatik etkinleştirme · { $pool }
 
 quota-history = Kota geçmişi
+quota-history-reset = Sıfırlama algılandı
+quota-history-before = Önce { $value }
+quota-history-since = { $when } itibarıyla değişmedi
+quota-history-gap = Ölçüm yok
+quota-zoom-in = Yakınlaştır
+quota-zoom-out = Uzaklaştır
+quota-zoom-help = Fare tekerleğiyle yakınlaştırın veya uzaklaştırın. Kaydırmak için sürükleyin. Yakınlaştırmayı açıp kapatmak için çift tıklayın.
 quota-history-summary = Ortalama kullanım %{ $average } · { $total } dönemin { $hits } tanesinde sınıra ulaşıldı
 quota-history-summary-left = Ortalama kalan%{ $average } · { $total } dönemin { $hits } tanesinde sınıra ulaşıldı
 

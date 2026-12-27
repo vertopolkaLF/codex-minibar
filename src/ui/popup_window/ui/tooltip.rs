@@ -57,7 +57,7 @@ pub(super) enum TipContent {
     Text(SharedString),
     AboveCard {
         text: SharedString,
-        card: u64,
+        fraction: f32,
         top_center: Rc<Cell<Point<Pixels>>>,
     },
     Activity(ActivityTip),
@@ -248,7 +248,26 @@ impl PopupRoot {
             bubble.top(self.capsule_origin.y + px(top) + slide)
         };
         let element = match content {
-            TipContent::Text(text) | TipContent::AboveCard { text, .. } => bubble
+            TipContent::AboveCard { text, .. } => bubble
+                .max_w(px(TEXT_MAX_WIDTH + 18.0))
+                .px(px(8.))
+                .py(px(5.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(
+                    text.lines()
+                        .enumerate()
+                        .map(|(i, line)| {
+                            if i == 0 {
+                                components::caption_strong(line.to_owned(), palette.text_primary)
+                            } else {
+                                caption(line.to_owned(), palette.text_secondary)
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            TipContent::Text(text) => bubble
                 .max_w(px(TEXT_MAX_WIDTH + 18.0))
                 .px(px(8.0))
                 .py(px(5.0))

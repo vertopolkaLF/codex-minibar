@@ -220,15 +220,135 @@ fn window_for_series<'a>(
     }
 }
 
+fn same_account(previous: &RateLimits, next: &RateLimits) -> bool {
+    match (&previous.quota_account, &next.quota_account) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => previous.account_name == next.account_name,
+        _ => false,
+    }
+}
+
+// During reset propagation, Codex can briefly return the exhausted window
+// again. Match the *actual* previous deadline, not just a backwards clock
+// change: unactivated deadlines slide, and legitimate corrections exist.
+const PROPAGATION_SECONDS: i64 = 15 * 60;
+const DEADLINE_SLACK: i64 = 120;
+
+fn is_replayed_window(
+    old: &Cycle,
+    start: i64,
+    reset: i64,
+    at: i64,
+    stale_reset: i64,
+    used: u8,
+) -> bool {
+    (0..=PROPAGATION_SECONDS).contains(&(at - start))
+        && old.reset > at
+        && reset > old.reset + DEADLINE_SLACK
+        && stale_reset.abs_diff(old.reset) <= DEADLINE_SLACK as u64
+        && old
+            .points
+            .last()
+            .is_some_and(|&(_, before)| before > 0 && before == used)
+}
+
+impl Series {
+    fn is_replay(&self, now: i64, window: &LimitWindow) -> bool {
+        let [.., old, current] = self.cycles.as_slice() else {
+            return false;
+        };
+        let (Some(&(start, _)), Some(reset), Some(used)) = (
+            current.points.first(),
+            window.resets_at,
+            window.used_percent,
+        ) else {
+            return false;
+        };
+        is_replayed_window(old, start, current.reset, now, reset.timestamp(), used)
+    }
+
+    // Older versions overwrote the new deadline with the stale one, then
+    // split the recovery into another cycle. Only repair a confirmed sandwich:
+    // full, exact old usage/deadline, full again with an advanced deadline.
+    fn repair_replays(&mut self) -> Vec<(i64, i64)> {
+        let mut duplicates = Vec::new();
+        let mut i = 1;
+        while i + 1 < self.cycles.len() {
+            let old = &self.cycles[i - 1];
+            let transient = &self.cycles[i];
+            let restored = &self.cycles[i + 1];
+            if let [(start, 0), (_, used)] = transient.points.as_slice()
+                && let Some(&(at, 0)) = restored.points.first()
+                && is_replayed_window(old, *start, restored.reset, at, transient.reset, *used)
+            {
+                duplicates.push((transient.last, at));
+                let start = *start;
+                self.cycles.remove(i);
+                self.cycles[i].points[0].0 = start;
+            } else {
+                i += 1;
+            }
+        }
+        duplicates
+    }
+}
+
+/// The matching detector spans have subsecond precision, unlike history.
+pub struct DuplicateReset {
+    pub(crate) instance: String,
+    pub(crate) after: i64,
+    pub(crate) by: i64,
+}
+
+pub fn repair_codex_history(limits: &mut super::limits::ProviderLimits) -> Vec<DuplicateReset> {
+    let mut duplicates = Vec::new();
+    for (provider, snapshot) in limits.iter_mut() {
+        if provider.kind() == ProviderKind::Codex {
+            for series in &mut snapshot.quota_history {
+                if matches!(series.id.as_str(), WEEKLY_SERIES_ID | SESSION_SERIES_ID) {
+                    for (after, by) in series.repair_replays() {
+                        duplicates.push(DuplicateReset {
+                            instance: provider.id().to_owned(),
+                            after,
+                            by,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    duplicates
+}
+
+/// Normalize before notifications, reset detection, persistence and display.
+/// Keep the other window and fresh account/credit data from this poll.
+pub(crate) fn filter_codex_replays(previous: &RateLimits, next: &mut RateLimits) {
+    if !same_account(previous, next) {
+        return;
+    }
+    let now = next.sampled_at.timestamp();
+    for series in &previous.quota_history {
+        match series.id.as_str() {
+            WEEKLY_SERIES_ID if series.is_replay(now, &next.secondary) => {
+                next.secondary = previous.secondary.clone();
+                next.secondary_usage_amount = previous.secondary_usage_amount.clone();
+                next.secondary_window_is_unactivated = previous.secondary_window_is_unactivated;
+            }
+            SESSION_SERIES_ID if series.is_replay(now, &next.primary) => {
+                next.primary = previous.primary.clone();
+                next.primary_usage_amount = previous.primary_usage_amount.clone();
+                next.primary_window_is_unactivated = previous.primary_window_is_unactivated;
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn record(kind: ProviderKind, previous: &RateLimits, next: &RateLimits) -> Vec<Series> {
     if !supported(kind) || next.sampled_at.timestamp() <= 0 {
         return vec![];
     }
-    let same = match (&previous.quota_account, &next.quota_account) {
-        (Some(a), Some(b)) => a == b,
-        (None, None) => previous.account_name == next.account_name,
-        _ => false,
-    };
+    let same = same_account(previous, next);
     let mut result = Vec::new();
     let mut seen = HashSet::new();
     let mut observe = |id: &str, title: Option<String>, window: &LimitWindow| {
@@ -266,7 +386,13 @@ pub fn record(kind: ProviderKind, previous: &RateLimits, next: &RateLimits) -> V
                 prior_retention.max(retention_days),
             );
         }
-        series.observe_with_retention(next.sampled_at.timestamp(), window, retention_days);
+        let now = next.sampled_at.timestamp();
+        if kind != ProviderKind::Codex
+            || !matches!(id, WEEKLY_SERIES_ID | SESSION_SERIES_ID)
+            || !series.is_replay(now, window)
+        {
+            series.observe_with_retention(now, window, retention_days);
+        }
         let keep_imported_marker = series.imported
             && matches!(kind, ProviderKind::Codex | ProviderKind::Claude)
             && matches!(id, WEEKLY_SERIES_ID | SESSION_SERIES_ID);
@@ -451,6 +577,78 @@ mod tests {
         };
         next.quota_history = record(Codex, previous, &next);
         next
+    }
+
+    #[test]
+    fn codex_replayed_deadline_does_not_spend_quota_or_trigger_a_second_reset() {
+        let old = sample(&RateLimits::default(), 1, 99, 7);
+        let mut live = sample(&old, 2, 0, 9);
+        let mut detector = crate::quota::reset_detection::Track::default();
+        let observe = |track: &mut crate::quota::reset_detection::Track, limits: &RateLimits| {
+            track.observe(crate::quota::reset_detection::Observation::from_limits(limits).unwrap());
+        };
+        observe(&mut detector, &old);
+        observe(&mut detector, &live);
+        for seconds in [125, 187, 248, 311] {
+            let mut poll = if seconds < 300 {
+                old.clone()
+            } else {
+                live.clone()
+            };
+            poll.sampled_at = DateTime::from_timestamp(2 * DAY + seconds, 0).unwrap();
+            poll.primary.used_percent = Some(12);
+            filter_codex_replays(&live, &mut poll);
+            assert_eq!(poll.secondary, live.secondary);
+            assert_eq!(poll.primary.used_percent, Some(12));
+            observe(&mut detector, &poll);
+            poll.quota_history = record(Codex, &live, &poll);
+            live = poll;
+        }
+        assert_eq!(detector.unscheduled_resets.len(), 1);
+        assert_eq!(live.quota_history[0].cycles.len(), 2);
+        assert_eq!(live.quota_history[0].cycles[1].points, [(2 * DAY, 0)]);
+
+        let mut real = old.clone();
+        real.sampled_at = DateTime::from_timestamp(2 * DAY + 400, 0).unwrap();
+        real.secondary.resets_at = live.secondary.resets_at;
+        filter_codex_replays(&live, &mut real);
+        assert_eq!(real.secondary.used_percent, Some(99));
+        real.secondary = old.secondary.clone();
+        real.quota_account = Some("other".into());
+        filter_codex_replays(&live, &mut real);
+        assert_eq!(real.secondary, old.secondary);
+    }
+
+    #[test]
+    fn repairs_only_confirmed_old_deadline_sandwiches_and_preserves_first_reset() {
+        let mut series = Series {
+            id: WEEKLY_SERIES_ID.into(),
+            cycles: vec![
+                Cycle {
+                    reset: 7 * DAY,
+                    last: DAY,
+                    points: vec![(DAY, 99)],
+                },
+                Cycle {
+                    reset: 7 * DAY,
+                    last: DAY + 311,
+                    points: vec![(DAY + 63, 0), (DAY + 187, 99)],
+                },
+                Cycle {
+                    reset: 8 * DAY,
+                    last: DAY + 5000,
+                    points: vec![(DAY + 374, 0), (DAY + 5000, 22)],
+                },
+            ],
+            ..Default::default()
+        };
+        let mut real = series.clone();
+        real.cycles[1].reset += 3600;
+        assert!(real.repair_replays().is_empty());
+        assert_eq!(series.repair_replays(), [(DAY + 311, DAY + 374)]);
+        assert_eq!(series.cycles[1].points, [(DAY + 63, 0), (DAY + 5000, 22)]);
+        assert_eq!(series.cycles[1].last, DAY + 5000);
+        assert!(series.repair_replays().is_empty());
     }
 
     #[test]

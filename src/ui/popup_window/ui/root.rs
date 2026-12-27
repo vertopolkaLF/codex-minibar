@@ -390,6 +390,7 @@ pub(crate) struct PopupRoot {
     pub(super) usage_chart_cache: Option<super::usage::UsageChartCache>,
     pub(super) usage_plot: Option<Entity<super::usage::UsagePlot>>,
     pub(super) charts: HashMap<String, super::activity::ChartState>,
+    pub(super) history_zoom: super::history::HistoryZoom,
     pub(super) history_series: HashMap<(ProviderId, PopupSurface), String>,
     pub(super) tip: Option<TipRequest>,
     language: crate::i18n::Language,
@@ -560,6 +561,7 @@ impl PopupRoot {
             usage_chart_cache: None,
             usage_plot: None,
             charts: HashMap::new(),
+            history_zoom: Default::default(),
             history_series: HashMap::new(),
             tip: None,
             language: crate::i18n::current_language(),
@@ -616,6 +618,7 @@ impl PopupRoot {
         };
         self.reset_status
             .retain(|provider, _| same_account(*provider));
+        self.history_zoom.retain(same_account);
         self.history_series
             .retain(|(provider, _), _| same_account(*provider));
         if self
@@ -1269,6 +1272,7 @@ impl PopupRoot {
         }
         self.host.offset = 0.0;
         self.keys.on_hidden();
+        self.history_zoom.end_drag();
         self.reset_confirm = None;
         self.reset_status.clear();
         self.kit.menus.close_silently();
@@ -2002,7 +2006,7 @@ impl PopupRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let delayed = matches!(content, TipContent::Text(_) | TipContent::AboveCard { .. });
+        let delayed = matches!(content, TipContent::Text(_));
         self.tip = Some(TipRequest {
             owner,
             content,

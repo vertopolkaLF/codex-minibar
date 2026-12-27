@@ -418,6 +418,12 @@ impl ProviderLimits {
         }
     }
 
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (ProviderId, &mut RateLimits)> {
+        self.values
+            .iter_mut()
+            .map(|(provider, limits)| (*provider, limits))
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (ProviderId, &RateLimits)> {
         self.values
             .iter()

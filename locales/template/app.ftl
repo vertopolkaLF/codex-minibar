@@ -4802,6 +4802,20 @@ automatic-activation-pool = { "" }
 # English source:
 # quota-history = Quota history
 quota-history = { "" }
+# quota-history-reset = Reset detected
+quota-history-reset = { "" }
+# quota-history-before = Before { $value }
+quota-history-before = { "" }
+# quota-history-since = Unchanged since { $when }
+quota-history-since = { "" }
+# quota-history-gap = No readings
+quota-history-gap = { "" }
+# quota-zoom-in = Zoom in
+quota-zoom-in = { "" }
+# quota-zoom-out = Zoom out
+quota-zoom-out = { "" }
+# quota-zoom-help = Scroll to zoom. Drag to pan. Double-click to toggle zoom.
+quota-zoom-help = { "" }
 
 # English source:
 # quota-history-summary = Average used { $average }% · Limit reached in { $hits } of { $total } periods

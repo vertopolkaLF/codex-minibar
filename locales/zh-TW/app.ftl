@@ -2235,6 +2235,13 @@ provider-pool-label = { $provider } · { $pool }
 automatic-activation-pool = 自動啟用 · { $pool }
 
 quota-history = 額度歷史
+quota-history-reset = 偵測到重設
+quota-history-before = 重設前 { $value }
+quota-history-since = 自 { $when } 起未變化
+quota-history-gap = 無記錄
+quota-zoom-in = 放大
+quota-zoom-out = 縮小
+quota-zoom-help = 滾動滾輪可縮放，拖曳可平移，按兩下可切換縮放。
 quota-history-summary = 平均使用 { $average }% · { $total } 個週期中有 { $hits } 個用盡額度
 quota-history-summary-left = 平均剩餘 { $average }% · { $total } 個週期中有 { $hits } 個用盡額度
 

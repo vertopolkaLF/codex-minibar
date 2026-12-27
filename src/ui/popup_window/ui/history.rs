@@ -1,5 +1,4 @@
-//! A single stroke over equal-width reset periods. Inside each period
-//! horizontal distance measures elapsed time between observations.
+//! Quota snapshots on a continuous local timeline, with explicit reset markers.
 use super::{
     components::{caption, caption_strong, card, nowrap, split_row},
     controls::QuietSegment,
@@ -69,77 +68,325 @@ fn resolve_selected_index(
         .unwrap_or(0)
 }
 
-fn cycle_axis_labels(cycles: &[Cycle], format: TimeFormat) -> Vec<String> {
-    let dates = cycles
-        .iter()
-        .map(|cycle| date(cycle.last))
-        .collect::<Vec<_>>();
-    let all_same_day = dates
-        .first()
-        .is_some_and(|first| dates.iter().all(|day| day == first));
-    cycles
-        .iter()
-        .enumerate()
-        .map(|(index, cycle)| {
-            if all_same_day || (index > 0 && dates[index] == dates[index - 1]) {
-                clock(cycle.last, format)
-            } else {
-                dates[index].clone()
+const PLOT_HEIGHT: f32 = 68.;
+const PAD: f32 = 4.;
+const AXIS_WIDTH: f32 = 46.;
+
+mod zoom;
+pub(super) use zoom::HistoryZoom;
+use zoom::{Range, ZoomKey};
+
+fn timestamp(at: i64, format: TimeFormat) -> String {
+    format!("{}  {}", date(at), clock(at, format))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    at: i64,
+    used: u8,
+    since: i64,
+    before_reset: Option<u8>,
+    gap: bool,
+}
+
+struct Timeline {
+    samples: Vec<Sample>,
+    start: i64,
+    end: i64,
+}
+
+impl Timeline {
+    fn new(cycles: &[Cycle]) -> Option<Self> {
+        let mut samples = Vec::new();
+        let mut previous: Option<(i64, u8)> = None;
+        for cycle in cycles {
+            let Some(&(last_at, last_used)) = cycle.points.last() else {
+                continue;
+            };
+            for (index, &(at, used)) in cycle.points.iter().enumerate() {
+                let boundary = previous.filter(|_| index == 0);
+                samples.push(Sample {
+                    at,
+                    used,
+                    since: at,
+                    before_reset: boundary.map(|(_, value)| value),
+                    // Don't extend the previous quota over a long offline gap.
+                    gap: boundary.is_some_and(|(last, _)| at - last > 15 * 60),
+                });
             }
+            if last_at < cycle.last {
+                samples.push(Sample {
+                    at: cycle.last,
+                    used: last_used,
+                    since: last_at,
+                    before_reset: None,
+                    gap: false,
+                });
+            }
+            previous = Some((cycle.last, last_used));
+        }
+        Some(Self {
+            start: samples.first()?.at,
+            end: samples.last()?.at,
+            samples,
         })
-        .collect()
-}
+    }
 
-fn cycle_tooltip(cycle: &Cycle, show_used: bool, format: TimeFormat) -> Option<String> {
-    let &(start, _) = cycle.points.first()?;
-    let used = cycle.points.last()?.1;
-    let pct = percentage(used, show_used);
-    let start_day = date(start);
-    let end_day = date(cycle.last);
-    Some(if start_day == end_day {
-        if cycle.last - start < 60 {
-            format!("{start_day} {}  ·  {pct}", clock(start, format))
-        } else {
-            format!(
-                "{start_day} {} – {}  ·  {pct}",
-                clock(start, format),
-                clock(cycle.last, format)
-            )
-        }
-    } else if cycle.last - start < 86_400 {
-        format!(
-            "{start_day} {} – {end_day} {}  ·  {pct}",
-            clock(start, format),
-            clock(cycle.last, format)
-        )
-    } else {
-        format!("{start_day} – {end_day}  ·  {pct}")
-    })
-}
-
-fn stroke(cycles: &[Cycle], show_used: bool) -> Vec<(f32, f32)> {
-    let mut points = Vec::new();
-    for (i, cycle) in cycles.iter().enumerate() {
-        let Some(&(start, first)) = cycle.points.first() else {
-            continue;
+    // Clip steps to the time range before painting. Edge points carry the
+    // original change time but never create a reset or fill an offline gap.
+    fn visible_samples(&self) -> Vec<Sample> {
+        let start = self.samples.partition_point(|s| s.at < self.start);
+        let end = self.samples.partition_point(|s| s.at <= self.end);
+        let mut visible = Vec::with_capacity(end - start + 2);
+        let edge = |at, sample: Sample| Sample {
+            at,
+            before_reset: None,
+            gap: false,
+            ..sample
         };
-        let x = |fraction: f32| (i as f32 + fraction) / cycles.len() as f32;
-        let span = (cycle.last - start).max(1) as f32;
-        points.push((x(0.), displayed(first, show_used) as f32));
-        for &(at, used) in cycle.points.iter().skip(1) {
-            points.push((
-                x((at - start) as f32 / span),
-                displayed(used, show_used) as f32,
-            ));
+        if start > 0
+            && let Some(next) = self.samples.get(start)
+            && next.at > self.start
+            && !next.gap
+        {
+            visible.push(edge(self.start, self.samples[start - 1]));
         }
-        if cycle.points.last().unwrap().0 < cycle.last || start == cycle.last {
-            points.push((
-                x(1.),
-                displayed(cycle.points.last().unwrap().1, show_used) as f32,
-            ));
+        visible.extend_from_slice(&self.samples[start..end]);
+        if end > 0
+            && self.samples[end - 1].at < self.end
+            && self.samples.get(end).is_some_and(|next| !next.gap)
+        {
+            visible.push(edge(self.end, self.samples[end - 1]));
+        }
+        visible
+    }
+
+    fn x(&self, at: i64) -> f32 {
+        if self.start == self.end {
+            return 1.;
+        }
+        (at - self.start) as f32 / (self.end - self.start) as f32
+    }
+
+    fn at(&self, x: f32) -> i64 {
+        self.start + (f64::from(x.clamp(0., 1.)) * (self.end - self.start) as f64).round() as i64
+    }
+
+    fn labels(&self, width: f32, format: TimeFormat) -> Vec<String> {
+        let span = self.end - self.start;
+        // A zoomed day can be anywhere in the history. Keep its date visible.
+        let same_day = date(self.start) == date(self.end)
+            && self.samples.first().is_some_and(|s| s.at == self.start)
+            && self.samples.last().is_some_and(|s| s.at == self.end);
+        let dates_only = span >= 2 * 86400;
+        let label = |at| {
+            if dates_only {
+                date(at)
+            } else if same_day {
+                clock(at, format)
+            } else {
+                timestamp(at, format)
+            }
+        };
+        let max_ticks = if dates_only {
+            // Count local dates, including both partial days at the edges.
+            let day =
+                |at| DateTime::from_timestamp(at, 0).map(|t| t.with_timezone(&Local).date_naive());
+            day(self.start)
+                .zip(day(self.end))
+                .map_or(2, |(a, b)| (b - a).num_days() + 1)
+        } else {
+            span / 60 + 1
+        };
+        let minimum = match (dates_only, same_day, format) {
+            (true, _, _) | (_, true, TimeFormat::Hour24) => 52.,
+            (_, true, _) => 76.,
+            (_, _, TimeFormat::Hour24) => 94.,
+            _ => 120.,
+        };
+        let count = ((width / minimum) as usize)
+            .clamp(2, 5)
+            .min(max_ticks as usize);
+        if count < 2 || width < 2. * minimum - 20. {
+            return vec![label(self.end)];
+        }
+        let mut labels: Vec<_> = (0..count)
+            .map(|i| label(self.at(i as f32 / (count - 1) as f32)))
+            .collect();
+        labels.dedup();
+        labels
+    }
+
+    // The line is a step function: between retained changes only the last
+    // known percentage is available. Snap to reset markers within a few DIP.
+    fn inspect(&self, x: f32, width: f32) -> (i64, Option<Sample>) {
+        let at = self.at(x);
+        let i = self
+            .samples
+            .partition_point(|s| s.at <= at)
+            .saturating_sub(1);
+        let current = self.samples[i];
+        if let Some(reset) = self
+            .samples
+            .iter()
+            .filter(|s| s.before_reset.is_some() && (self.start..=self.end).contains(&s.at))
+            .min_by_key(|s| s.at.abs_diff(at))
+            && (self.x(reset.at) - x).abs() * width <= 4.
+            && (x < 1. || reset.at == self.end)
+        {
+            return (reset.at, Some(*reset));
+        }
+        if at > current.at && self.samples.get(i + 1).is_some_and(|s| s.gap) {
+            return (at, None);
+        }
+        (at, Some(current))
+    }
+}
+
+fn detail(at: i64, sample: Option<Sample>, show_used: bool, format: TimeFormat) -> String {
+    let when = timestamp(at, format);
+    let Some(sample) = sample else {
+        return format!("{when}  ·  {}", crate::i18n::tr("quota-history-gap"));
+    };
+    let value = percentage(sample.used, show_used);
+    if let Some(before) = sample.before_reset
+        && sample.at == at
+    {
+        let reset = crate::i18n::tr("quota-history-reset");
+        let previous = crate::i18n::format(
+            "quota-history-before",
+            &[("value", format!("{}%", displayed(before, show_used)))],
+        );
+        return format!("{when}  ·  {value}\n{reset}  ·  {previous}");
+    }
+    let mut text = format!("{when}  ·  {value}");
+    if at - sample.since >= 60 {
+        let since = crate::i18n::format(
+            "quota-history-since",
+            &[("when", timestamp(sample.since, format))],
+        );
+        text.push('\n');
+        text.push_str(&since);
+    }
+    text
+}
+
+fn paint_timeline(
+    timeline: &Timeline,
+    ticks: usize,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    hover: Option<(i64, Option<Sample>)>,
+    show_used: bool,
+    p: &super::theme::Palette,
+    window: &mut Window,
+) {
+    let pos = |at, value: u8| {
+        point(
+            bounds.origin.x + px(PAD) + (bounds.size.width - px(2. * PAD)) * timeline.x(at),
+            bounds.origin.y
+                + px(8.)
+                + (bounds.size.height - px(16.)) * (1. - f32::from(value) / 100.),
+        )
+    };
+    let value = |s: &Sample| displayed(s.used, show_used);
+    let mut guides = PathBuilder::stroke(px(1.));
+    for y in [0, 50, 100] {
+        let right = pos(timeline.end, y);
+        guides.move_to(point(bounds.origin.x + px(PAD), right.y));
+        guides.line_to(right);
+    }
+    for i in 1..ticks.saturating_sub(1) {
+        let at = timeline.at(i as f32 / (ticks - 1) as f32);
+        guides.move_to(pos(at, 0));
+        guides.line_to(pos(at, 100));
+    }
+    if let Ok(path) = guides.build() {
+        window.paint_path(path, p.divider);
+    }
+    let dot = |window: &mut Window, center: gpui::Point<gpui::Pixels>, r: f32, color| {
+        window.paint_quad(
+            gpui::fill(
+                gpui::Bounds::new(
+                    point(center.x - px(r), center.y - px(r)),
+                    gpui::size(px(2. * r), px(2. * r)),
+                ),
+                color,
+            )
+            .corner_radii(px(r)),
+        );
+    };
+    let visible = timeline.visible_samples();
+    let mut remaining = visible.as_slice();
+    while let Some(first) = remaining.first() {
+        let len = remaining.iter().skip(1).take_while(|s| !s.gap).count() + 1;
+        let (segment, rest) = remaining.split_at(len);
+        remaining = rest;
+        let last = &segment[len - 1];
+        if len == 1 {
+            dot(window, pos(first.at, value(first)), 2.5, p.accent);
+            continue;
+        }
+        let mut area = PathBuilder::fill();
+        let mut line = PathBuilder::stroke(px(1.7));
+        for path in [&mut area, &mut line] {
+            path.move_to(pos(first.at, value(first)));
+            for pair in segment.windows(2) {
+                path.line_to(pos(pair[1].at, value(&pair[0])));
+                if pair[0].used != pair[1].used {
+                    path.line_to(pos(pair[1].at, value(&pair[1])));
+                }
+            }
+        }
+        area.line_to(pos(last.at, 0));
+        area.line_to(pos(first.at, 0));
+        area.close();
+        if let Ok(path) = area.build() {
+            window.paint_path(
+                path,
+                gpui::linear_gradient(
+                    180.,
+                    gpui::linear_color_stop(p.accent.opacity(0.22), 0.),
+                    gpui::linear_color_stop(p.accent.opacity(0.015), 1.),
+                ),
+            );
+        }
+        if let Ok(path) = line.build() {
+            window.paint_path(path, p.accent);
         }
     }
-    points
+    for s in &visible {
+        if let Some(before) = s.before_reset {
+            let center = pos(s.at, value(s));
+            // Even after an offline gap, show the jump at the first observed
+            // reset. Keep the gap itself empty rather than inventing readings.
+            if s.gap || s.at == timeline.start {
+                let mut jump = PathBuilder::stroke(px(1.7));
+                jump.move_to(pos(s.at, displayed(before, show_used)));
+                jump.line_to(center);
+                if let Ok(path) = jump.build() {
+                    window.paint_path(path, p.accent);
+                }
+            }
+            dot(window, center, 3.5, p.accent);
+            dot(window, center, 1.9, p.card_background);
+        }
+    }
+    if let Some(last) = timeline.samples.last().filter(|s| s.at == timeline.end) {
+        dot(window, pos(last.at, value(last)), 3., p.accent);
+    }
+    if let Some((at, sample)) = hover {
+        let mut rule = PathBuilder::stroke(px(1.));
+        rule.move_to(pos(at, 0));
+        rule.line_to(pos(at, 100));
+        if let Ok(path) = rule.build() {
+            window.paint_path(path, p.text_secondary);
+        }
+        if let Some(s) = sample {
+            let center = pos(at, value(&s));
+            dot(window, center, 4., p.text_primary);
+            dot(window, center, 2.5, p.accent);
+        }
+    }
 }
 
 impl PopupRoot {
@@ -167,83 +414,8 @@ impl PopupRoot {
         let series = active.series;
         let capacity = ((width / 42.) as usize).clamp(2, 7);
         let cycles = &series.cycles[series.cycles.len().saturating_sub(capacity)..];
-        let accent = p.accent;
         let show_used = self.ui.settings.show_used_percentage;
         let time_format = self.ui.settings.time_format;
-        let points = stroke(cycles, show_used);
-        let count = cycles.len();
-        let grid = p.divider;
-        let graph = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let Some(&(_, latest)) = points.last() else {
-                    return;
-                };
-                let pos = |x: f32, percent: f32| {
-                    point(
-                        bounds.origin.x + px(3.) + (bounds.size.width - px(6.)) * x,
-                        bounds.origin.y
-                            + px(3.)
-                            + (bounds.size.height - px(6.)) * (1. - percent / 100.),
-                    )
-                };
-                let mut guides = PathBuilder::stroke(px(1.));
-                for y in [0., 50., 100.] {
-                    guides.move_to(pos(0., y));
-                    guides.line_to(pos(1., y));
-                }
-                for i in 1..count {
-                    let x = i as f32 / count as f32;
-                    guides.move_to(pos(x, 0.));
-                    guides.line_to(pos(x, 100.));
-                }
-                if let Ok(path) = guides.build() {
-                    window.paint_path(path, grid);
-                }
-                let mut area = PathBuilder::fill();
-                let mut line = PathBuilder::stroke(px(1.8));
-                for (index, (x, value)) in points.into_iter().enumerate() {
-                    let pt = pos(x, value);
-                    if index == 0 {
-                        area.move_to(pt);
-                        line.move_to(pt);
-                    } else {
-                        area.line_to(pt);
-                        line.line_to(pt);
-                    }
-                }
-                area.line_to(pos(1., 0.));
-                area.line_to(pos(0., 0.));
-                area.close();
-                if let Ok(path) = area.build() {
-                    window.paint_path(
-                        path,
-                        gpui::linear_gradient(
-                            180.,
-                            gpui::linear_color_stop(accent.opacity(0.24), 0.),
-                            gpui::linear_color_stop(accent.opacity(0.015), 1.),
-                        ),
-                    );
-                }
-                if let Ok(path) = line.build() {
-                    window.paint_path(path, accent);
-                }
-                let end = pos(1., latest);
-                window.paint_quad(
-                    gpui::fill(
-                        gpui::Bounds::new(
-                            point(end.x - px(3.), end.y - px(3.)),
-                            gpui::size(px(6.), px(6.)),
-                        ),
-                        accent,
-                    )
-                    .corner_radii(px(3.)),
-                );
-            },
-        )
-        .w_full()
-        .h(px(54.))
-        .flex_none();
         let card_key = fx::key((
             "quota-history-card",
             provider.id(),
@@ -252,30 +424,261 @@ impl PopupRoot {
         let fade = self
             .fx
             .value(fx::key(("quota-history-fade", card_key)), 1.0, fx::FAST);
-        let graph_id = fx::key((
-            "quota-summary",
-            provider.id(),
-            &series.id,
-            surface == PopupSurface::HomeTab,
-        ));
-        // Both the summary and the date tips track the same card while
-        // scrolling or resizing, including during the hover delay.
-        let top_center = match self.tip.as_ref().map(|tip| &tip.content) {
-            Some(TipContent::AboveCard {
-                card, top_center, ..
-            }) if *card == graph_id => top_center.clone(),
+        let graph_id = fx::key(("quota-timeline", card_key, &series.id));
+        let Some(mut timeline) = Timeline::new(cycles) else {
+            return div().into_any_element();
+        };
+        let key: ZoomKey = (provider, graph_id);
+        let full = Range {
+            start: timeline.start,
+            end: timeline.end,
+        };
+        let view = self.history_zoom.shown(key, full, &mut self.fx);
+        timeline.start = view.start;
+        timeline.end = view.end;
+        let width_plot = (width - AXIS_WIDTH - PAD * 2.).max(1.);
+        let labels = timeline.labels(width_plot, time_format);
+        let tick_count = labels.len();
+        let mut hover = None;
+        let top_center = match self.tip.as_mut() {
+            Some(tip) if tip.owner == graph_id => match &mut tip.content {
+                TipContent::AboveCard {
+                    text,
+                    top_center,
+                    fraction,
+                } => {
+                    let (at, sample) = timeline.inspect(*fraction, width_plot);
+                    *text = detail(at, sample, show_used, time_format).into();
+                    hover = Some((at, sample));
+                    top_center.clone()
+                }
+                _ => Default::default(),
+            },
             _ => Default::default(),
         };
-        let above_card = |text: String| {
-            Some(TipContent::AboveCard {
-                text: text.into(),
-                card: graph_id,
-                top_center: top_center.clone(),
-            })
+        let paint_hit = std::rc::Rc::new(std::cell::Cell::new(None::<gpui::Bounds<gpui::Pixels>>));
+        let hit = paint_hit.clone();
+        let fraction_at = move |position: gpui::Point<gpui::Pixels>| {
+            let bounds = hit.get()?;
+            let x = f32::from(position.x - bounds.origin.x) - PAD;
+            Some((x / (f32::from(bounds.size.width) - 2. * PAD).max(1.)).clamp(0., 1.))
         };
-        let mut graph = div()
-            .id(eid(format!("quota-summary-{graph_id}")))
-            .child(graph);
+        let wheel_at = fraction_at.clone();
+        let pinch_at = fraction_at.clone();
+        let press_at = fraction_at.clone();
+        let in_gap = timeline.inspect(0., width_plot).1.is_none()
+            && !timeline
+                .samples
+                .iter()
+                .any(|s| (view.start..=view.end).contains(&s.at));
+        let anchor = top_center.clone();
+        let palette = p.clone();
+        let plot = canvas(
+            move |bounds, _, _| paint_hit.set(Some(bounds)),
+            move |bounds, _, window, _| {
+                paint_timeline(
+                    &timeline, tick_count, bounds, hover, show_used, &palette, window,
+                )
+            },
+        )
+        .w_full()
+        .h(px(PLOT_HEIGHT))
+        .flex_none();
+        let mut axis = div().relative().h(px(21.)).w_full();
+        // A small overview track keeps panning legible even when zoomed in
+        // to a flat stretch. Preserve a visible thumb at the narrowest span.
+        if view != full {
+            let thumb = (view.span() as f32 / full.span() as f32)
+                .max(6. / width_plot)
+                .min(1.);
+            let left = (view.start - full.start) as f32 / (full.span() - view.span()) as f32
+                * (1. - thumb);
+            axis = axis.child(
+                div()
+                    .absolute()
+                    .left(px(PAD))
+                    .right(px(PAD))
+                    .top(px(-3.))
+                    .h(px(2.))
+                    .rounded(px(1.))
+                    .bg(p.divider)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(gpui::relative(left))
+                            .w(gpui::relative(thumb))
+                            .h_full()
+                            .rounded(px(1.))
+                            .bg(p.accent.opacity(0.8)),
+                    ),
+            );
+        }
+        let last_index = labels.len() - 1;
+        for (index, label) in labels.into_iter().enumerate() {
+            let current = index == last_index;
+            let mut tick = div().absolute().flex().top(px(2.5));
+            if current {
+                tick = tick.right_0();
+            } else if index == 0 {
+                tick = tick.left_0();
+            } else {
+                tick = tick
+                    .left(gpui::relative(index as f32 / last_index as f32))
+                    .ml(px(-60.))
+                    .w(px(120.))
+                    .justify_center();
+            }
+            axis = axis.child(tick.child(nowrap(caption(label, p.text_secondary))));
+        }
+        let release = move |this: &mut Self,
+                            _: &gpui::MouseUpEvent,
+                            _: &mut Window,
+                            cx: &mut Context<Self>| {
+            if this.history_zoom.dragging(key) {
+                this.history_zoom.end_drag();
+                cx.notify();
+            }
+        };
+        let plot_column = div()
+            .id(eid(format!("quota-timeline-{graph_id}")))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .flex_1()
+            .min_w_0()
+            .cursor(if self.history_zoom.dragging(key) {
+                gpui::CursorStyle::ClosedHand
+            } else {
+                gpui::CursorStyle::Crosshair
+            })
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(plot)
+                    .children(in_gap.then(|| {
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .child(
+                                caption(crate::i18n::tr("quota-history-gap"), p.text_secondary)
+                                    .bg(p.card_background)
+                                    .px(px(5.)),
+                            )
+                    })),
+            )
+            .child(axis)
+            .on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, _, cx| {
+                if event.source == gpui::ScrollSource::Touch {
+                    return;
+                }
+                let Some(at) = wheel_at(event.position) else {
+                    return;
+                };
+                let delta = f32::from(event.delta.pixel_delta(px(20.)).y);
+                if delta == 0. {
+                    return;
+                }
+                cx.stop_propagation();
+                this.history_zoom
+                    .change(key, full, at, (delta / 80.).clamp(-2., 2.).exp2());
+                cx.notify();
+            }))
+            .on_pinch(cx.listener(move |this, event: &gpui::PinchEvent, _, cx| {
+                let Some(at) = pinch_at(event.position) else {
+                    return;
+                };
+                cx.stop_propagation();
+                this.history_zoom
+                    .change(key, full, at, (1. + event.delta).clamp(0.1, 10.));
+                cx.notify();
+            }))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    let Some(at) = press_at(event.position) else {
+                        return;
+                    };
+                    cx.stop_propagation();
+                    this.history_zoom
+                        .press(key, full, view, at, event.click_count == 2);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(release))
+            .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(release))
+            .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, window, cx| {
+                    let Some(fraction) = fraction_at(event.position) else {
+                        return;
+                    };
+                    if this.history_zoom.dragging(key) {
+                        if event.pressed_button == Some(gpui::MouseButton::Left) {
+                            this.history_zoom.pan(key, full, fraction);
+                        } else {
+                            this.history_zoom.end_drag();
+                        }
+                        cx.notify();
+                    }
+                    if let Some(tip) = &mut this.tip
+                        && tip.owner == graph_id
+                        && let TipContent::AboveCard {
+                            fraction: previous, ..
+                        } = &mut tip.content
+                    {
+                        if *previous != fraction {
+                            *previous = fraction;
+                            cx.notify();
+                        }
+                    } else {
+                        this.show_tip(
+                            graph_id,
+                            TipContent::AboveCard {
+                                fraction,
+                                text: SharedString::default(),
+                                top_center: anchor.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+            )
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if !*hovered && this.tip.as_ref().is_some_and(|tip| tip.owner == graph_id) {
+                    this.tip = None;
+                    cx.notify();
+                }
+            }));
+        let y_axis = div()
+            .w(px(AXIS_WIDTH))
+            .pr(px(5.))
+            .h(px(PLOT_HEIGHT))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_end()
+            .justify_between()
+            .children(["100%", "50%", "0%"].map(|v| caption(v, p.text_tertiary)));
+        let graph = div()
+            .flex()
+            .flex_row()
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap(px(2.))
+                    .child(y_axis)
+                    .child(self.history_buttons(key, full, cx)),
+            )
+            .child(plot_column);
+        let mut summary = None;
         // Compare only closed periods. Today's partial usage would skew the average.
         if let Some((_, completed)) = cycles.split_last()
             && !completed.is_empty()
@@ -307,72 +710,7 @@ impl PopupRoot {
                         ("total", totals.len().to_string()),
                     ],
                 );
-                graph = graph.on_hover(self.hover_content_listener(graph_id, above_card(tip), cx));
-            }
-        }
-        let mut strip = div().flex().w_full();
-        if let [cycle] = cycles
-            && let Some(&(start, _)) = cycle.points.first()
-        {
-            let first_day = date(start);
-            let last_day = date(cycle.last);
-            let same_day = first_day == last_day;
-            let short_overnight = !same_day && cycle.last - start < 86_400;
-            let left = if same_day || short_overnight {
-                format!("{first_day} {}", clock(start, time_format))
-            } else {
-                first_day
-            };
-            strip = strip
-                .justify_between()
-                .child(caption(left, p.text_tertiary));
-            if !same_day || cycle.last - start >= 60 {
-                let right = if same_day {
-                    clock(cycle.last, time_format)
-                } else if short_overnight {
-                    format!("{last_day} {}", clock(cycle.last, time_format))
-                } else {
-                    last_day
-                };
-                strip = strip.child(caption(right, p.text_tertiary));
-            }
-        } else {
-            let axis_labels = cycle_axis_labels(cycles, time_format);
-            for (index, (cycle, axis_label)) in cycles.iter().zip(axis_labels).enumerate() {
-                let Some(&(start, _)) = cycle.points.first() else {
-                    continue;
-                };
-                let used = cycle.points.last().unwrap().1;
-                let current = index + 1 == cycles.len();
-                let id = fx::key((
-                    "quota-history",
-                    provider.id(),
-                    &series.id,
-                    surface == PopupSurface::HomeTab,
-                    start,
-                ));
-                let tip = cycle_tooltip(cycle, show_used, time_format).unwrap_or_default();
-                strip = strip.child(
-                    div()
-                        .id(eid(format!("quota-cycle-{id}")))
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .px(px(1.5))
-                        .on_hover(self.hover_content_listener(id, above_card(tip), cx))
-                        .child(nowrap(caption(
-                            axis_label,
-                            if used == 100 {
-                                p.caution
-                            } else if current {
-                                p.accent_text
-                            } else {
-                                p.text_secondary
-                            },
-                        ))),
-                );
+                summary = Some(SharedString::from(tip));
             }
         }
         let current = cycles
@@ -380,19 +718,22 @@ impl PopupRoot {
             .and_then(|cycle| cycle.points.last())
             .map(|&(_, used)| percentage(used, show_used))
             .unwrap_or_default();
+        let title_id = fx::key(("quota-title", card_key));
+        let title_hover = self.hover_listener(title_id, summary, cx);
+        let heading = |label: String| {
+            caption_strong(label, p.text_secondary)
+                .min_w_0()
+                .truncate()
+                .id(eid(format!("quota-title-{title_id}")))
+                .on_hover(title_hover)
+        };
         let ids: Vec<String> = entries.iter().map(|entry| entry.id.to_owned()).collect();
         let mut header_elements: Vec<AnyElement> = Vec::with_capacity(2);
         if entries.len() == 1 {
-            let single_title = if is_default_series(kind, active.id) {
-                title.to_owned()
-            } else {
-                format!("{title} · {}", active.short_label)
-            };
+            let single_title = format!("{title} · {}", active.short_label);
             header_elements.push(
                 split_row(
-                    caption_strong(single_title, p.text_secondary)
-                        .min_w_0()
-                        .truncate(),
+                    heading(single_title),
                     caption_strong(current, p.accent_text).flex_none(),
                 )
                 .into_any_element(),
@@ -440,7 +781,7 @@ impl PopupRoot {
                     .flex_col()
                     .gap(px(1.0))
                     .min_w_0()
-                    .child(caption_strong(title.to_owned(), p.text_secondary).truncate())
+                    .child(heading(title.to_owned()))
                     .child(caption_strong(current, p.accent_text).truncate());
                 header_elements.push(
                     split_row(left_stack, control)
@@ -453,9 +794,7 @@ impl PopupRoot {
                 );
                 header_elements.push(
                     split_row(
-                        caption_strong(title.to_owned(), p.text_secondary)
-                            .min_w_0()
-                            .truncate(),
+                        heading(title.to_owned()),
                         caption_strong(current, p.accent_text).flex_none(),
                     )
                     .into_any_element(),
@@ -509,7 +848,7 @@ impl PopupRoot {
                 .flex_col()
                 .gap(px(1.0))
                 .min_w_0()
-                .child(caption_strong(title.to_owned(), p.text_secondary).truncate())
+                .child(heading(title.to_owned()))
                 .child(caption_strong(current, p.accent_text).truncate());
             header_elements.push(
                 split_row(left_stack, control)
@@ -535,15 +874,7 @@ impl PopupRoot {
             .px(px(12.))
             .py(px(10.))
             .children(header_elements)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .opacity(fade)
-                    .child(graph)
-                    .child(strip),
-            )
+            .child(graph.opacity(fade))
             .into_any_element()
     }
 }
@@ -562,128 +893,127 @@ mod tests {
     }
 
     #[test]
-    fn five_percent_spent_means_ninety_five_left() {
-        let cycles = [Cycle {
-            reset: 40,
-            last: 20,
-            points: vec![(10, 5)],
-        }];
-        assert_eq!(stroke(&cycles, false), [(0., 95.), (1., 95.)]);
-        assert_eq!(stroke(&cycles, true), [(0., 5.), (1., 5.)]);
-        assert_eq!(displayed(100, false), 0);
-    }
-
-    #[test]
-    fn reset_connects_two_segments_at_the_same_x() {
+    fn elapsed_time_and_percentages_follow_samples_in_both_modes() {
         let cycles = [
             Cycle {
-                reset: 30,
-                last: 20,
-                points: vec![(10, 20), (20, 90)],
+                reset: 900,
+                last: 190,
+                points: vec![(10, 5), (100, 90)],
             },
             Cycle {
-                reset: 50,
-                last: 31,
-                points: vec![(31, 0)],
+                reset: 1200,
+                last: 210,
+                points: vec![(200, 0), (205, 12)],
             },
         ];
-        assert_eq!(
-            stroke(&cycles, false),
-            [(0., 80.), (0.5, 10.), (0.5, 100.), (1., 100.)]
-        );
-        assert_eq!(
-            stroke(&cycles, true),
-            [(0., 20.), (0.5, 90.), (0.5, 0.), (1., 0.)]
-        );
+        let plot = Timeline::new(&cycles).unwrap();
+        assert_eq!(plot.x(200), 0.95);
+        let (at, sample) = plot.inspect(0.3, 300.);
+        assert_eq!(at, 70);
+        let used = sample.unwrap().used;
+        assert_eq!(displayed(used, false), 95);
+        assert_eq!(displayed(used, true), 5);
+        let (at, sample) = plot.inspect(0.94, 300.);
+        assert_eq!(at, 200);
+        assert_eq!(sample.unwrap().before_reset, Some(90));
+        assert_eq!(sample.unwrap().used, 0);
+        let reset = detail(at, sample, false, TimeFormat::Hour24);
+        assert!(reset.contains("100%") && reset.contains("10%"));
+        let spent = detail(at, sample, true, TimeFormat::Hour24);
+        assert!(spent.contains("0%") && spent.contains("90%"));
+        assert_eq!(plot.inspect(1., 300.).1.unwrap().used, 12);
     }
 
     #[test]
-    fn axis_labels_use_clock_for_same_day_and_date_on_day_change() {
-        let same_day = [
+    fn zoom_clips_steps_and_keeps_the_reset_after_missing_data() {
+        let mut plot = Timeline::new(&[
             Cycle {
-                reset: 0,
-                last: local_ts(2026, 12, 14, 4, 15),
-                points: vec![(local_ts(2026, 12, 14, 1, 0), 10)],
+                reset: 1100,
+                last: 1000,
+                points: vec![(100, 99)],
             },
             Cycle {
-                reset: 0,
-                last: local_ts(2026, 12, 14, 10, 30),
-                points: vec![(local_ts(2026, 12, 14, 6, 0), 20)],
+                reset: 8000,
+                last: 7000,
+                points: vec![(4000, 0), (5000, 4)],
             },
-        ];
-        assert_eq!(
-            cycle_axis_labels(&same_day, TimeFormat::Hour24),
-            ["04:15", "10:30"]
-        );
+        ])
+        .unwrap();
+        plot.start = 2000;
+        plot.end = 4500;
+        let visible = plot.visible_samples();
+        assert_eq!(visible.len(), 2);
+        assert!(visible[0].gap);
+        assert_eq!(visible[0].before_reset, Some(99));
+        assert_eq!(visible[0].at, 4000);
+        assert_eq!(visible[1].at, 4500);
+        assert_eq!(visible[1].before_reset, None);
+        assert!(plot.inspect(0.5, 280.).1.is_none());
+        assert_eq!(plot.inspect(0.8, 280.).1.unwrap().before_reset, Some(99));
 
-        let mixed = [
-            Cycle {
-                reset: 0,
-                last: local_ts(2026, 12, 13, 18, 0),
-                points: vec![(local_ts(2026, 12, 13, 15, 0), 10)],
-            },
-            Cycle {
-                reset: 0,
-                last: local_ts(2026, 12, 13, 23, 30),
-                points: vec![(local_ts(2026, 12, 13, 20, 0), 20)],
-            },
-            Cycle {
-                reset: 0,
-                last: local_ts(2026, 12, 14, 5, 15),
-                points: vec![(local_ts(2026, 12, 14, 1, 0), 30)],
-            },
-            Cycle {
-                reset: 0,
-                last: local_ts(2026, 12, 14, 11, 45),
-                points: vec![(local_ts(2026, 12, 14, 7, 0), 40)],
-            },
-        ];
-        assert_eq!(
-            cycle_axis_labels(&mixed, TimeFormat::Hour24),
-            ["13.12", "23:30", "14.12", "11:45"]
+        plot.start = 4100;
+        plot.end = 4900;
+        let visible = plot.visible_samples();
+        assert_eq!(visible.len(), 2);
+        assert!(
+            visible
+                .iter()
+                .all(|s| s.since == 4000 && s.before_reset.is_none())
         );
+        assert_eq!(plot.inspect(0., 280.).0, 4100);
+        assert!(
+            plot.labels(280., TimeFormat::Hour24)
+                .iter()
+                .all(|s| s.contains('.'))
+        );
+        plot.start = 2000;
+        plot.end = 3000;
+        assert!(plot.visible_samples().is_empty());
     }
 
     #[test]
-    fn cycle_tooltips_distinguish_same_day_overnight_and_multi_day_windows() {
-        let same_day = Cycle {
-            reset: 0,
-            last: local_ts(2026, 12, 14, 14, 20),
-            points: vec![
-                (local_ts(2026, 12, 14, 10, 5), 10),
-                (local_ts(2026, 12, 14, 14, 20), 65),
-            ],
-        };
-        assert_eq!(
-            cycle_tooltip(&same_day, true, TimeFormat::Hour24).as_deref(),
-            Some("14.12 10:05 – 14:20  ·  65% used")
-        );
+    fn gaps_do_not_invent_samples_and_singletons_stay_at_the_right_edge() {
+        let cycles = [
+            Cycle {
+                reset: 100,
+                last: 10,
+                points: vec![(10, 99)],
+            },
+            Cycle {
+                reset: 4000,
+                last: 3000,
+                points: vec![(3000, 0)],
+            },
+        ];
+        let plot = Timeline::new(&cycles).unwrap();
+        assert!(plot.inspect(0.5, 300.).1.is_none());
+        let single = Timeline::new(&cycles[..1]).unwrap();
+        assert_eq!(single.x(10), 1.);
+        assert_eq!(single.labels(300., TimeFormat::Hour24).len(), 1);
+        assert_eq!(single.inspect(0.5, 300.).1.unwrap().used, 99);
+    }
 
-        let overnight = Cycle {
-            reset: 0,
-            last: local_ts(2026, 12, 14, 2, 10),
-            points: vec![
-                (local_ts(2026, 12, 13, 22, 0), 10),
-                (local_ts(2026, 12, 14, 2, 10), 40),
-            ],
+    #[test]
+    fn axis_never_mixes_bare_dates_with_bare_times() {
+        let labels = |start, last, format| {
+            Timeline::new(&[Cycle {
+                reset: last + 60,
+                last,
+                points: vec![(start, 0)],
+            }])
+            .unwrap()
+            .labels(300., format)
         };
-        assert_eq!(
-            cycle_tooltip(&overnight, true, TimeFormat::Hour24).as_deref(),
-            Some("13.12 22:00 – 14.12 02:10  ·  40% used")
-        );
-
-        let weekly = Cycle {
-            reset: 0,
-            last: local_ts(2026, 12, 14, 12, 0),
-            points: vec![
-                (local_ts(2026, 12, 7, 12, 0), 0),
-                (local_ts(2026, 12, 14, 12, 0), 80),
-            ],
-        };
-        assert_eq!(
-            cycle_tooltip(&weekly, true, TimeFormat::Hour24).as_deref(),
-            Some("07.12 – 14.12  ·  80% used")
-        );
+        let today = local_ts(2026, 12, 27, 14, 45);
+        let short = labels(local_ts(2026, 12, 27, 1, 28), today, TimeFormat::Hour24);
+        assert_eq!(short.first().unwrap(), "01:28");
+        assert_eq!(short.last().unwrap(), "14:45");
+        assert!(short.iter().all(|s| !s.contains('.')));
+        let long = labels(local_ts(2026, 12, 24, 17, 27), today, TimeFormat::Hour24);
+        assert_eq!(long, ["24.12", "25.12", "26.12", "27.12"]);
+        assert!(long.iter().all(|s| !s.contains(':')));
+        let overnight = labels(local_ts(2026, 12, 26, 23, 10), today, TimeFormat::Hour12);
+        assert!(overnight.iter().all(|s| s.contains('.') && s.contains(':')));
     }
 
     #[test]

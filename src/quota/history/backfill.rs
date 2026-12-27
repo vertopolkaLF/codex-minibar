@@ -19,6 +19,7 @@ const WEEKLY_MINUTES: u32 = 10080;
 
 #[derive(Debug, Clone)]
 pub struct Import {
+    kind: ProviderKind,
     account: Option<String>,
     name: Option<String>,
     weekly: Option<Series>,
@@ -72,6 +73,7 @@ pub(crate) fn start(
                 need_session,
             )
             .map(|(weekly, session)| Import {
+                kind: provider.kind(),
                 account,
                 name,
                 weekly,
@@ -100,14 +102,26 @@ impl Import {
         if self.account != limits.quota_account || self.name != limits.account_name {
             return false;
         }
-        let merged_weekly = merge_series(limits, WEEKLY_SERIES_ID, WEEKLY_MINUTES, self.weekly);
-        let merged_session =
-            merge_series(limits, SESSION_SERIES_ID, FIVE_HOUR_MINUTES, self.session);
+        let merged_weekly = merge_series(
+            self.kind,
+            limits,
+            WEEKLY_SERIES_ID,
+            WEEKLY_MINUTES,
+            self.weekly,
+        );
+        let merged_session = merge_series(
+            self.kind,
+            limits,
+            SESSION_SERIES_ID,
+            FIVE_HOUR_MINUTES,
+            self.session,
+        );
         merged_weekly | merged_session
     }
 }
 
 fn merge_series(
+    kind: ProviderKind,
     limits: &mut RateLimits,
     id: &str,
     duration_minutes: u32,
@@ -134,7 +148,7 @@ fn merge_series(
             samples.insert(cycle.last, (cycle.reset, used));
         }
     }
-    let mut merged = replay(id, duration_minutes, samples);
+    let mut merged = replay(kind, id, duration_minutes, samples);
     merged.imported = true;
     if let Some(index) = existing {
         limits.quota_history[index] = merged;
@@ -144,20 +158,20 @@ fn merge_series(
     true
 }
 
-fn replay(id: &str, duration_minutes: u32, samples: Samples) -> Series {
+fn replay(kind: ProviderKind, id: &str, duration_minutes: u32, samples: Samples) -> Series {
     let mut series = Series {
         id: id.into(),
         ..Default::default()
     };
     for (at, (reset, used)) in samples {
-        series.observe(
-            at,
-            &LimitWindow {
-                used_percent: Some(used),
-                resets_at: DateTime::from_timestamp(reset, 0),
-                duration_minutes: Some(duration_minutes),
-            },
-        );
+        let window = LimitWindow {
+            used_percent: Some(used),
+            resets_at: DateTime::from_timestamp(reset, 0),
+            duration_minutes: Some(duration_minutes),
+        };
+        if kind != ProviderKind::Codex || !series.is_replay(at, &window) {
+            series.observe(at, &window);
+        }
     }
     series
 }
@@ -267,9 +281,10 @@ fn scan(
             session_samples.retain(keep);
         }
     }
-    let weekly = need_weekly.then(|| replay(WEEKLY_SERIES_ID, WEEKLY_MINUTES, weekly_samples));
+    let weekly =
+        need_weekly.then(|| replay(kind, WEEKLY_SERIES_ID, WEEKLY_MINUTES, weekly_samples));
     let session =
-        need_session.then(|| replay(SESSION_SERIES_ID, FIVE_HOUR_MINUTES, session_samples));
+        need_session.then(|| replay(kind, SESSION_SERIES_ID, FIVE_HOUR_MINUTES, session_samples));
     Some((weekly, session))
 }
 
@@ -484,6 +499,26 @@ mod tests {
     }
 
     #[test]
+    fn archived_codex_polls_replay_one_reset_despite_a_stale_replica() {
+        let old = T + 6 * DAY;
+        let new = T + 7 * DAY;
+        let samples = Samples::from([
+            (T, (old, 99)),
+            (T + 63, (new, 0)),
+            (T + 125, (new + 1, 0)),
+            (T + 187, (old, 99)),
+            (T + 249, (old, 99)),
+            (T + 311, (old, 99)),
+            (T + 374, (new, 0)),
+            (T + 811, (new, 1)),
+        ]);
+        let series = replay(Codex, WEEKLY_SERIES_ID, WEEKLY_MINUTES, samples);
+        assert_eq!(series.cycles.len(), 2);
+        assert_eq!(series.cycles[1].points, [(T + 63, 0), (T + 811, 1)]);
+        assert_eq!(series.cycles[1].reset, new);
+    }
+
+    #[test]
     fn codex_import_reads_archives_sorts_and_deduplicates_before_replay() {
         let folder = tempfile::tempdir().unwrap();
         let active = folder.path().join("sessions/2026/11");
@@ -693,14 +728,17 @@ mod tests {
     #[test]
     fn late_results_merge_once_and_cannot_replace_new_login_or_live_data() {
         let import = Import {
+            kind: ProviderKind::Codex,
             name: None,
             account: Some("first".into()),
             weekly: Some(replay(
+                ProviderKind::Codex,
                 WEEKLY_SERIES_ID,
                 WEEKLY_MINUTES,
                 BTreeMap::from([(T, (T + DAY, 10)), (T + 3600, (T + DAY, 15))]),
             )),
             session: Some(replay(
+                ProviderKind::Codex,
                 SESSION_SERIES_ID,
                 FIVE_HOUR_MINUTES,
                 BTreeMap::from([(T, (T + FIVE_HOUR_SECONDS, 25))]),
@@ -709,6 +747,7 @@ mod tests {
         let mut live = RateLimits {
             quota_account: Some("other".into()),
             quota_history: vec![replay(
+                ProviderKind::Codex,
                 WEEKLY_SERIES_ID,
                 WEEKLY_MINUTES,
                 BTreeMap::from([(T + 3600, (T + DAY, 20)), (T + 7200, (T + DAY, 30))]),
@@ -736,6 +775,7 @@ mod tests {
     #[test]
     fn upgraded_install_imports_session_without_overwriting_already_imported_weekly() {
         let mut existing_weekly = replay(
+            ProviderKind::Codex,
             WEEKLY_SERIES_ID,
             WEEKLY_MINUTES,
             BTreeMap::from([(T, (T + DAY, 50))]),
@@ -747,10 +787,16 @@ mod tests {
             ..Default::default()
         };
         let import = Import {
+            kind: ProviderKind::Codex,
             account: Some("acct".into()),
             name: None,
             weekly: None,
-            session: Some(replay(SESSION_SERIES_ID, FIVE_HOUR_MINUTES, Samples::new())),
+            session: Some(replay(
+                ProviderKind::Codex,
+                SESSION_SERIES_ID,
+                FIVE_HOUR_MINUTES,
+                Samples::new(),
+            )),
         };
         assert!(import.clone().merge(&mut limits));
         assert_eq!(limits.quota_history[0], existing_weekly);
