@@ -1761,9 +1761,8 @@ pub fn luna_reserve_override<'a>(
     limits.codex_luna_reserve_override()
 }
 
-/// Resolves the configured metric, temporarily falling back to the first live
-/// compatible metric exposed by the same provider. The configured ID is never
-/// mutated, so it automatically returns when the provider reports it again.
+/// Resolves the configured metric, allowing a temporary fallback when the
+/// provider's other metrics can stand in for it. The configured ID is unchanged.
 pub fn resolve_metric<'a>(
     provider: ProviderKind,
     limits: &'a RateLimits,
@@ -1777,6 +1776,12 @@ pub fn resolve_metric<'a>(
             metric_label(provider, limits, configured_id),
             window,
         ));
+    }
+
+    // Antigravity can disable a session independently of its weekly allowance.
+    // Neither a different period nor a different model family can replace it.
+    if provider == ProviderKind::Antigravity && metric(provider, configured_id).is_some() {
+        return None;
     }
 
     for metric in descriptor(provider).metrics {

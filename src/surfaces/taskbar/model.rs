@@ -546,7 +546,7 @@ fn resolve_group_row(
 /// (Antigravity turns a family's 5h session off while its weekly allowance is
 /// spent), so it counts as spent. Accounts that reported nothing yet are left
 /// out, and a quota no account reports shows no data. Another quota never
-/// stands in for a missing one, as it does on a single account.
+/// stands in for a missing one, even for providers that allow single-account fallback.
 fn combined_row(
     indicator: &TrayIndicator,
     accounts: &[ProviderId],
@@ -2189,6 +2189,86 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_glance_keeps_missing_windows_separate_and_recovers() {
+        use crate::providers::registry::{
+            self, ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
+        };
+        use crate::quota::limits::AdditionalLimit;
+
+        let provider = ProviderId::primary(ProviderKind::Antigravity);
+        let now = Utc::now();
+        let session_reset = now + chrono::Duration::hours(4);
+        let weekly_reset = now + chrono::Duration::days(6);
+        let label = |id| {
+            registry::metric(provider.kind(), id)
+                .unwrap()
+                .localized_label()
+        };
+        for (session, weekly, source) in [
+            (
+                "antigravity.gemini",
+                "antigravity.geminiWeekly",
+                ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID,
+            ),
+            (
+                "antigravity.thirdParty",
+                "antigravity.thirdPartyWeekly",
+                ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
+            ),
+        ] {
+            let widget = TaskbarWidget {
+                indicators: vec![
+                    TrayIndicator::new(provider, session),
+                    TrayIndicator::new(provider, weekly),
+                ],
+                ..TaskbarWidget::for_provider(provider)
+            };
+            let mut data = ProviderLimits::default();
+            data.get_mut(provider).additional_limits = vec![AdditionalLimit {
+                id: source.into(),
+                title: label(weekly).into(),
+                window: LimitWindow {
+                    used_percent: Some(1),
+                    resets_at: Some(weekly_reset),
+                    duration_minutes: Some(10_080),
+                },
+            }];
+            let missing = resolve(&widget, &data, appearance(false)).rows;
+            assert_eq!(missing.len(), 2);
+            assert_eq!(missing[0].label, label(session));
+            assert_eq!(missing[0].value, "\u{2014}");
+            assert_eq!(missing[0].reset, None);
+            assert_eq!(missing[0].resets_at, None);
+            assert_eq!(missing[1].label, label(weekly));
+            assert_eq!(missing[1].value, "99%");
+            assert_eq!(missing[1].resets_at, Some(weekly_reset));
+
+            let window = LimitWindow {
+                used_percent: Some(20),
+                resets_at: Some(session_reset),
+                duration_minutes: Some(300),
+            };
+            let limits = data.get_mut(provider);
+            if session == "antigravity.gemini" {
+                limits.primary = window;
+            } else {
+                limits.secondary = window;
+            }
+            let restored = resolve(&widget, &data, appearance(false)).rows;
+            assert_eq!(restored[0].label, missing[0].label);
+            assert_eq!(restored[0].value, "80%");
+            assert_eq!(restored[0].resets_at, Some(session_reset));
+            assert_eq!(restored[1].resets_at, Some(weekly_reset));
+
+            data.get_mut(provider).additional_limits.clear();
+            let session_only = resolve(&widget, &data, appearance(false)).rows;
+            assert_eq!(session_only[1].label, label(weekly));
+            assert_eq!(session_only[1].value, "\u{2014}");
+            assert_eq!(session_only[1].reset, None);
+        }
+    }
+
+    #[test]
     fn combined_widget_averages_accounts_and_counts_the_ones_with_quota() {
         let accounts = antigravity_accounts();
         let soon = Utc::now() + chrono::Duration::minutes(40);
@@ -2257,13 +2337,16 @@ mod tests {
 
     #[test]
     fn combined_widget_never_averages_a_stand_in_quota() {
-        let accounts = antigravity_accounts();
-        let later = Utc::now() + chrono::Duration::minutes(120);
+        let accounts = [
+            ProviderId::primary(ProviderKind::Codex),
+            ProviderId::new(ProviderKind::Codex, "codex-b"),
+        ];
         // Only the 5h session is known; the weekly row must not borrow it.
-        let limits = ProviderLimits::from_entries([(accounts[0], gemini_session(30, later))]);
+        let mut limits = limits(30, 0);
+        limits.get_mut(accounts[0]).secondary = LimitWindow::default();
         let widget = TaskbarWidget {
             all_accounts: true,
-            indicators: vec![TrayIndicator::new(accounts[0], "antigravity.geminiWeekly")],
+            indicators: vec![TrayIndicator::new(accounts[0], "codex.weekly")],
             ..TaskbarWidget::for_provider(accounts[0])
         };
         let view = resolve_for(&widget, Some(&accounts), &limits, appearance(false));
