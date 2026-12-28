@@ -257,24 +257,39 @@ pub fn total_spend_snapshot(
     enabled: &[ProviderId],
     period: TotalSpendPeriod,
 ) -> OverviewSnapshot {
-    match period {
-        TotalSpendPeriod::ThirtyDays => build_overview_snapshot(
-            limits,
-            enabled,
-            OverviewMetric::Cost,
-            OverviewRange::ThirtyDays,
-        ),
-        TotalSpendPeriod::Today | TotalSpendPeriod::Yesterday => {
-            let (start_date, end_date) = dates_for_total_spend(period);
-            build_overview_snapshot_for_dates(
-                limits,
-                enabled,
-                OverviewMetric::Cost,
-                start_date,
-                end_date,
-            )
-        }
-    }
+    let (start, end) = dates_for_total_spend(period);
+    assemble_overview_snapshot(
+        limits,
+        enabled,
+        OverviewMetric::Cost,
+        start,
+        end,
+        SnapshotMode::Daily,
+    )
+}
+
+/// Home only consumes provider usage. Session counts and breakdowns are omitted.
+pub fn home_spend_snapshot(
+    limits: &ProviderLimits,
+    enabled: &[ProviderId],
+    period: TotalSpendPeriod,
+) -> OverviewSnapshot {
+    let (start, end) = dates_for_total_spend(period);
+    assemble_overview_snapshot(
+        limits,
+        enabled,
+        OverviewMetric::Cost,
+        start,
+        end,
+        SnapshotMode::Spend,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SnapshotMode {
+    Spend,
+    Daily,
+    Hourly,
 }
 
 pub fn build_overview_snapshot(
@@ -292,17 +307,12 @@ pub fn build_overview_snapshot(
     } else {
         end_date - Duration::days(i64::from(range.days().saturating_sub(1)))
     };
-    assemble_overview_snapshot(limits, enabled, metric, start_date, end_date, hourly)
-}
-
-fn build_overview_snapshot_for_dates(
-    limits: &ProviderLimits,
-    enabled: &[ProviderId],
-    metric: OverviewMetric,
-    start_date: NaiveDate,
-    end_date: NaiveDate,
-) -> OverviewSnapshot {
-    assemble_overview_snapshot(limits, enabled, metric, start_date, end_date, false)
+    let mode = if hourly {
+        SnapshotMode::Hourly
+    } else {
+        SnapshotMode::Daily
+    };
+    assemble_overview_snapshot(limits, enabled, metric, start_date, end_date, mode)
 }
 
 /// The 24 local hours ending with the current one, as `(first, last)`.
@@ -326,18 +336,22 @@ fn load_provider_data(
     provider: ProviderId,
     load_days: u16,
     (start_date, end_date): (NaiveDate, NaiveDate),
-    hours: Option<(DateTime<Local>, DateTime<Local>)>,
+    mode: SnapshotMode,
+    hours: (DateTime<Local>, DateTime<Local>),
 ) -> anyhow::Result<ProviderData> {
     let mut data = ProviderData {
         daily: store.load_usage_daily(provider, load_days)?.daily,
-        sessions: store.count_session_paths(provider, start_date, end_date)?,
-        projects: store.load_project_breakdown(provider, start_date, end_date)?,
         ..Default::default()
     };
-    match hours {
+    if mode == SnapshotMode::Spend {
+        return Ok(data);
+    }
+    data.sessions = store.count_session_paths(provider, start_date, end_date)?;
+    data.projects = store.load_project_breakdown(provider, start_date, end_date)?;
+    match (mode, hours) {
         // OpenRouter keeps hours per model in its analytics cache, aligned to
         // the chart's own hour grid.
-        Some((start, end)) if provider.kind() == ProviderKind::OpenRouter => {
+        (SnapshotMode::Hourly, (start, end)) if provider.kind() == ProviderKind::OpenRouter => {
             for (model, at, usage) in
                 crate::providers::openrouter::analytics::hourly_rows(store, provider, start, end)?
             {
@@ -345,11 +359,11 @@ fn load_provider_data(
                 data.models.push((model, usage));
             }
         }
-        Some((start, end)) => {
+        (SnapshotMode::Hourly, (start, end)) => {
             data.hourly = store.load_usage_hourly(provider, start, end)?;
             data.models = store.load_model_breakdown(provider, start_date, end_date)?;
         }
-        None => data.models = store.load_model_breakdown(provider, start_date, end_date)?,
+        _ => data.models = store.load_model_breakdown(provider, start_date, end_date)?,
     }
     Ok(data)
 }
@@ -360,8 +374,9 @@ fn assemble_overview_snapshot(
     metric: OverviewMetric,
     start_date: NaiveDate,
     end_date: NaiveDate,
-    hourly: bool,
+    mode: SnapshotMode,
 ) -> OverviewSnapshot {
+    let hourly = mode == SnapshotMode::Hourly;
     let now = Local::now();
     let (start_hour, end_hour) = hour_window(now);
     // statistics_from_daily is always anchored to today, so load enough days
@@ -402,7 +417,8 @@ fn assemble_overview_snapshot(
                     provider,
                     load_days,
                     (start_date, end_date),
-                    hourly.then_some((start_hour, end_hour)),
+                    mode,
+                    (start_hour, end_hour),
                 )
                 .unwrap_or_else(|error| {
                     crate::platform::logger::info(format!(
@@ -420,22 +436,6 @@ fn assemble_overview_snapshot(
         BTreeMap::new()
     });
 
-    let mut daily_by_date: BTreeMap<NaiveDate, BTreeMap<UsageBucket, TokenUsage>> = BTreeMap::new();
-    for (provider, provider_data) in &data {
-        let bucket = UsageBucket::Instance(*provider);
-        for entry in &provider_data.daily {
-            if entry.date < start_date || entry.date > end_date {
-                continue;
-            }
-            daily_by_date
-                .entry(entry.date)
-                .or_default()
-                .entry(bucket.clone())
-                .or_default()
-                .add(&entry.usage);
-        }
-    }
-
     for provider in &spend_providers {
         let provider_data = data.get(provider);
         let usage = match provider_data {
@@ -449,7 +449,13 @@ fn assemble_overview_snapshot(
         // Codex/Claude have real session files or event paths. Cursor (and
         // anyone else with only a daily rollup) never writes those tables —
         // its CSV rows already live in `requests`. A stored 0 is not "unknown".
-        let sessions = if tracked > 0 { tracked } else { usage.requests };
+        let sessions = if mode == SnapshotMode::Spend {
+            0
+        } else if tracked > 0 {
+            tracked
+        } else {
+            usage.requests
+        };
         snapshot.providers.push(ProviderOverview {
             provider: UsageBucket::Instance(*provider),
             sessions,
@@ -470,7 +476,9 @@ fn assemble_overview_snapshot(
                     start_date,
                     end_date,
                 );
-                entry.sessions = entry.usage.requests;
+                if mode != SnapshotMode::Spend {
+                    entry.sessions = entry.usage.requests;
+                }
             }
         }
     }
@@ -481,6 +489,26 @@ fn assemble_overview_snapshot(
             .estimated_cost_microusd
             .cmp(&left.usage.estimated_cost_microusd)
     });
+
+    if mode == SnapshotMode::Spend {
+        return snapshot;
+    }
+
+    let mut daily_by_date: BTreeMap<NaiveDate, BTreeMap<UsageBucket, TokenUsage>> = BTreeMap::new();
+    for (provider, provider_data) in &data {
+        let bucket = UsageBucket::Instance(*provider);
+        for entry in &provider_data.daily {
+            if entry.date < start_date || entry.date > end_date {
+                continue;
+            }
+            daily_by_date
+                .entry(entry.date)
+                .or_default()
+                .entry(bucket.clone())
+                .or_default()
+                .add(&entry.usage);
+        }
+    }
 
     let total_metric = metric_value(metric, &snapshot.totals).max(1);
 
