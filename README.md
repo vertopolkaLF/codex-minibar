@@ -537,22 +537,22 @@ service share one report, served to the CLI over the same loopback bridge as Str
 
 ### Stream Deck companion
 
-The optional companion lives in [`streamdeck/`](streamdeck/). It stores each key's
-configuration in Stream Deck and reads sanitized quota snapshots from the running
-Minibar process over loopback. With Node.js 24+ installed, build and package it with:
+Install the companion from Minibar's settings or [download the Stream Deck plugin](https://raw.githubusercontent.com/vertopolkaLF/codex-minibar/main/data/com.vertopolkalf.codex-minibar.streamDeckPlugin)
+and open it with Stream Deck Desktop. The plugin updates independently of Minibar.
 
 Each key can be configured as a single-limit ring for 5h or Weekly, with a
-custom reset display, or as a combined 5h + Weekly widget.
+custom reset display, or as a combined 5h + Weekly widget. The plugin stores key
+settings in Stream Deck and reads sanitized quota snapshots from Minibar over loopback.
+
+To build the [companion](streamdeck/) locally with Node.js 24+:
 
 ```powershell
 cd streamdeck
-npm install
-npm run build
-npx @elgato/cli@latest validate .\com.vertopolkalf.codex-minibar.sdPlugin
-npx @elgato/cli@latest pack .\com.vertopolkalf.codex-minibar.sdPlugin
+npm ci
+npm run pack
 ```
 
-The resulting `.streamDeckPlugin` file can be opened with Stream Deck Desktop.
+The resulting `.streamDeckPlugin` file is in `data/` at the repository root.
 
 Bug reports and focused pull requests are welcome. Please include your Windows version,
 Codex installation type, and clear reproduction steps when reporting a problem.

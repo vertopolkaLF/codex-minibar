@@ -159,55 +159,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  streamdeck:
-    name: Pack Stream Deck plugin
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: streamdeck/package-lock.json
-
-      - name: Install Stream Deck build dependencies
-        working-directory: streamdeck
-        run: npm ci
-
-      - name: Validate and pack Stream Deck plugin
-        working-directory: streamdeck
-        run: |
-          npx streamdeck validate .\com.vertopolkalf.codex-minibar.sdPlugin
-          npm run pack
-
-      - name: Stage Stream Deck release asset
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $pluginManifest = Get-Content -Raw "streamdeck/com.vertopolkalf.codex-minibar.sdPlugin/manifest.json" | ConvertFrom-Json
-          $pluginPackage = "data/com.vertopolkalf.codex-minibar.streamDeckPlugin"
-          if (-not (Test-Path -LiteralPath $pluginPackage -PathType Leaf)) {
-            throw "Stream Deck package was not created at $pluginPackage"
-          }
-          $assetDirectory = "streamdeck-asset"
-          New-Item -ItemType Directory -Path $assetDirectory -Force | Out-Null
-          $assetName = "codex-minibar-streamdeck-$($pluginManifest.Version).streamDeckPlugin"
-          Copy-Item -LiteralPath $pluginPackage -Destination (Join-Path $assetDirectory $assetName)
-          Write-Host "Staged $assetName"
-
-      - name: Upload Stream Deck artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: build-streamdeck
-          path: streamdeck-asset/*
-          if-no-files-found: error
-          retention-days: 1
-
+  # The companion has its own version and is packaged into data/ by streamdeck.yml.
   release:
     name: Draft GitHub release
-    needs: [version, build, linux, streamdeck]
+    needs: [version, build, linux]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:

@@ -55,5 +55,12 @@ without opening the popup.
 The Minibar process writes `streamdeck-bridge.json` beside its settings file
 while running. Tapping a key while Minibar is stopped launches the normal
 per-user installation and the plugin reconnects on its next refresh.
-GitHub Actions includes the packaged `.streamDeckPlugin` companion alongside
-the Windows builds in each draft release.
+
+## Distribution
+
+Minibar downloads the [packaged plugin](https://raw.githubusercontent.com/vertopolkaLF/codex-minibar/main/data/com.vertopolkalf.codex-minibar.streamDeckPlugin)
+directly from `data/` on `main`. The plugin has its own release cycle.
+When shipping plugin changes, bump `Version` in
+[`manifest.json`](com.vertopolkalf.codex-minibar.sdPlugin/manifest.json).
+The [Stream Deck workflow](../.github/workflows/streamdeck.yml) compares that
+version with the packaged manifest and updates the file when the versions differ.
