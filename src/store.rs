@@ -159,6 +159,16 @@ impl ProviderStore {
         )?;
         self.migrate_schema_updates()?;
         self.migrate_codex_accounts()?;
+        // Keep repricing scans in primary-key/rowid order even when every rate is
+        // missing. SQLite appends the remaining PK columns or rowid to each key.
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS codex_events_unpriced ON codex_events(session)
+                 WHERE requests > 0 AND priced_requests = 0;
+             CREATE INDEX IF NOT EXISTS usage_events_unpriced ON usage_events(priced_requests)
+                 WHERE requests > 0 AND priced_requests = 0 AND model IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS usage_file_model_daily_unpriced ON usage_file_model_daily(priced_requests)
+                 WHERE requests > 0 AND priced_requests = 0;",
+        )?;
         self.set_meta("schema_version", &SCHEMA_VERSION.to_string())?;
         Ok(())
     }
@@ -2138,6 +2148,62 @@ mod tests {
         let store = ProviderStore { conn };
         store.migrate().unwrap();
         store
+    }
+
+    #[test]
+    fn unpriced_indexes_upgrade_existing_rows_and_follow_price_changes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("usage.db");
+        let old = test_store(&path);
+        old.conn
+            .execute_batch(
+                "DROP INDEX codex_events_unpriced;
+                 DROP INDEX usage_events_unpriced;
+                 DROP INDEX usage_file_model_daily_unpriced;
+                 ALTER TABLE usage_events DROP COLUMN model;
+                 INSERT INTO usage_events VALUES
+                     ('claude','log',0,'ts',NULL,NULL,0,0,1,0,0,1,0,0,0);
+                 INSERT INTO codex_events VALUES
+                     (1,2,3,4,'day',5,1,0,0,1,0,0,0,0);
+                 INSERT INTO usage_file_model_daily VALUES
+                     ('codex','log','day','model',1,0,0,1,0,0,0);",
+            )
+            .unwrap();
+        drop(old);
+
+        let db = test_store(&path);
+        db.migrate().unwrap();
+        for table in ["codex_events", "usage_events", "usage_file_model_daily"] {
+            let mut filter = "requests > 0 AND priced_requests = 0".to_owned();
+            if table == "usage_events" {
+                filter.push_str(" AND model IS NOT NULL");
+            }
+            let count = || {
+                db.conn.query_row(
+                    &format!("SELECT count(*) FROM {table} INDEXED BY {table}_unpriced WHERE {filter}"),
+                    [],
+                    |row| row.get::<_, i64>(0),
+                ).unwrap()
+            };
+            if table == "usage_events" {
+                assert_eq!(count(), 0);
+                db.conn
+                    .execute("UPDATE usage_events SET model='model'", [])
+                    .unwrap();
+            }
+            assert_eq!(count(), 1);
+            db.conn
+                .execute(&format!("UPDATE {table} SET priced_requests=requests"), [])
+                .unwrap();
+            assert_eq!(count(), 0);
+            db.conn
+                .execute(
+                    &format!("UPDATE {table} SET priced_requests=0, requests=0"),
+                    [],
+                )
+                .unwrap();
+            assert_eq!(count(), 0);
+        }
     }
 
     fn hour_usage(requests: u64) -> TokenUsage {
