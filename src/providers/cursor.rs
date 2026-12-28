@@ -74,17 +74,28 @@ fn detect(instance: &ProviderInstance) -> InstallStatus {
 }
 
 fn settings_copy() -> SettingsCopy {
+    let legacy = crate::providers::registry::use_cursor_name();
     SettingsCopy {
-        app: crate::i18n::tr("cursor-app"),
+        app: crate::i18n::tr(if legacy {
+            "cursor-app"
+        } else {
+            "grok-build-app"
+        }),
         folders: vec![FolderField::binary(
-            crate::i18n::tr("cursor-app-folder"),
+            crate::i18n::tr(if legacy {
+                "cursor-app-folder"
+            } else {
+                "grok-build-app-folder"
+            }),
             crate::i18n::tr("folder-with-cursor-exe-leave-empty-to-find-it-automatically-usage"),
             r"C:\Users\you\AppData\Local\Programs\Cursor",
         )],
         binary_source: Some(InstallSource::App),
-        ..SettingsCopy::new(crate::i18n::tr(
-            "reads-the-signed-in-cursor-app-for-this-billing-cycle",
-        ))
+        ..SettingsCopy::new(crate::i18n::tr(if legacy {
+            "reads-the-signed-in-cursor-app-for-this-billing-cycle"
+        } else {
+            "grok-build-billing-description"
+        }))
     }
 }
 
@@ -667,7 +678,7 @@ fn decrypt_cursor_token(encoded: &str, key: &[u8]) -> Result<String> {
     Ok(token.to_owned())
 }
 
-fn cursor_state_db() -> PathBuf {
+pub(crate) fn cursor_state_db() -> PathBuf {
     directories::BaseDirs::new()
         .map(|dirs| dirs.config_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))

@@ -96,6 +96,7 @@ could-not-load-model-data-error = 无法加载模型数据：{ $error }
 usage-activity = 用量活动
 
 waiting-for-cursor-s-usage-export-refresh-to-retry = 等待 Cursor 导出用量。请刷新以重试。
+grok-build-waiting-for-export = 等待 Grok Build 导出用量。请刷新以重试。
 
 model-data-unavailable = 模型数据不可用
 
@@ -120,6 +121,9 @@ project = 项目
 
 # src/usage/overview.rs
 unknown-project = 未知项目
+active-threads = 运行中的线程
+no-active-threads = 没有运行中的线程
+checking-threads = 正在查找运行中的线程…
 
 # src/ui/popup_window/ui/usage.rs
 no-project-usage = 此期间没有项目数据
@@ -642,6 +646,11 @@ donut = 环形图
 cards = 卡片
 
 tabs = 标签页
+enable-active-threads = 跟踪运行中的线程
+active-threads-description = 弹窗打开时，显示已纳入用量统计的提供商的活动。
+show-active-threads-tab = 在底栏显示
+active-threads-tab-description = 也可点击提供商旁的活动指示器打开列表。
+active-threads-disabled = 请先启用线程跟踪。
 
 usage-widget = 用量组件
 
@@ -1108,6 +1117,7 @@ no-providers-yet-add-one-to-start-reading-limits = 尚无提供商。添加一�
 is-off-so-it-doesn-t-appear-in-the-minibar-or-tray-turn-it-on-to = { $v0 } 已关闭，因此不会出现在 Minibar 或托盘中。启用后开始读取用量。
 
 replace-chatgpt-logo-with-codex = 将 ChatGPT 标志替换为 Codex
+use-cursor-name = 将 Grok Build 显示为 Cursor
 show-fable-inside-the-weekly-bar = 在每周进度条中显示 Fable
 draws-the-fable-only-limit-as-a-colored-segment-of-the-weekly-bar = 将 Fable 专属限额显示为每周进度条中的彩色片段，而不是单独的卡片。
 
@@ -1260,6 +1270,7 @@ codex-cli-folder = Codex CLI 文件夹
 claude-code-cli-folder = Claude Code CLI 文件夹
 
 cursor-app-folder = Cursor 应用文件夹
+grok-build-app-folder = Grok Build 应用文件夹
 
 grok-cli-folder = Grok CLI 文件夹
 
@@ -1277,6 +1288,7 @@ reads-the-signed-in-codex-cli-or-desktop-app = 读取已登录的 Codex CLI 或�
 reads-your-existing-claude-code-login = 读取现有的 Claude Code 登录信息。
 
 reads-the-signed-in-cursor-app-for-this-billing-cycle = 读取已登录 Cursor 应用在当前计费周期的数据。
+grok-build-billing-description = 读取已登录 Grok Build 应用在当前计费周期的数据。
 
 reads-zen-auth-and-local-opencode-history = 读取 Zen 身份验证和 OpenCode 本地历史。
 
@@ -1302,6 +1314,7 @@ claude-desktop-app = Claude 桌面应用
 claude-code-cli = Claude Code CLI
 
 cursor-app = Cursor 应用
+grok-build-app = Grok Build 应用
 
 antigravity-app = Antigravity 应用
 antigravity-profile-folder = Antigravity 配置文件夹
@@ -1760,6 +1773,7 @@ show-provider-incidents = 显示提供商事件
 
 # src/ui/settings_window/general.rs
 show-provider-incidents-description = 每 5 分钟检查 Codex、Claude 和 Cursor 的公开状态页，并在弹出窗口中显示正在进行的事件
+show-provider-incidents-grok-build-description = 每 5 分钟检查 Codex、Claude 和 Grok Build 的公开状态页，并在弹出窗口中显示正在进行的事件
 
 # src/ui/settings_window/general.rs
 notify-about-new-incidents = 新事件通知

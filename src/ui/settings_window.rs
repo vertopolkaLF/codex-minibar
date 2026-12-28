@@ -274,6 +274,20 @@ fn with_settings_window(
 }
 
 fn activate_window(window: &gpui::Window) {
+    // A launcher can supply SW_HIDE. GPUI's activate() restores minimized
+    // windows, but a hidden, non-minimized HWND otherwise stays invisible.
+    // Queue the show: synchronous WM_SHOWWINDOW re-enters the GPUI borrow.
+    #[cfg(windows)]
+    if let Some(hwnd) = crate::ui::gui::hwnd_from_window(window) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindowVisible, SW_SHOWNOACTIVATE, ShowWindowAsync,
+        };
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
     #[cfg(not(windows))]
     if let Some(token) = crate::platform::linux::instance::take_activation_token() {
         crate::platform::linux::window::activate_window_with_token(window, token);
@@ -322,7 +336,10 @@ fn window_options(
             appears_transparent: true,
             traffic_light_position: Some(Point::default()),
         }),
-        focus: true,
+        // On Windows GPUI otherwise copies the process startup showCmd
+        // into every normal window. Use its explicit SW_SHOWNOACTIVATE
+        // placement and activate after open_window returns.
+        focus: !cfg!(windows),
         show: true,
         kind: WindowKind::Normal,
         is_movable: true,

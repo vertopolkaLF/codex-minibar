@@ -733,7 +733,11 @@ impl PopupRoot {
                     palette.text_primary,
                 ))
                 .child(caption(
-                    crate::i18n::tr("waiting-for-cursor-s-usage-export-refresh-to-retry"),
+                    crate::i18n::tr(if crate::providers::registry::use_cursor_name() {
+                        "waiting-for-cursor-s-usage-export-refresh-to-retry"
+                    } else {
+                        "grok-build-waiting-for-export"
+                    }),
                     palette.text_tertiary,
                 ))
                 .into_any_element();

@@ -79,6 +79,9 @@ fn apply_presentation(before: Option<&Settings>, settings: &Settings) {
     if changed(|a, b| a.replace_chatgpt_logo_with_codex == b.replace_chatgpt_logo_with_codex) {
         crate::providers::registry::apply_logo_settings(settings.replace_chatgpt_logo_with_codex);
     }
+    if changed(|a, b| a.use_cursor_name == b.use_cursor_name) {
+        crate::providers::registry::apply_cursor_name(settings.use_cursor_name);
+    }
     if changed(|a, b| a.popup_pinned == b.popup_pinned) {
         crate::ui::popup::set_user_pinned(settings.popup_pinned);
     }

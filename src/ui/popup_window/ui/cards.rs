@@ -1273,10 +1273,18 @@ impl PopupRoot {
         let incident_width = incident_mark.as_ref().map(|(_, width)| *width);
         let error_width = heading.error.is_some().then_some(16.0);
 
+        let agents = self.agent_badge(
+            PopupView::Provider(provider),
+            &[provider],
+            surface,
+            window,
+            cx,
+        );
         let title_parts = [
             mark_width,
             Some(driver_width),
             plan_width,
+            agents.as_ref().map(|(_, width)| *width),
             incident_width,
             error_width,
         ];
@@ -1342,6 +1350,9 @@ impl PopupRoot {
                 plan_label = plan_label.w(px(slot)).min_w_0();
             }
             title = title.child(plan_label);
+        }
+        if let Some((badge, _)) = agents {
+            title = title.child(badge);
         }
         if let Some((mark, _)) = incident_mark {
             title = title.child(mark);

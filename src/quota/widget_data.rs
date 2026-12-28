@@ -506,10 +506,10 @@ pub fn group_snapshot(
     let trimmed = group_name.trim();
     let id = group_id(driver, trimmed);
     let descriptor = registry::descriptor(driver);
-    let name = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(descriptor.display_name) {
-        descriptor.display_name.to_owned()
+    let name = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(driver.display_name()) {
+        driver.display_name().to_owned()
     } else {
-        format!("{} \u{00b7} {trimmed}", descriptor.display_name)
+        format!("{} \u{00b7} {trimmed}", driver.display_name())
     };
     let badge = (!trimmed.is_empty()).then(|| crate::providers::instances::badge_text("", trimmed));
     let sampled_at = members

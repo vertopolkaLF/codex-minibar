@@ -193,6 +193,8 @@ usage-activity = { "" }
 # English source:
 # waiting-for-cursor-s-usage-export-refresh-to-retry = Waiting for Cursor's usage export. Refresh to retry.
 waiting-for-cursor-s-usage-export-refresh-to-retry = { "" }
+# grok-build-waiting-for-export = Waiting for Grok Build's usage export. Refresh to retry.
+grok-build-waiting-for-export = { "" }
 
 # English source:
 # model-data-unavailable = Model data unavailable
@@ -245,6 +247,12 @@ project = { "" }
 # English source:
 # unknown-project = Unknown project
 unknown-project = { "" }
+# active-threads = Active threads
+active-threads = { "" }
+# no-active-threads = No active threads
+no-active-threads = { "" }
+# checking-threads = Checking for active threads…
+checking-threads = { "" }
 
 # English source:
 # no-project-usage = No project data in this period
@@ -1440,6 +1448,16 @@ cards = { "" }
 # English source:
 # tabs = Tabs
 tabs = { "" }
+# enable-active-threads = Track active threads
+enable-active-threads = { "" }
+# active-threads-description = Show activity next to providers included in Usage Stats while the popup is open.
+active-threads-description = { "" }
+# show-active-threads-tab = Show in the bottom bar
+show-active-threads-tab = { "" }
+# active-threads-tab-description = You can always open the list by clicking a provider’s activity indicator.
+active-threads-tab-description = { "" }
+# active-threads-disabled = Turn on thread tracking first.
+active-threads-disabled = { "" }
 
 # English source:
 # usage-widget = Usage Widget
@@ -2368,6 +2386,8 @@ is-off-so-it-doesn-t-appear-in-the-minibar-or-tray-turn-it-on-to = { "" }
 # English source:
 # replace-chatgpt-logo-with-codex = Replace ChatGPT logo with Codex
 replace-chatgpt-logo-with-codex = { "" }
+# use-cursor-name = Show Cursor instead of Grok Build
+use-cursor-name = { "" }
 
 # English source:
 # show-fable-inside-the-weekly-bar = Show Fable inside the weekly bar
@@ -2676,6 +2696,8 @@ claude-code-cli-folder = { "" }
 # English source:
 # cursor-app-folder = Cursor app folder
 cursor-app-folder = { "" }
+# grok-build-app-folder = Grok Build app folder
+grok-build-app-folder = { "" }
 
 # English source:
 # grok-cli-folder = Grok CLI folder
@@ -2708,6 +2730,8 @@ reads-your-existing-claude-code-login = { "" }
 # English source:
 # reads-the-signed-in-cursor-app-for-this-billing-cycle = Reads the signed-in Cursor app for this billing cycle.
 reads-the-signed-in-cursor-app-for-this-billing-cycle = { "" }
+# grok-build-billing-description = Reads the signed-in Grok Build app for this billing cycle.
+grok-build-billing-description = { "" }
 
 # English source:
 # reads-zen-auth-and-local-opencode-history = Reads Zen auth and local OpenCode history.
@@ -2760,6 +2784,8 @@ claude-code-cli = { "" }
 # English source:
 # cursor-app = Cursor app
 cursor-app = { "" }
+# grok-build-app = Grok Build app
+grok-build-app = { "" }
 
 # English source:
 # antigravity-app = Antigravity app
@@ -3774,6 +3800,8 @@ show-provider-incidents = { "" }
 # English source:
 # show-provider-incidents-description = Checks the public status pages of Codex, Claude and Cursor every 5 minutes and shows ongoing incidents in the popup
 show-provider-incidents-description = { "" }
+# show-provider-incidents-grok-build-description = Checks the public status pages of Codex, Claude and Grok Build every 5 minutes and shows ongoing incidents in the popup
+show-provider-incidents-grok-build-description = { "" }
 
 # English source:
 # notify-about-new-incidents = Notify about new incidents

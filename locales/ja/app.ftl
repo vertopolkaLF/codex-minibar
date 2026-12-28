@@ -144,6 +144,7 @@ usage-activity = 利用活動
 
 # src/ui/popup_window/ui/activity.rs
 waiting-for-cursor-s-usage-export-refresh-to-retry = Cursor の使用状況のエクスポートを待っています。再試行するには更新してください。
+grok-build-waiting-for-export = Grok Build の使用状況のエクスポートを待っています。再試行するには更新してください。
 
 # src/ui/popup_window/ui/activity.rs
 model-data-unavailable = モデルデータが利用できません
@@ -183,6 +184,9 @@ project = プロジェクト
 
 # src/usage/overview.rs
 unknown-project = 不明なプロジェクト
+active-threads = 実行中のスレッド
+no-active-threads = 実行中のスレッドはありません
+checking-threads = 実行中のスレッドを確認中…
 
 # src/ui/popup_window/ui/usage.rs
 no-project-usage = この期間のプロジェクトデータはありません
@@ -928,6 +932,11 @@ cards = カード
 
 # src/ui/settings_window/customize.rs
 tabs = タブ
+enable-active-threads = 実行中のスレッドを追跡
+active-threads-description = ポップアップを開いている間、使用統計に含まれるプロバイダーのアクティビティを表示します。
+show-active-threads-tab = 下部のバーに表示
+active-threads-tab-description = プロバイダー名の横にあるアクティビティ表示をクリックしても一覧を開けます。
+active-threads-disabled = 先にスレッドの追跡を有効にしてください。
 
 # src/ui/settings_window/customize.rs
 usage-widget = 使用状況ウィジェット
@@ -1620,6 +1629,7 @@ is-off-so-it-doesn-t-appear-in-the-minibar-or-tray-turn-it-on-to = { $v0 } は�
 
 # src/ui/settings_window/providers/page.rs
 replace-chatgpt-logo-with-codex = ChatGPT ロゴを Codex に置き換えます
+use-cursor-name = Grok Build の代わりに Cursor と表示
 show-fable-inside-the-weekly-bar = 週間バーの中に Fable を表示
 draws-the-fable-only-limit-as-a-colored-segment-of-the-weekly-bar = Fable 専用の制限を、別のカードではなく週間バーの色付きセグメントとして表示します。
 
@@ -1847,6 +1857,7 @@ claude-code-cli-folder = Claude Code CLI フォルダー
 
 # src/ui/settings_window/providers.rs
 cursor-app-folder = Cursorアプリフォルダー
+grok-build-app-folder = Grok Buildアプリフォルダー
 
 # src/ui/settings_window/providers.rs
 grok-cli-folder = Grok CLI フォルダー
@@ -1871,6 +1882,7 @@ reads-your-existing-claude-code-login = 既存の Claude Code ログインを読
 
 # src/ui/settings_window/providers.rs
 reads-the-signed-in-cursor-app-for-this-billing-cycle = この請求サイクルのサインイン済み Cursor アプリを読み取ります。
+grok-build-billing-description = この請求サイクルのサインイン済み Grok Build アプリを読み取ります。
 
 # src/ui/settings_window/providers.rs
 reads-zen-auth-and-local-opencode-history = Zen 認証とローカルの OpenCode 履歴を読み取ります。
@@ -1907,6 +1919,7 @@ claude-code-cli = Claude Code CLI
 
 # src/ui/settings_window/providers.rs
 cursor-app = Cursorアプリ
+grok-build-app = Grok Buildアプリ
 
 # src/ui/settings_window/providers.rs
 antigravity-app = Antigravityアプリ
@@ -2659,6 +2672,7 @@ show-provider-incidents = プロバイダーのインシデントを表示
 
 # src/ui/settings_window/general.rs
 show-provider-incidents-description = Codex、Claude、Cursor の公開ステータスページを 5 分ごとに確認し、進行中のインシデントをポップアップに表示します
+show-provider-incidents-grok-build-description = Codex、Claude、Grok Build の公開ステータスページを 5 分ごとに確認し、進行中のインシデントをポップアップに表示します
 
 # src/ui/settings_window/general.rs
 notify-about-new-incidents = 新しいインシデントを通知

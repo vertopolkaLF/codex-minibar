@@ -262,6 +262,21 @@ impl SettingsWindow {
         sections.extend(self.runtime_section(&instance, &status, k, window, cx));
         sections.extend(self.features_section(&instance, k, cx));
         sections.push(kit::section_heading(k, crate::i18n::tr("appearance")));
+        if instance.driver == ProviderKind::Cursor {
+            sections.push(kit::card_of(k, |k| {
+                vec![kit::toggle_row(
+                    k,
+                    "use-cursor-name",
+                    crate::i18n::tr("use-cursor-name"),
+                    None,
+                    self.settings.use_cursor_name,
+                    Self::h(cx, |this, value: bool, _, cx| {
+                        this.edit(cx, move |s| s.use_cursor_name = value)
+                    }),
+                )]
+            }));
+            sections.push(div().h(px(4.0)).into_any_element());
+        }
         if instance.driver == ProviderKind::Codex {
             sections.push(kit::card_of(k, |k| {
                 vec![kit::toggle_row(
@@ -441,7 +456,7 @@ impl SettingsWindow {
         let provider = instance.provider_id();
         let name = self.input(
             format!("provider-{}-name", provider.id()),
-            &instance.name,
+            &instance.display_name(),
             instance.driver.display_name(),
             false,
             false,
@@ -450,7 +465,7 @@ impl SettingsWindow {
             move |this, value, _, _, cx| {
                 if this
                     .instance(provider)
-                    .is_some_and(|instance| instance.name != value)
+                    .is_some_and(|instance| instance.display_name() != value)
                 {
                     this.edit_instance(cx, provider, move |instance| instance.name = value.clone());
                 }

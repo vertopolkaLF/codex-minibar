@@ -225,7 +225,14 @@ impl SettingsWindow {
                     k,
                     "general-provider-status",
                     crate::i18n::tr("show-provider-incidents"),
-                    Some(crate::i18n::tr("show-provider-incidents-description").into()),
+                    Some(
+                        crate::i18n::tr(if self.settings.use_cursor_name {
+                            "show-provider-incidents-description"
+                        } else {
+                            "show-provider-incidents-grok-build-description"
+                        })
+                        .into(),
+                    ),
                     status,
                     Self::h(cx, |this, value: bool, _, cx| {
                         this.edit(cx, move |settings| {

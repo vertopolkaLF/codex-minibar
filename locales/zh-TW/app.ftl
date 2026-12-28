@@ -96,6 +96,7 @@ could-not-load-model-data-error = 無法載入模型資料：{ $error }
 usage-activity = 用量活動
 
 waiting-for-cursor-s-usage-export-refresh-to-retry = 等待 Cursor 匯出用量。請重新整理以重試。
+grok-build-waiting-for-export = 等待 Grok Build 匯出用量。請重新整理以重試。
 
 model-data-unavailable = 模型資料不可用
 
@@ -120,6 +121,9 @@ project = 專案
 
 # src/usage/overview.rs
 unknown-project = 未知專案
+active-threads = 執行中的執行緒
+no-active-threads = 沒有執行中的執行緒
+checking-threads = 正在尋找執行中的執行緒…
 
 # src/ui/popup_window/ui/usage.rs
 no-project-usage = 此期間沒有專案資料
@@ -642,6 +646,11 @@ donut = 環形圖
 cards = 卡片
 
 tabs = 分頁
+enable-active-threads = 追蹤執行中的執行緒
+active-threads-description = 彈出視窗開啟時，顯示已納入用量統計的供應商活動。
+show-active-threads-tab = 顯示於底部列
+active-threads-tab-description = 也可點選供應商旁的活動指示器開啟清單。
+active-threads-disabled = 請先啟用執行緒追蹤。
 
 usage-widget = 用量小工具
 
@@ -1108,6 +1117,7 @@ no-providers-yet-add-one-to-start-reading-limits = 尚無服務供應商。新�
 is-off-so-it-doesn-t-appear-in-the-minibar-or-tray-turn-it-on-to = { $v0 } 已關閉，因此不會出現在 Minibar 或系統匣中。啟用後開始讀取用量。
 
 replace-chatgpt-logo-with-codex = 將 ChatGPT 標誌替換為 Codex
+use-cursor-name = 將 Grok Build 顯示為 Cursor
 show-fable-inside-the-weekly-bar = 在每週進度條中顯示 Fable
 draws-the-fable-only-limit-as-a-colored-segment-of-the-weekly-bar = 將 Fable 專屬限額顯示為每週進度條中的彩色區段，而非獨立卡片。
 
@@ -1260,6 +1270,7 @@ codex-cli-folder = Codex CLI 資料夾
 claude-code-cli-folder = Claude Code CLI 資料夾
 
 cursor-app-folder = Cursor 應用程式資料夾
+grok-build-app-folder = Grok Build 應用程式資料夾
 
 grok-cli-folder = Grok CLI 資料夾
 
@@ -1277,6 +1288,7 @@ reads-the-signed-in-codex-cli-or-desktop-app = 讀取已登入的 Codex CLI 或�
 reads-your-existing-claude-code-login = 讀取現有的 Claude Code 登入資訊。
 
 reads-the-signed-in-cursor-app-for-this-billing-cycle = 讀取已登入 Cursor 應用程式在目前計費週期的資料。
+grok-build-billing-description = 讀取已登入 Grok Build 應用程式在目前計費週期的資料。
 
 reads-zen-auth-and-local-opencode-history = 讀取 Zen 身分驗證和 OpenCode 本機歷史。
 
@@ -1302,6 +1314,7 @@ claude-desktop-app = Claude 桌面應用程式
 claude-code-cli = Claude Code CLI
 
 cursor-app = Cursor 應用程式
+grok-build-app = Grok Build 應用程式
 
 antigravity-app = Antigravity 應用程式
 antigravity-profile-folder = Antigravity 設定檔資料夾
@@ -1760,6 +1773,7 @@ show-provider-incidents = 顯示服務供應商事件
 
 # src/ui/settings_window/general.rs
 show-provider-incidents-description = 每 5 分鐘檢查 Codex、Claude 和 Cursor 的公開狀態頁，並在彈出視窗中顯示正在進行的事件
+show-provider-incidents-grok-build-description = 每 5 分鐘檢查 Codex、Claude 和 Grok Build 的公開狀態頁，並在彈出視窗中顯示正在進行的事件
 
 # src/ui/settings_window/general.rs
 notify-about-new-incidents = 新事件通知

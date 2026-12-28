@@ -643,3 +643,23 @@ fn take<'a>(bytes: &mut &'a [u8], length: usize) -> Result<&'a [u8]> {
     *bytes = rest;
     Ok(value)
 }
+
+/// Avoid decoding the entire usage history on each live refresh.
+pub(super) fn latest_model(db: &Connection, started: DateTime<Utc>) -> Option<String> {
+    let bytes: Vec<u8> = db
+        .query_row(
+            "SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let entry = Metadata::decode(&bytes, false).ok()?;
+    if entry.timestamp? < started {
+        return None;
+    }
+    if !entry.model.name.is_empty() {
+        Some(entry.model.name)
+    } else {
+        model_by_id(entry.model.id).map(str::to_owned)
+    }
+}

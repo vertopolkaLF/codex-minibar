@@ -956,7 +956,7 @@ fn project_rows(
     rows
 }
 
-fn disambiguated_name(root: &str, name: &str) -> String {
+pub(crate) fn disambiguated_name(root: &str, name: &str) -> String {
     std::path::Path::new(root)
         .parent()
         .and_then(|parent| parent.file_name())

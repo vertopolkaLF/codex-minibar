@@ -31,6 +31,7 @@ pub fn svg_source(name: &str) -> Option<&'static str> {
         "fluent-chevron-down" => {
             include_str!("../../assets/icons/fluent-chevron-down-16-regular.svg")
         }
+        "fluent-threads" => include_str!("../../assets/icons/fluent-chat-multiple-24-filled.svg"),
         "fluent-chart" => include_str!("../../assets/icons/fluent-data-histogram-24-filled.svg"),
         "fluent-home" => include_str!("../../assets/icons/fluent-home-24-filled.svg"),
         "fluent-error-circle" => {
@@ -251,6 +252,7 @@ mod tests {
             "fluent-delete",
             "fluent-drag",
             "fluent-chevron-down",
+            "fluent-threads",
             "fluent-chart",
             "fluent-home",
             "fluent-error-circle",

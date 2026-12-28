@@ -1,7 +1,9 @@
 //! Local usage from Antigravity's conversation databases. The metadata fields
 //! and discovery paths follow T3 Code's Antigravity usage reader.
 
+mod live;
 mod metadata;
+pub(crate) use live::live_sessions;
 #[cfg(test)]
 mod tests;
 
@@ -225,23 +227,9 @@ impl UsageProvider for Reader {
     }
 
     fn refresh_usage_statistics(&mut self, history_days: u16) -> Result<UsageStatistics> {
-        let (roots, excluded) = if let Some(profile) = &self.profile {
-            (vec![profile.join("antigravity-acp")], Vec::new())
-        } else {
-            let home = directories::BaseDirs::new();
-            let roots = data_roots(
-                home.as_ref().map(directories::BaseDirs::home_dir),
-                env::var("ANTIGRAVITY_DATA_DIR").ok().as_deref(),
-                env::var("T3CODE_HOME").ok().as_deref(),
-            )?;
-            // Explicit profiles publish their own usage. Keep discovering
-            // other T3 profiles for existing setups with one Minibar instance.
-            let excluded = super::configured_profiles(&crate::settings::store::read().instances)
-                .into_iter()
-                .filter_map(|profile| profile.join("antigravity-acp").canonicalize().ok())
-                .collect();
-            (roots, excluded)
-        };
+        let (roots, excluded) = history_locations(self.profile.as_deref(), || {
+            super::configured_profiles(&crate::settings::store::read().instances)
+        })?;
         let paths = conversation_databases(roots.clone(), &excluded)?;
         if self.history_settled(&paths) {
             return self.load_cached_usage_statistics(history_days);
@@ -278,6 +266,30 @@ impl UsageProvider for Reader {
     fn refresh_without_limits(&self) -> bool {
         true
     }
+}
+
+fn history_locations(
+    profile: Option<&Path>,
+    profiles: impl FnOnce() -> BTreeSet<PathBuf>,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let locations = if let Some(profile) = profile {
+        (vec![profile.join("antigravity-acp")], Vec::new())
+    } else {
+        let home = directories::BaseDirs::new();
+        let roots = data_roots(
+            home.as_ref().map(directories::BaseDirs::home_dir),
+            env::var("ANTIGRAVITY_DATA_DIR").ok().as_deref(),
+            env::var("T3CODE_HOME").ok().as_deref(),
+        )?;
+        // Explicit profiles publish their own usage. Keep discovering
+        // other T3 profiles for existing setups with one Minibar instance.
+        let excluded = profiles()
+            .into_iter()
+            .filter_map(|profile| profile.join("antigravity-acp").canonicalize().ok())
+            .collect();
+        (roots, excluded)
+    };
+    Ok(locations)
 }
 
 fn data_roots(

@@ -312,6 +312,26 @@ impl UiState {
         self.usage_errors.remove(&provider);
     }
 
+    pub(super) fn thread_sources(&self) -> impl Iterator<Item = &super::ProviderInstance> {
+        self.settings.instances.iter().filter(|i| {
+            i.enabled
+                && self.settings.active_threads_enabled
+                && crate::usage::live::DRIVERS.contains(&i.driver)
+                && self.settings.usage_stats_enabled
+                && i.collects_usage_stats()
+                && !crate::platform::paths::fake_sandbox()
+        })
+    }
+
+    /// A hidden shortcut must not disable the provider badge's destination.
+    pub(super) fn threads_available(&self) -> bool {
+        self.thread_sources().next().is_some()
+    }
+
+    pub(super) fn show_threads_tab(&self) -> bool {
+        self.settings.show_active_threads_tab && self.threads_available()
+    }
+
     pub(crate) fn usage_stats_provider_enabled(&self, provider: ProviderId) -> bool {
         self.usage_stats_providers.contains(&provider)
     }

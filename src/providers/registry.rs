@@ -5,6 +5,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// When false (the default), Codex uses the ChatGPT mark. Settings flips this
 /// so every surface that calls [`icon`] updates together.
 static REPLACE_CHATGPT_LOGO_WITH_CODEX: AtomicBool = AtomicBool::new(false);
+static USE_CURSOR_NAME: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn apply_cursor_name(use_cursor_name: bool) {
+    USE_CURSOR_NAME.store(use_cursor_name, Ordering::Relaxed);
+}
+
+pub(crate) fn use_cursor_name() -> bool {
+    USE_CURSOR_NAME.load(Ordering::Relaxed)
+}
 
 #[derive(
     Clone, Copy, Debug, Default, Hash, PartialEq, Eq, Ord, PartialOrd, Serialize, Deserialize,
@@ -71,8 +80,22 @@ impl ProviderKind {
             .map(|descriptor| descriptor.kind)
     }
 
-    pub const fn display_name(self) -> &'static str {
-        descriptor(self).display_name
+    pub fn display_name(self) -> &'static str {
+        if self == Self::Cursor && use_cursor_name() {
+            "Cursor"
+        } else {
+            descriptor(self).display_name
+        }
+    }
+
+    /// Both shipped defaults follow the live preference. Custom account
+    /// names, including T3 Code names, remain exactly as the user set them.
+    pub(crate) fn instance_label(self, name: &str) -> &str {
+        if name.is_empty() || (self == Self::Cursor && matches!(name, "Cursor" | "Grok Build")) {
+            self.display_name()
+        } else {
+            name
+        }
     }
 }
 
@@ -749,7 +772,7 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
     ProviderDescriptor {
         kind: ProviderKind::Cursor,
         id: "cursor",
-        display_name: "Cursor",
+        display_name: "Grok Build",
         icon: "cursor",
         brand_rgb: (145, 151, 164),
         icon_rgb: ThemedRgb {
@@ -1809,6 +1832,30 @@ pub fn resolve_metric<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grok_build_name_tracks_the_preference_without_changing_ids_or_custom_names() {
+        let driver = ProviderKind::Cursor;
+        let mut instance = crate::providers::instances::ProviderInstance::primary(driver);
+        let key = instance.runtime_key();
+        for (legacy, expected) in [
+            (false, "Grok Build"),
+            (true, "Cursor"),
+            (false, "Grok Build"),
+        ] {
+            apply_cursor_name(legacy);
+            assert_eq!(driver.display_name(), expected);
+            assert_eq!(ProviderKind::Grok.display_name(), "Grok");
+            for stored in ["Cursor", "Grok Build", ""] {
+                instance.name = stored.into();
+                assert_eq!(instance.display_name(), expected);
+            }
+            instance.name = "Personal".into();
+            assert_eq!(instance.display_name(), "Personal");
+            assert_eq!(driver.id(), "cursor");
+            assert!(key == instance.runtime_key());
+        }
+    }
 
     #[test]
     fn live_icon_follows_codex_logo_setting_for_every_provider() {

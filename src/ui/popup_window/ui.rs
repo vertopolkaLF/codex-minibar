@@ -5,6 +5,7 @@
 //! through [`super::PopupCommand`].
 
 mod activity;
+mod agents;
 mod cards;
 pub(crate) mod components;
 pub(crate) mod controls;

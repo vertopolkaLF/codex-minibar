@@ -1383,7 +1383,7 @@ fn copilot_free_shows_both_premium_and_chat_cards() {
 #[test]
 fn pager_slides_clear_both_pages_for_every_compact_and_wide_view_pair() {
     let views = std::iter::once(PopupView::Home)
-        .chain(std::iter::once(PopupView::Usage))
+        .chain([PopupView::Usage, PopupView::Threads])
         .chain(
             ProviderKind::ALL
                 .into_iter()
@@ -1429,6 +1429,84 @@ pub(crate) fn instance_fixture() -> Settings {
     codex.id = "codex-personal".into();
     settings.add_instance(codex);
     settings
+}
+
+#[test]
+fn hiding_the_threads_tab_keeps_the_page_and_monitor_available() {
+    let mut settings = instance_fixture();
+    settings.usage_stats_enabled = true;
+    for instance in &mut settings.instances {
+        instance.enabled = instance.driver == ProviderKind::Codex;
+        instance.usage_stats = true;
+    }
+    let mut ui = ui_from(&settings);
+    assert!(ui.show_threads_tab());
+    let sources = |ui: &UiState| {
+        ui.thread_sources()
+            .map(ProviderInstance::provider_id)
+            .collect::<Vec<_>>()
+    };
+    let providers = sources(&ui);
+    assert!(!providers.is_empty());
+    settings.show_active_threads_tab = false;
+    ui.set_settings(settings.clone());
+    assert!(!ui.show_threads_tab());
+    assert!(ui.threads_available());
+    assert_eq!(sources(&ui), providers);
+    for show in [false, true] {
+        settings.active_threads_enabled = false;
+        settings.show_active_threads_tab = show;
+        ui.set_settings(settings.clone());
+        assert!(sources(&ui).is_empty());
+        assert!(!ui.show_threads_tab());
+        assert!(!ui.threads_available());
+        settings.active_threads_enabled = true;
+        ui.set_settings(settings.clone());
+        assert_eq!(sources(&ui), providers);
+        assert_eq!(ui.show_threads_tab(), show);
+    }
+}
+
+#[test]
+fn threads_follow_usage_and_enabled_supported_instances() {
+    let mut settings = instance_fixture();
+    settings.usage_stats_enabled = true;
+    for instance in &mut settings.instances {
+        instance.enabled = true;
+        instance.usage_stats = true;
+    }
+    let ui = ui_from(&settings);
+    for kind in ProviderKind::ALL {
+        let count = ui.thread_sources().filter(|i| i.driver == kind).count();
+        let expected = if matches!(
+            kind,
+            ProviderKind::Codex
+                | ProviderKind::Claude
+                | ProviderKind::Antigravity
+                | ProviderKind::Cursor
+        ) {
+            ui.enabled_instances_of(kind).len()
+        } else {
+            0
+        };
+        assert_eq!(count, expected, "{kind:?}");
+    }
+    assert!(PopupView::Usage.order(&[]) < PopupView::Threads.order(&[]));
+    let tab = PopupView::Provider(id(ProviderKind::Codex));
+    assert!(PopupView::Threads.order(&[tab]) < tab.order(&[tab]));
+    settings.usage_stats_enabled = false;
+    assert_eq!(ui_from(&settings).thread_sources().count(), 0);
+    settings.usage_stats_enabled = true;
+    for instance in &mut settings.instances {
+        if crate::usage::live::DRIVERS.contains(&instance.driver) {
+            if instance.is_primary() {
+                instance.enabled = false;
+            } else {
+                instance.usage_stats = false;
+            }
+        }
+    }
+    assert_eq!(ui_from(&settings).thread_sources().count(), 0);
 }
 
 #[test]
@@ -1489,7 +1567,9 @@ fn every_enabled_instance_combination_has_matching_tabs() {
                         assert_eq!(members[0], *anchor);
                         assert_eq!(members, ui.enabled_instances_of(anchor.kind()));
                     }
-                    PopupView::Home | PopupView::Usage => panic!("not a provider tab"),
+                    PopupView::Home | PopupView::Usage | PopupView::Threads => {
+                        panic!("not a provider tab")
+                    }
                 }
             }
             if mode == PopupTabMode::Separate {

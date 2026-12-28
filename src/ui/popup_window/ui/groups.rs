@@ -108,6 +108,10 @@ impl PopupRoot {
                 .flex_shrink_0(),
             );
 
+        let title_row = title_row.children(
+            self.agent_badge(view, &members, surface, window, cx)
+                .map(|(badge, _)| badge),
+        );
         let title = if home {
             div()
                 .id(eid(view.key()))

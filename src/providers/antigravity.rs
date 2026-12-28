@@ -6,6 +6,7 @@ mod identity;
 mod profile;
 mod renew;
 mod usage;
+pub(crate) use usage::live_sessions;
 
 use std::{
     env,

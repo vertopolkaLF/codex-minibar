@@ -1,3 +1,4 @@
+pub(crate) mod live;
 pub mod overview;
 pub mod pricing;
 pub(crate) mod projects;

@@ -217,6 +217,32 @@ impl SettingsWindow {
                 ),
             ]
         });
+        let threads = kit::card_of(k, |k| {
+            vec![
+                bool_row(
+                    self,
+                    k,
+                    cx,
+                    "customize-active-threads",
+                    crate::i18n::tr("enable-active-threads"),
+                    Some(crate::i18n::tr("active-threads-description")),
+                    |s| s.active_threads_enabled,
+                    |s, v| s.active_threads_enabled = v,
+                ),
+                kit::toggle_row_with(
+                    k,
+                    "customize-threads-tab",
+                    crate::i18n::tr("show-active-threads-tab"),
+                    Some(crate::i18n::tr("active-threads-tab-description").into()),
+                    self.settings.show_active_threads_tab,
+                    (!self.settings.active_threads_enabled)
+                        .then(|| crate::i18n::tr("active-threads-disabled").into()),
+                    Self::h(cx, |this, value: bool, _, cx| {
+                        this.edit(cx, move |settings| settings.show_active_threads_tab = value)
+                    }),
+                ),
+            ]
+        });
         let cards = kit::card_of(k, |k| {
             vec![
                 bool_row(
@@ -302,6 +328,8 @@ impl SettingsWindow {
             floating,
             kit::section_heading(k, crate::i18n::tr("tabs")),
             tabs,
+            kit::section_heading(k, crate::i18n::tr("active-threads")),
+            threads,
             kit::section_heading(k, crate::i18n::tr("cards")),
             cards,
             kit::section_heading(k, crate::i18n::tr("usage-widget")),

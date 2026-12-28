@@ -428,6 +428,7 @@ pub(crate) struct PopupRoot {
     pub(super) capsule_origin: Point<Pixels>,
     pub(super) capsule_size: (f32, f32),
     pub(super) _subscriptions: Vec<Subscription>,
+    pub(super) agents: super::agents::Monitor,
     pub(super) _clock: Option<Task<()>>,
     /// Repaints once the scrollbar reveal expires so it can fade out.
     pub(super) scrollbar_timer: Option<Task<()>>,
@@ -592,6 +593,7 @@ impl PopupRoot {
             capsule_origin: Point::default(),
             capsule_size: (0.0, 0.0),
             _subscriptions: Vec::new(),
+            agents: Default::default(),
             _clock: Some(clock),
             scrollbar_timer: None,
         }
@@ -634,6 +636,7 @@ impl PopupRoot {
         self.forced_resets = Rc::new(self.state.current_forced_resets());
         self.provider_statuses = Rc::new(self.state.current_provider_statuses());
         self.ui = Rc::new(ui);
+        self.sync_agents(cx);
         if accent_changed {
             self.accent = crate::ui::theme::accent_ramp(self.ui.settings.accent_color);
         }
@@ -805,6 +808,7 @@ impl PopupRoot {
         match view {
             PopupView::Home => true,
             PopupView::Usage => self.ui.settings.usage_stats_enabled,
+            PopupView::Threads => self.ui.threads_available(),
             other => model::provider_tabs(&self.ui).contains(&other),
         }
     }
@@ -829,6 +833,13 @@ impl PopupRoot {
     fn sync_pager_with_settings(&mut self) {
         let order = model::provider_tabs(&self.ui);
         self.pager = reduce_pager(self.pager.clone(), PagerAction::SetProviderOrder(order));
+        if self
+            .pager
+            .pending
+            .is_some_and(|view| !self.view_available(view))
+        {
+            self.pager.pending = None;
+        }
         if !self.view_available(self.pager.current) {
             self.pager = reduce_pager(self.pager.clone(), PagerAction::Select(PopupView::Home));
             self.pager_started = Instant::now();
@@ -1165,6 +1176,7 @@ impl PopupRoot {
                 self.host.opened_once = true;
             }
         }
+        self.sync_agents(cx);
         crate::ui::popup::set_lifecycle(true, false);
         cx.notify();
     }
@@ -1266,6 +1278,7 @@ impl PopupRoot {
     fn finish_hide(&mut self, cx: &mut Context<Self>) {
         let reopen = std::mem::take(&mut self.host.reopen_after_hide);
         self.host.phase = Phase::Hidden;
+        self.agents = Default::default();
         #[cfg(windows)]
         if let Some(backdrop) = &mut self.host.backdrop {
             backdrop.hide();
@@ -3002,7 +3015,7 @@ impl PopupRoot {
         // already mark other errors. Usage reads local logs, so provider
         // errors don't apply to it.
         let (accounts, every_error) = match view {
-            PopupView::Usage => (Vec::new(), false),
+            PopupView::Usage | PopupView::Threads => (Vec::new(), false),
             PopupView::Home => (ui.settings.enabled_providers(), false),
             other => match self.page_provider(other) {
                 Some(provider) => (vec![provider], true),
@@ -3021,6 +3034,7 @@ impl PopupRoot {
         match view {
             PopupView::Home => body.extend(self.render_home(window, cx)),
             PopupView::Usage => body.push(self.render_usage_page(window, cx)),
+            PopupView::Threads => body.push(self.render_threads(cx)),
             other => body.extend(self.render_provider_page(other, window, cx)),
         }
         if !model::any_provider_enabled(&ui) {

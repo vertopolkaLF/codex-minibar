@@ -144,6 +144,7 @@ usage-activity = Nutzungsaktivität
 
 # src/ui/popup_window/ui/activity.rs
 waiting-for-cursor-s-usage-export-refresh-to-retry = Warten auf den Nutzungsexport von Cursor. Aktualisieren Sie, um es erneut zu versuchen.
+grok-build-waiting-for-export = Warten auf den Nutzungsexport von Grok Build. Aktualisieren Sie, um es erneut zu versuchen.
 
 # src/ui/popup_window/ui/activity.rs
 model-data-unavailable = Modelldaten nicht verfügbar
@@ -183,6 +184,9 @@ project = Projekt
 
 # src/usage/overview.rs
 unknown-project = Unbekanntes Projekt
+active-threads = Aktive Threads
+no-active-threads = Keine aktiven Threads
+checking-threads = Suche nach aktiven Threads…
 
 # src/ui/popup_window/ui/usage.rs
 no-project-usage = Keine Projektdaten in diesem Zeitraum
@@ -931,6 +935,11 @@ cards = Karten
 
 # src/ui/settings_window/customize.rs
 tabs = Tabs
+enable-active-threads = Aktive Threads verfolgen
+active-threads-description = Bei geöffnetem Popup die Aktivität der in der Nutzungsstatistik enthaltenen Anbieter anzeigen.
+show-active-threads-tab = In der unteren Leiste anzeigen
+active-threads-tab-description = Die Liste lässt sich auch über die Aktivitätsanzeige neben dem Anbieter öffnen.
+active-threads-disabled = Aktiviere zuerst die Thread-Verfolgung.
 
 # src/ui/settings_window/customize.rs
 usage-widget = Nutzungs-Widget
@@ -1623,6 +1632,7 @@ is-off-so-it-doesn-t-appear-in-the-minibar-or-tray-turn-it-on-to = { $v0 } ist d
 
 # src/ui/settings_window/providers/page.rs
 replace-chatgpt-logo-with-codex = Ersetzen Sie das ChatGPT-Logo durch Codex
+use-cursor-name = Cursor statt Grok Build anzeigen
 show-fable-inside-the-weekly-bar = Fable im Wochenbalken anzeigen
 draws-the-fable-only-limit-as-a-colored-segment-of-the-weekly-bar = Zeigt das Fable-Limit als farbigen Abschnitt des Wochenbalkens statt als eigene Karte.
 
@@ -1850,6 +1860,7 @@ claude-code-cli-folder = Ordner Claude Code CLI
 
 # src/ui/settings_window/providers.rs
 cursor-app-folder = Cursor App-Ordner
+grok-build-app-folder = Grok Build App-Ordner
 
 # src/ui/settings_window/providers.rs
 grok-cli-folder = Ordner Grok CLI
@@ -1874,6 +1885,7 @@ reads-your-existing-claude-code-login = Liest Ihr bestehendes Claude Code-Login.
 
 # src/ui/settings_window/providers.rs
 reads-the-signed-in-cursor-app-for-this-billing-cycle = Liest die angemeldete Cursor-App für diesen Abrechnungszyklus.
+grok-build-billing-description = Liest die angemeldete Grok Build-App für diesen Abrechnungszyklus.
 
 # src/ui/settings_window/providers.rs
 reads-zen-auth-and-local-opencode-history = Liest die Zen-Authentifizierung und den lokalen OpenCode-Verlauf.
@@ -1910,6 +1922,7 @@ claude-code-cli = Claude Code CLI
 
 # src/ui/settings_window/providers.rs
 cursor-app = Cursor-App
+grok-build-app = Grok Build-App
 
 # src/ui/settings_window/providers.rs
 antigravity-app = Antigravity-App
@@ -2680,6 +2693,7 @@ show-provider-incidents = Anbietervorfälle anzeigen
 
 # src/ui/settings_window/general.rs
 show-provider-incidents-description = Prüft alle 5 Minuten die öffentlichen Statusseiten von Codex, Claude und Cursor und zeigt laufende Vorfälle im Popup an
+show-provider-incidents-grok-build-description = Prüft alle 5 Minuten die öffentlichen Statusseiten von Codex, Claude und Grok Build und zeigt laufende Vorfälle im Popup an
 
 # src/ui/settings_window/general.rs
 notify-about-new-incidents = Über neue Vorfälle benachrichtigen

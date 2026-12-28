@@ -96,6 +96,7 @@ could-not-load-model-data-error = Não foi possível carregar os dados dos model
 usage-activity = Atividade de uso
 
 waiting-for-cursor-s-usage-export-refresh-to-retry = Aguardando a exportação de uso do Cursor. Atualize para tentar novamente.
+grok-build-waiting-for-export = Aguardando a exportação de uso do Grok Build. Atualize para tentar novamente.
 
 model-data-unavailable = Dados dos modelos indisponíveis
 
@@ -120,6 +121,9 @@ project = Projeto
 
 # src/usage/overview.rs
 unknown-project = Projeto desconhecido
+active-threads = Tópicos ativos
+no-active-threads = Nenhum tópico ativo
+checking-threads = Buscando tópicos ativos…
 
 # src/ui/popup_window/ui/usage.rs
 no-project-usage = Sem dados de projetos neste período
@@ -645,6 +649,11 @@ donut = Rosca
 cards = Cartões
 
 tabs = Abas
+enable-active-threads = Monitorar tópicos ativos
+active-threads-description = Enquanto o painel estiver aberto, mostre a atividade dos provedores incluídos nas estatísticas de uso.
+show-active-threads-tab = Mostrar na barra inferior
+active-threads-tab-description = Você também pode abrir a lista clicando no indicador de atividade do provedor.
+active-threads-disabled = Ative primeiro o monitoramento de tópicos.
 
 usage-widget = Widget de uso
 
@@ -1111,6 +1120,7 @@ no-providers-yet-add-one-to-start-reading-limits = Ainda não há provedores. Ad
 is-off-so-it-doesn-t-appear-in-the-minibar-or-tray-turn-it-on-to = { $v0 } está desativado e não aparece no minibar nem na bandeja. Ative para começar a ler o uso.
 
 replace-chatgpt-logo-with-codex = Substituir logo do ChatGPT pelo Codex
+use-cursor-name = Mostrar Cursor em vez de Grok Build
 show-fable-inside-the-weekly-bar = Mostrar Fable dentro da barra semanal
 draws-the-fable-only-limit-as-a-colored-segment-of-the-weekly-bar = Mostra o limite exclusivo do Fable como um segmento colorido da barra semanal em vez de um cartão separado.
 
@@ -1263,6 +1273,7 @@ codex-cli-folder = Pasta da CLI do Codex
 claude-code-cli-folder = Pasta da CLI do Claude Code
 
 cursor-app-folder = Pasta do aplicativo Cursor
+grok-build-app-folder = Pasta do aplicativo Grok Build
 
 grok-cli-folder = Pasta da CLI do Grok
 
@@ -1280,6 +1291,7 @@ reads-the-signed-in-codex-cli-or-desktop-app = Lê a CLI ou o aplicativo desktop
 reads-your-existing-claude-code-login = Lê seu login existente do Claude Code.
 
 reads-the-signed-in-cursor-app-for-this-billing-cycle = Lê o aplicativo Cursor conectado para este ciclo de cobrança.
+grok-build-billing-description = Lê o aplicativo Grok Build conectado para este ciclo de cobrança.
 
 reads-zen-auth-and-local-opencode-history = Lê a autenticação do Zen e o histórico local do OpenCode.
 
@@ -1305,6 +1317,7 @@ claude-desktop-app = Aplicativo desktop do Claude
 claude-code-cli = Claude Code CLI
 
 cursor-app = Aplicativo Cursor
+grok-build-app = Aplicativo Grok Build
 
 antigravity-app = Aplicativo Antigravity
 antigravity-profile-folder = Pasta do perfil do Antigravity
@@ -1781,6 +1794,7 @@ show-provider-incidents = Mostrar incidentes dos provedores
 
 # src/ui/settings_window/general.rs
 show-provider-incidents-description = Verifica as páginas de status públicas do Codex, Claude e Cursor a cada 5 minutos e mostra incidentes em andamento no pop-up
+show-provider-incidents-grok-build-description = Verifica as páginas de status públicas do Codex, Claude e Grok Build a cada 5 minutos e mostra incidentes em andamento no pop-up
 
 # src/ui/settings_window/general.rs
 notify-about-new-incidents = Notificar sobre novos incidentes

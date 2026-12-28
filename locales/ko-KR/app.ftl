@@ -144,6 +144,7 @@ usage-activity = 사용 활동
 
 # src/ui/popup_window/ui/activity.rs
 waiting-for-cursor-s-usage-export-refresh-to-retry = Cursor의 사용량 내보내기를 기다리는 중입니다. 다시 시도하려면 새로고침하세요.
+grok-build-waiting-for-export = Grok Build의 사용량 내보내기를 기다리는 중입니다. 다시 시도하려면 새로고침하세요.
 
 # src/ui/popup_window/ui/activity.rs
 model-data-unavailable = 모델 데이터를 사용할 수 없습니다.
@@ -183,6 +184,9 @@ project = 프로젝트
 
 # src/usage/overview.rs
 unknown-project = 알 수 없는 프로젝트
+active-threads = 실행 중인 스레드
+no-active-threads = 실행 중인 스레드가 없습니다
+checking-threads = 실행 중인 스레드 확인 중…
 
 # src/ui/popup_window/ui/usage.rs
 no-project-usage = 이 기간에는 프로젝트 데이터가 없습니다.
@@ -945,6 +949,11 @@ cards = 카드
 
 # src/ui/settings_window/customize.rs
 tabs = 탭
+enable-active-threads = 실행 중인 스레드 추적
+active-threads-description = 팝업이 열려 있는 동안 사용 통계에 포함된 제공업체의 활동을 표시합니다.
+show-active-threads-tab = 하단 표시줄에 표시
+active-threads-tab-description = 제공업체 옆의 활동 표시기를 클릭해도 목록이 열립니다.
+active-threads-disabled = 먼저 스레드 추적을 켜세요.
 
 # src/ui/settings_window/customize.rs
 usage-widget = 사용 위젯
@@ -1637,6 +1646,7 @@ is-off-so-it-doesn-t-appear-in-the-minibar-or-tray-turn-it-on-to = { $v0 }이 �
 
 # src/ui/settings_window/providers/page.rs
 replace-chatgpt-logo-with-codex = ChatGPT 로고를 Codex로 교체
+use-cursor-name = Grok Build 대신 Cursor로 표시
 show-fable-inside-the-weekly-bar = 주간 막대 안에 Fable 표시
 draws-the-fable-only-limit-as-a-colored-segment-of-the-weekly-bar = Fable 전용 한도를 별도 카드 대신 주간 막대의 색상 구간으로 표시합니다.
 
@@ -1864,6 +1874,7 @@ claude-code-cli-folder = Claude Code CLI 폴더
 
 # src/ui/settings_window/providers.rs
 cursor-app-folder = Cursor 앱 폴더
+grok-build-app-folder = Grok Build 앱 폴더
 
 # src/ui/settings_window/providers.rs
 grok-cli-folder = Grok CLI 폴더
@@ -1888,6 +1899,7 @@ reads-your-existing-claude-code-login = 기존 Claude Code 로그인을 읽습�
 
 # src/ui/settings_window/providers.rs
 reads-the-signed-in-cursor-app-for-this-billing-cycle = 이 청구 주기에 대해 로그인된 Cursor 앱을 읽습니다.
+grok-build-billing-description = 이 청구 주기에 대해 로그인된 Grok Build 앱을 읽습니다.
 
 # src/ui/settings_window/providers.rs
 reads-zen-auth-and-local-opencode-history = Zen 인증 및 로컬 OpenCode 기록을 읽습니다.
@@ -1924,6 +1936,7 @@ claude-code-cli = Claude Code CLI
 
 # src/ui/settings_window/providers.rs
 cursor-app = Cursor 앱
+grok-build-app = Grok Build 앱
 
 # src/ui/settings_window/providers.rs
 antigravity-app = Antigravity 앱
@@ -2658,6 +2671,7 @@ show-provider-incidents = 공급자 장애 표시
 
 # src/ui/settings_window/general.rs
 show-provider-incidents-description = 5분마다 Codex, Claude, Cursor의 공개 상태 페이지를 확인하고 진행 중인 장애를 팝업에 표시합니다
+show-provider-incidents-grok-build-description = 5분마다 Codex, Claude, Grok Build의 공개 상태 페이지를 확인하고 진행 중인 장애를 팝업에 표시합니다
 
 # src/ui/settings_window/general.rs
 notify-about-new-incidents = 새 장애 알림

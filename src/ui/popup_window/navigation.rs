@@ -12,7 +12,7 @@ use crate::{
     ui::popup,
 };
 
-/// The popup either shows the Home feed, the Usage page, one provider
+/// The popup either shows the Home feed, Usage, active threads, one provider
 /// instance, or one driver whose instances share a grouped tab.
 ///
 /// This intentionally stays ephemeral: it is a view choice for the currently
@@ -22,6 +22,7 @@ pub(crate) enum PopupView {
     #[default]
     Home,
     Usage,
+    Threads,
     /// One provider instance.
     Provider(ProviderId),
     /// Every enabled instance of one driver behind a single grouped tab.
@@ -56,6 +57,7 @@ impl PopupView {
         match self {
             Self::Home => "home".into(),
             Self::Usage => "usage".into(),
+            Self::Threads => "threads".into(),
             Self::Provider(provider) => format!("provider:{}", provider.id()),
             Self::Accounts(id) => format!("accounts:{}", id.id()),
             Self::Group(kind) => format!("group:{}", kind.id()),
@@ -66,6 +68,7 @@ impl PopupView {
         match self {
             Self::Home => 0,
             Self::Usage => 1,
+            Self::Threads => 2,
             other => {
                 let position = tab_order
                     .iter()
@@ -77,7 +80,7 @@ impl PopupView {
                         })
                     })
                     .unwrap_or(0);
-                2 + position as i32
+                3 + position as i32
             }
         }
     }

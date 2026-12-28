@@ -144,6 +144,7 @@ usage-activity = Kullanım etkinliği
 
 # src/ui/popup_window/ui/activity.rs
 waiting-for-cursor-s-usage-export-refresh-to-retry = Cursor kullanım dışa aktarımı bekleniyor. Tekrar denemek için yenileyin.
+grok-build-waiting-for-export = Grok Build kullanım dışa aktarımı bekleniyor. Tekrar denemek için yenileyin.
 
 # src/ui/popup_window/ui/activity.rs
 model-data-unavailable = Model verileri kullanılamıyor
@@ -183,6 +184,9 @@ project = Proje
 
 # src/usage/overview.rs
 unknown-project = Bilinmeyen proje
+active-threads = Etkin sohbetler
+no-active-threads = Etkin sohbet yok
+checking-threads = Etkin sohbetler aranıyor…
 
 # src/ui/popup_window/ui/usage.rs
 no-project-usage = Bu dönemde proje verisi yok
@@ -945,6 +949,11 @@ cards = Kartlar
 
 # src/ui/settings_window/customize.rs
 tabs = Sekmeler
+enable-active-threads = Etkin sohbetleri izle
+active-threads-description = Açılır panel açıkken kullanım istatistiklerine dahil edilen sağlayıcıların etkinliğini göster.
+show-active-threads-tab = Alt çubukta göster
+active-threads-tab-description = Listeyi sağlayıcının yanındaki etkinlik göstergesine tıklayarak da açabilirsiniz.
+active-threads-disabled = Önce sohbet izlemeyi açın.
 
 # src/ui/settings_window/customize.rs
 usage-widget = Kullanım Aracı
@@ -1637,6 +1646,7 @@ is-off-so-it-doesn-t-appear-in-the-minibar-or-tray-turn-it-on-to = { $v0 } kapal
 
 # src/ui/settings_window/providers/page.rs
 replace-chatgpt-logo-with-codex = ChatGPT logosunu Codex ile değiştir
+use-cursor-name = Grok Build yerine Cursor göster
 show-fable-inside-the-weekly-bar = Fable'ı haftalık çubuğun içinde göster
 draws-the-fable-only-limit-as-a-colored-segment-of-the-weekly-bar = Yalnızca Fable sınırını ayrı bir kart yerine haftalık çubuğun renkli bir bölümü olarak gösterir.
 
@@ -1864,6 +1874,7 @@ claude-code-cli-folder = Claude Code CLI klasörü
 
 # src/ui/settings_window/providers.rs
 cursor-app-folder = Cursor uygulama klasörü
+grok-build-app-folder = Grok Build uygulama klasörü
 
 # src/ui/settings_window/providers.rs
 grok-cli-folder = Grok CLI klasörü
@@ -1888,6 +1899,7 @@ reads-your-existing-claude-code-login = Mevcut Claude Code oturumunuzu okur.
 
 # src/ui/settings_window/providers.rs
 reads-the-signed-in-cursor-app-for-this-billing-cycle = Bu faturalama dönemi için oturum açılmış Cursor uygulamasını okur.
+grok-build-billing-description = Bu faturalama dönemi için oturum açılmış Grok Build uygulamasını okur.
 
 # src/ui/settings_window/providers.rs
 reads-zen-auth-and-local-opencode-history = Zen kimlik doğrulamasını ve yerel OpenCode geçmişini okur.
@@ -1924,6 +1936,7 @@ claude-code-cli = Claude Code CLI
 
 # src/ui/settings_window/providers.rs
 cursor-app = Cursor uygulaması
+grok-build-app = Grok Build uygulaması
 
 # src/ui/settings_window/providers.rs
 antigravity-app = Antigravity uygulaması
@@ -2658,6 +2671,7 @@ show-provider-incidents = Sağlayıcı olaylarını göster
 
 # src/ui/settings_window/general.rs
 show-provider-incidents-description = Codex, Claude ve Cursor'ın herkese açık durum sayfalarını her 5 dakikada denetler ve devam eden olayları açılır panelde gösterir
+show-provider-incidents-grok-build-description = Codex, Claude ve Grok Build'ın herkese açık durum sayfalarını her 5 dakikada denetler ve devam eden olayları açılır panelde gösterir
 
 # src/ui/settings_window/general.rs
 notify-about-new-incidents = Yeni olayları bildir

@@ -224,6 +224,18 @@ impl PopupRoot {
                 selected: current == PopupView::Usage,
             });
         }
+        if ui.show_threads_tab() {
+            tabs.push(TabSpec {
+                id: "threads".into(),
+                icon: "fluent-threads",
+                driver: None,
+                badge: None,
+                tip: crate::i18n::tr("active-threads").into(),
+                view: PopupView::Threads,
+                has_error: false,
+                selected: current == PopupView::Threads,
+            });
+        }
         if !self.show_provider_tabs() {
             return tabs;
         }
@@ -278,7 +290,7 @@ impl PopupRoot {
                         .any(|member| ui.has_provider_error(member)),
                     selected: current == view,
                 },
-                PopupView::Home | PopupView::Usage => continue,
+                PopupView::Home | PopupView::Usage | PopupView::Threads => continue,
             };
             tabs.push(spec);
         }

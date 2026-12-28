@@ -109,7 +109,7 @@ impl ProviderId {
     pub fn display_name(self) -> String {
         labels()
             .get(self.id)
-            .map(|label| label.name.clone())
+            .map(|label| self.kind.instance_label(&label.name).to_owned())
             .unwrap_or_else(|| self.kind.display_name().to_owned())
     }
 
@@ -562,12 +562,7 @@ impl ProviderInstance {
     }
 
     pub fn display_name(&self) -> String {
-        let name = self.name.trim();
-        if name.is_empty() {
-            self.driver.display_name().into()
-        } else {
-            name.into()
-        }
+        self.driver.instance_label(self.name.trim()).to_owned()
     }
 
     pub fn badge(&self) -> Badge {
