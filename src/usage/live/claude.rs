@@ -24,22 +24,18 @@ impl Reader {
         {
             let mut paths = BTreeSet::new();
             for root in claude_projects_roots(source.home.as_deref()) {
-                #[cfg(windows)]
-                if !notify::plain_metadata(&root).is_some_and(|meta| meta.is_dir()) {
-                    continue;
-                }
                 if let Ok(path) = root.canonicalize()
                     && roots.insert(path.clone())
                 {
                     #[cfg(windows)]
-                    self.discover(&path, now, &mut paths);
+                    self.discover(&root, &path, now, &mut paths);
                     #[cfg(not(windows))]
                     discover(&path, now, &mut paths);
                 }
             }
             for path in paths {
                 #[cfg(windows)]
-                let Some(meta) = notify::plain_metadata(&path) else {
+                let Ok(meta) = path.symlink_metadata() else {
                     continue;
                 };
                 #[cfg(not(windows))]

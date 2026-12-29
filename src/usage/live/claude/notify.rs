@@ -16,11 +16,10 @@ use windows_sys::Win32::{
 
 type DirectoryId = (u32, u32, u32);
 
-// Check the projects directory before canonicalization and cached leaves before
-// opening them. A scan must not walk through a newly substituted link.
-pub(super) fn plain_metadata(path: &Path) -> Option<fs::Metadata> {
-    let meta = path.symlink_metadata().ok()?;
-    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0).then_some(meta)
+fn plain_directory(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| {
+        meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    })
 }
 
 pub(super) struct Watch {
@@ -32,8 +31,20 @@ pub(super) struct Watch {
 }
 
 impl Reader {
-    pub(super) fn discover(&mut self, root: &Path, now: SystemTime, paths: &mut BTreeSet<PathBuf>) {
+    pub(super) fn discover(
+        &mut self,
+        configured: &Path,
+        root: &Path,
+        now: SystemTime,
+        paths: &mut BTreeSet<PathBuf>,
+    ) {
         let previous = self.watches.remove(root);
+        // An explicitly linked projects root may be retargeted. Walk its
+        // canonical target on every tick, just as before notifications.
+        if !plain_directory(configured) {
+            discover(root, now, paths);
+            return;
+        }
         // A subtree notification does not cover renaming the root itself.
         let Some((dir, id)) = directory(root) else {
             collect(root, now, paths);
@@ -77,7 +88,7 @@ impl Reader {
         let complete = collect(root, now, &mut watch.paths);
         if directory(root).is_none_or(|(_, current)| current != id) {
             self.files.retain(|path, _| !path.starts_with(root));
-            if plain_metadata(root).is_some_and(|meta| meta.is_dir()) {
+            if plain_directory(root) {
                 collect(root, now, paths);
             }
         } else if complete {
@@ -387,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn links_do_not_import_sessions_or_leave_a_cached_tree() {
+    fn nested_links_do_not_import_sessions_or_leave_a_cached_tree() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("projects");
         let external = tmp.path().join("external");
@@ -405,9 +416,40 @@ mod tests {
         start(&root.join("inside.jsonl"), "inside");
         expect_ids(&mut reader, &sources, &["inside"]);
         assert!(reader.watches.is_empty());
-        fs::remove_dir(root.join("linked")).unwrap();
-        fs::rename(&root, tmp.path().join("old")).unwrap();
-        std::os::windows::fs::symlink_dir(&external, &root).unwrap();
-        expect_ids(&mut reader, &sources, &[]);
+    }
+
+    #[test]
+    fn linked_projects_root_tracks_its_target_without_a_watch() {
+        use std::os::windows::fs::symlink_dir;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("projects");
+        let shared = tmp.path().join("shared/projects");
+        fs::create_dir_all(&shared).unwrap();
+        start(&shared.join("s.jsonl"), "shared");
+        if let Err(err) = symlink_dir(&shared, &root) {
+            assert_eq!(err.raw_os_error(), Some(1314));
+            return;
+        }
+        let mut reader = Reader::default();
+        // The same canonical path may previously have been watched directly.
+        expect_ids(
+            &mut reader,
+            &[source(&tmp.path().join("shared"))],
+            &["shared"],
+        );
+        let sources = [source(tmp.path())];
+        expect_ids(&mut reader, &sources, &["shared"]);
+        assert!(reader.watches.is_empty());
+        symlink_dir(&shared, shared.join("cycle")).unwrap();
+        start(&shared.join("t.jsonl"), "new");
+        expect_ids(&mut reader, &sources, &["shared", "new"]);
+        fs::remove_dir(&root).unwrap();
+        let other = tmp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        start(&other.join("s.jsonl"), "other");
+        symlink_dir(other, root).unwrap();
+        expect_ids(&mut reader, &sources, &["other"]);
+        assert!(reader.watches.is_empty());
     }
 }
