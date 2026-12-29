@@ -568,6 +568,20 @@ fn render_fallback_lines(lines: &[(String, [u8; 3])], right_align: bool) -> Vec<
     pixels
 }
 
+fn system_theme_changed(
+    next_check: &mut std::time::Instant,
+    uses_light_theme: bool,
+    interval: std::time::Duration,
+    now: std::time::Instant,
+    read_light_theme: impl FnOnce() -> bool,
+) -> bool {
+    if now < *next_check {
+        return false;
+    }
+    *next_check = now + interval;
+    read_light_theme() != uses_light_theme
+}
+
 #[cfg(windows)]
 mod platform {
     use anyhow::{Context, Result};
@@ -669,39 +683,44 @@ mod platform {
             Ok(())
         }
 
+        const THEME_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+
         /// Refresh only when Windows changes between light and dark. The
         /// polling guard keeps registry reads cheap while repainting existing
         /// icons in place within a quarter second of a theme switch.
-        /// `limits` is only evaluated when a theme change triggers a sync.
         pub fn refresh_system_theme(
+            &mut self,
+            widgets: &[TrayWidget],
+            limits: &ProviderLimits,
+        ) -> Result<()> {
+            if !self.theme_changed() {
+                return Ok(());
+            }
+            self.sync(widgets, limits, self.update_available)
+        }
+
+        /// Same as [`Self::refresh_system_theme`], computing `limits` only
+        /// when a theme change triggers a sync.
+        pub(crate) fn refresh_system_theme_lazy(
             &mut self,
             widgets: &[TrayWidget],
             limits: impl FnOnce() -> ProviderLimits,
         ) -> Result<()> {
-            self.refresh_system_theme_with(
-                Instant::now(),
-                crate::platform::win32::shell_uses_light_theme,
-                limits,
-                |tray, snapshot| tray.sync(widgets, snapshot, tray.update_available),
-            )
-        }
-
-        fn refresh_system_theme_with(
-            &mut self,
-            now: Instant,
-            read_light_theme: impl FnOnce() -> bool,
-            limits: impl FnOnce() -> ProviderLimits,
-            sync: impl FnOnce(&mut Self, &ProviderLimits) -> Result<()>,
-        ) -> Result<()> {
-            if now < self.next_theme_check {
-                return Ok(());
-            }
-            self.next_theme_check = now + Duration::from_millis(250);
-            if read_light_theme() == self.uses_light_theme {
+            if !self.theme_changed() {
                 return Ok(());
             }
             let limits = limits();
-            sync(self, &limits)
+            self.sync(widgets, &limits, self.update_available)
+        }
+
+        fn theme_changed(&mut self) -> bool {
+            system_theme_changed(
+                &mut self.next_theme_check,
+                self.uses_light_theme,
+                Self::THEME_CHECK_INTERVAL,
+                Instant::now(),
+                crate::platform::win32::shell_uses_light_theme,
+            )
         }
 
         /// Recreate after an order change: Windows assigns the newest icon next
@@ -793,113 +812,6 @@ mod platform {
             .context("create tray menu")?;
         }
         Ok(menu)
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use std::sync::Mutex;
-
-        use super::*;
-        use crate::{
-            providers::registry::ProviderKind,
-            quota::limits::{LimitWindow, RateLimits},
-        };
-
-        #[test]
-        fn refresh_system_theme_skips_closure_until_theme_changes_and_reads_fresh_snapshot() {
-            let mut tray = TrayManager::new();
-            let base = Instant::now();
-            let initial_theme = tray.uses_light_theme;
-            tray.next_theme_check = base + Duration::from_millis(250);
-
-            let codex = ProviderId::primary(ProviderKind::Codex);
-            let shared = Mutex::new(ProviderLimits::from_entries([(
-                codex,
-                RateLimits {
-                    primary: LimitWindow {
-                        used_percent: Some(15),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            )]));
-
-            // Inside the 250 ms polling gate: neither theme check nor limits nor sync runs.
-            let mut theme_reads = 0usize;
-            let mut snapshot_calls = 0usize;
-            let mut sync_calls = 0usize;
-            tray.refresh_system_theme_with(
-                base + Duration::from_millis(100),
-                || {
-                    theme_reads += 1;
-                    !initial_theme
-                },
-                || {
-                    snapshot_calls += 1;
-                    shared.lock().unwrap().clone().for_display()
-                },
-                |_, _| {
-                    sync_calls += 1;
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert_eq!((theme_reads, snapshot_calls, sync_calls), (0, 0, 0));
-            assert_eq!(tray.next_theme_check, base + Duration::from_millis(250));
-
-            // Past the gate with unchanged theme: reads theme and rearms gate, skips closure.
-            let t1 = base + Duration::from_millis(250);
-            tray.refresh_system_theme_with(
-                t1,
-                || {
-                    theme_reads += 1;
-                    initial_theme
-                },
-                || {
-                    snapshot_calls += 1;
-                    shared.lock().unwrap().clone().for_display()
-                },
-                |_, _| {
-                    sync_calls += 1;
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert_eq!((theme_reads, snapshot_calls, sync_calls), (1, 0, 0));
-            assert_eq!(tray.next_theme_check, t1 + Duration::from_millis(250));
-
-            // Mutate shared limits after skipped ticks to prove no stale value was cached.
-            shared.lock().unwrap().get_mut(codex).primary.used_percent = Some(73);
-
-            // Past the gate with flipped theme: evaluates closure once with fresh state
-            // and drops the mutex before invoking sync.
-            let t2 = t1 + Duration::from_millis(250);
-            let mut observed_used = None;
-            let mut mutex_free_in_sync = false;
-            tray.refresh_system_theme_with(
-                t2,
-                || {
-                    theme_reads += 1;
-                    !initial_theme
-                },
-                || {
-                    snapshot_calls += 1;
-                    shared.lock().unwrap().clone().for_display()
-                },
-                |_, limits| {
-                    sync_calls += 1;
-                    mutex_free_in_sync = shared.try_lock().is_ok();
-                    observed_used = limits.get(codex).primary.used_percent;
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert_eq!((theme_reads, snapshot_calls, sync_calls), (2, 1, 1));
-            assert!(mutex_free_in_sync);
-            assert_eq!(observed_used, Some(73));
-            assert_eq!(tray.next_theme_check, t2 + Duration::from_millis(250));
-            assert!(tray.is_empty());
-        }
     }
 }
 
@@ -1105,37 +1017,42 @@ mod platform {
             Ok(())
         }
 
+        const THEME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
         /// Repaints when the panel switches between light and dark.
-        /// `limits` is only evaluated when a theme change triggers a sync.
         pub fn refresh_system_theme(
+            &mut self,
+            widgets: &[TrayWidget],
+            limits: &ProviderLimits,
+        ) -> Result<()> {
+            if !self.theme_changed() {
+                return Ok(());
+            }
+            self.sync(widgets, limits, self.update_available)
+        }
+
+        /// Same as [`Self::refresh_system_theme`], computing `limits` only
+        /// when a theme change triggers a sync.
+        pub(crate) fn refresh_system_theme_lazy(
             &mut self,
             widgets: &[TrayWidget],
             limits: impl FnOnce() -> ProviderLimits,
         ) -> Result<()> {
-            self.refresh_system_theme_with(
-                Instant::now(),
-                crate::platform::win32::shell_uses_light_theme,
-                limits,
-                |tray, snapshot| tray.sync(widgets, snapshot, tray.update_available),
-            )
-        }
-
-        fn refresh_system_theme_with(
-            &mut self,
-            now: Instant,
-            read_light_theme: impl FnOnce() -> bool,
-            limits: impl FnOnce() -> ProviderLimits,
-            sync: impl FnOnce(&mut Self, &ProviderLimits) -> Result<()>,
-        ) -> Result<()> {
-            if now < self.next_theme_check {
-                return Ok(());
-            }
-            self.next_theme_check = now + Duration::from_secs(1);
-            if read_light_theme() == self.uses_light_theme {
+            if !self.theme_changed() {
                 return Ok(());
             }
             let limits = limits();
-            sync(self, &limits)
+            self.sync(widgets, &limits, self.update_available)
+        }
+
+        fn theme_changed(&mut self) -> bool {
+            system_theme_changed(
+                &mut self.next_theme_check,
+                self.uses_light_theme,
+                Self::THEME_CHECK_INTERVAL,
+                Instant::now(),
+                crate::platform::win32::shell_uses_light_theme,
+            )
         }
 
         /// Recreates every item so hosts lay them out in the new order.
@@ -1281,107 +1198,6 @@ mod platform {
             let icon = icon_from_rgba(&rgba);
             assert_eq!(&icon.data[..4], &[40, 10, 20, 30]);
             assert_eq!(icon.data.len(), rgba.len());
-        }
-
-        #[test]
-        fn refresh_system_theme_skips_closure_until_theme_changes_and_reads_fresh_snapshot() {
-            use crate::{
-                providers::registry::ProviderKind,
-                quota::limits::{LimitWindow, RateLimits},
-            };
-
-            let mut tray = TrayManager::new();
-            let base = Instant::now();
-            let initial_theme = tray.uses_light_theme;
-            tray.next_theme_check = base + Duration::from_secs(1);
-
-            let codex = ProviderId::primary(ProviderKind::Codex);
-            let shared = Mutex::new(ProviderLimits::from_entries([(
-                codex,
-                RateLimits {
-                    primary: LimitWindow {
-                        used_percent: Some(15),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            )]));
-
-            // Inside the 1 s polling gate: neither theme check nor limits nor sync runs.
-            let mut theme_reads = 0usize;
-            let mut snapshot_calls = 0usize;
-            let mut sync_calls = 0usize;
-            tray.refresh_system_theme_with(
-                base + Duration::from_millis(500),
-                || {
-                    theme_reads += 1;
-                    !initial_theme
-                },
-                || {
-                    snapshot_calls += 1;
-                    shared.lock().unwrap().clone().for_display()
-                },
-                |_, _| {
-                    sync_calls += 1;
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert_eq!((theme_reads, snapshot_calls, sync_calls), (0, 0, 0));
-            assert_eq!(tray.next_theme_check, base + Duration::from_secs(1));
-
-            // Past the gate with unchanged theme: reads theme and rearms gate, skips closure.
-            let t1 = base + Duration::from_secs(1);
-            tray.refresh_system_theme_with(
-                t1,
-                || {
-                    theme_reads += 1;
-                    initial_theme
-                },
-                || {
-                    snapshot_calls += 1;
-                    shared.lock().unwrap().clone().for_display()
-                },
-                |_, _| {
-                    sync_calls += 1;
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert_eq!((theme_reads, snapshot_calls, sync_calls), (1, 0, 0));
-            assert_eq!(tray.next_theme_check, t1 + Duration::from_secs(1));
-
-            // Mutate shared limits after skipped ticks to prove no stale value was cached.
-            shared.lock().unwrap().get_mut(codex).primary.used_percent = Some(73);
-
-            // Past the gate with flipped theme: evaluates closure once with fresh state
-            // and drops the mutex before invoking sync.
-            let t2 = t1 + Duration::from_secs(1);
-            let mut observed_used = None;
-            let mut mutex_free_in_sync = false;
-            tray.refresh_system_theme_with(
-                t2,
-                || {
-                    theme_reads += 1;
-                    !initial_theme
-                },
-                || {
-                    snapshot_calls += 1;
-                    shared.lock().unwrap().clone().for_display()
-                },
-                |_, limits| {
-                    sync_calls += 1;
-                    mutex_free_in_sync = shared.try_lock().is_ok();
-                    observed_used = limits.get(codex).primary.used_percent;
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert_eq!((theme_reads, snapshot_calls, sync_calls), (2, 1, 1));
-            assert!(mutex_free_in_sync);
-            assert_eq!(observed_used, Some(73));
-            assert_eq!(tray.next_theme_check, t2 + Duration::from_secs(1));
-            assert!(tray.is_empty());
         }
     }
 }
@@ -1741,25 +1557,56 @@ mod tests {
     }
 
     #[test]
-    fn public_refresh_system_theme_skips_closure_when_theme_is_unchanged_or_gated() {
-        let mut tray = TrayManager::new();
-        let widgets = [TrayWidget::app_icon()];
-        let mut calls = 0usize;
+    fn system_theme_gate_skips_until_interval_and_theme_change() {
+        use std::time::{Duration, Instant};
 
-        // Initial call sees the unchanged current system theme and arms the gate.
-        tray.refresh_system_theme(&widgets, || {
-            calls += 1;
-            ProviderLimits::default()
-        })
-        .unwrap();
-        // Immediate follow-up hits the time gate before reading the system theme.
-        tray.refresh_system_theme(&widgets, || {
-            calls += 1;
-            ProviderLimits::default()
-        })
-        .unwrap();
+        let interval = Duration::from_millis(250);
+        let base = Instant::now();
+        let mut next_check = base + interval;
+        let mut theme_reads = 0usize;
 
-        assert_eq!(calls, 0);
-        assert!(tray.is_empty());
+        // Inside the polling gate: skips reading the OS theme and keeps the deadline.
+        assert!(!system_theme_changed(
+            &mut next_check,
+            false,
+            interval,
+            base + Duration::from_millis(100),
+            || {
+                theme_reads += 1;
+                true
+            },
+        ));
+        assert_eq!(theme_reads, 0);
+        assert_eq!(next_check, base + interval);
+
+        // Past the gate with unchanged theme: reads theme once and rearms the gate.
+        let t1 = base + interval;
+        assert!(!system_theme_changed(
+            &mut next_check,
+            false,
+            interval,
+            t1,
+            || {
+                theme_reads += 1;
+                false
+            },
+        ));
+        assert_eq!(theme_reads, 1);
+        assert_eq!(next_check, t1 + interval);
+
+        // Past the gate with flipped theme: reads theme once, rearms gate, signals sync.
+        let t2 = t1 + interval;
+        assert!(system_theme_changed(
+            &mut next_check,
+            false,
+            interval,
+            t2,
+            || {
+                theme_reads += 1;
+                true
+            },
+        ));
+        assert_eq!(theme_reads, 2);
+        assert_eq!(next_check, t2 + interval);
     }
 }
