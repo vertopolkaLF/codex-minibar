@@ -147,6 +147,7 @@ impl Scanner {
                 }
             }
         }
+        Self::prune_cached_prefixes(&mut self.names, &snapshot, MAX_TOTAL_CACHED_INDEX_BYTES);
         self.files = found;
         self.claude.scan(sources, now, &mut snapshot);
         if let Some(source) = sources
@@ -175,12 +176,35 @@ impl Scanner {
         }
         snapshot
     }
+
+    fn prune_cached_prefixes(
+        indexes: &mut BTreeMap<ProviderId, ThreadIndex>,
+        active_codex: &Snapshot,
+        max_total_bytes: usize,
+    ) {
+        let mut retained = 0usize;
+        for (id, index) in indexes.iter_mut() {
+            if !active_codex.contains_key(id) {
+                index.cached_prefix = None;
+                continue;
+            }
+            if let Some(prefix) = index.cached_prefix.as_ref() {
+                if retained.saturating_add(prefix.len()) <= max_total_bytes {
+                    retained += prefix.len();
+                } else {
+                    index.cached_prefix = None;
+                }
+            }
+        }
+    }
 }
 
 /// Maximum `session_index.jsonl` size cached for exact-prefix incremental refreshes.
 /// Covers thousands of Codex thread renames while bounding steady-state memory per
 /// active Codex home; larger files fall back to streaming without keeping a buffer.
 const MAX_CACHED_INDEX_BYTES: usize = 1024 * 1024;
+/// Aggregate cap on retained `cached_prefix` bytes across concurrently active Codex profiles.
+const MAX_TOTAL_CACHED_INDEX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Codex appends renames here. Use only explicit names and subagent nicknames.
 /// In particular the SQLite "title" column can contain the entire first prompt.
@@ -1046,6 +1070,191 @@ mod tests {
             Some("Final real cap rename")
         );
         assert!(index.cached_prefix.is_none());
+    }
+
+    #[test]
+    fn scanner_releases_cached_prefix_when_inactive_and_reparses_on_append() {
+        let (temp, path, sources) = setup();
+        let mut scanner = Scanner::default();
+        let header = json!({"timestamp": Utc::now(), "type": "session_meta",
+            "payload": {"id": "thread-1", "cwd": "app"}});
+        fs::write(&path, format!("{header}\n{}", event("task_started", "t1"))).unwrap();
+
+        let index_path = temp.path().join("session_index.jsonl");
+        let initial = format!("{}\n", json!({"id": "thread-1", "thread_name": "Initial"}));
+        fs::write(&index_path, &initial).unwrap();
+
+        let first = scanner.scan(&sources);
+        assert_eq!(first[&MAIN][0].title.as_deref(), Some("Initial"));
+        let saved_stamp = scanner.names[&MAIN].stamp;
+        assert!(saved_stamp.is_some());
+        assert_eq!(
+            scanner.names[&MAIN].cached_prefix.as_deref(),
+            Some(initial.as_bytes())
+        );
+
+        // Ending the turn makes this profile inactive: cached_prefix is dropped while
+        // names and stamp stay intact.
+        let mut rollout = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(rollout, "{}", event("task_complete", "t1")).unwrap();
+        drop(rollout);
+        assert!(scanner.scan(&sources).is_empty());
+        assert!(scanner.names[&MAIN].cached_prefix.is_none());
+        assert_eq!(scanner.names[&MAIN].stamp, saved_stamp);
+        assert_eq!(
+            scanner.names[&MAIN]
+                .names
+                .get("thread-1")
+                .map(String::as_str),
+            Some("Initial")
+        );
+
+        // Appending a rename while evicted must cleanly reparse when active again.
+        let mut index_file = fs::OpenOptions::new()
+            .append(true)
+            .open(&index_path)
+            .unwrap();
+        writeln!(
+            index_file,
+            "{}",
+            json!({"id": "thread-1", "thread_name": "AfterEviction"})
+        )
+        .unwrap();
+        drop(index_file);
+
+        let mut rollout = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(rollout, "{}", event("task_started", "t2")).unwrap();
+        drop(rollout);
+
+        let resumed = scanner.scan(&sources);
+        assert_eq!(resumed[&MAIN][0].title.as_deref(), Some("AfterEviction"));
+        assert!(scanner.names[&MAIN].cached_prefix.is_some());
+
+        // Missing sessions directory also releases cached_prefix without wiping names/stamp.
+        let stamp_before_missing = scanner.names[&MAIN].stamp;
+        fs::remove_dir_all(temp.path().join("sessions")).unwrap();
+        assert!(scanner.scan(&sources).is_empty());
+        assert!(scanner.names[&MAIN].cached_prefix.is_none());
+        assert_eq!(scanner.names[&MAIN].stamp, stamp_before_missing);
+        assert_eq!(
+            scanner.names[&MAIN]
+                .names
+                .get("thread-1")
+                .map(String::as_str),
+            Some("AfterEviction")
+        );
+    }
+
+    #[test]
+    fn scanner_caps_total_cached_prefixes_across_many_active_profiles() {
+        let temp = tempfile::tempdir().unwrap();
+        let ids = [
+            ProviderId::primary(ProviderKind::Codex),
+            ProviderId::new(ProviderKind::Codex, "codex-a"),
+            ProviderId::new(ProviderKind::Codex, "codex-b"),
+            ProviderId::new(ProviderKind::Codex, "codex-c"),
+        ];
+        let mut indexes = BTreeMap::new();
+        let mut active = Snapshot::new();
+        let mut paths = Vec::new();
+        let mut line_len = 0usize;
+
+        for (i, id) in ids.iter().enumerate() {
+            let p = temp.path().join(format!("index-{i}.jsonl"));
+            let content = format!(
+                "{}\n",
+                json!({"id": format!("thread-{i}"), "thread_name": format!("Profile {i} title")})
+            );
+            line_len = content.len();
+            fs::write(&p, &content).unwrap();
+            let mut idx = ThreadIndex::default();
+            idx.refresh(&p);
+            assert!(idx.cached_prefix.is_some());
+            indexes.insert(*id, idx);
+            active.insert(*id, Vec::new());
+            paths.push(p);
+        }
+
+        // Allow only two profiles' prefixes in deterministic ProviderId order.
+        let cap = line_len * 2;
+        Scanner::prune_cached_prefixes(&mut indexes, &active, cap);
+        let retained_bytes: usize = indexes
+            .values()
+            .filter_map(|idx| idx.cached_prefix.as_ref().map(Vec::len))
+            .sum();
+        assert!(retained_bytes <= cap);
+        assert!(indexes[&ids[0]].cached_prefix.is_some());
+        assert!(indexes[&ids[1]].cached_prefix.is_some());
+        assert!(indexes[&ids[2]].cached_prefix.is_none());
+        assert!(indexes[&ids[3]].cached_prefix.is_none());
+        // Evicted profiles keep their parsed names and stamps intact.
+        for (i, id) in ids.iter().enumerate() {
+            assert!(indexes[id].stamp.is_some());
+            assert_eq!(
+                indexes[id]
+                    .names
+                    .get(&format!("thread-{i}"))
+                    .map(String::as_str),
+                Some(format!("Profile {i} title").as_str())
+            );
+        }
+
+        // Appending to an evicted profile still reparses accurately.
+        let mut evicted_file = fs::OpenOptions::new().append(true).open(&paths[2]).unwrap();
+        writeln!(
+            evicted_file,
+            "{}",
+            json!({"id": "thread-2", "thread_name": "Renamed after cap eviction"})
+        )
+        .unwrap();
+        drop(evicted_file);
+        indexes.get_mut(&ids[2]).unwrap().refresh(&paths[2]);
+        assert_eq!(
+            indexes[&ids[2]].names.get("thread-2").map(String::as_str),
+            Some("Renamed after cap eviction")
+        );
+
+        // Removing a profile from active_codex drops its cached_prefix while keeping others.
+        let (home_a, path_a, [src_a]) = setup();
+        let (home_b, path_b, _) = setup();
+        let id_b = ProviderId::new(ProviderKind::Codex, "codex-second");
+        let src_b = Source {
+            provider: id_b,
+            home: Some(home_b.path().to_path_buf()),
+            plan: Some("pro".into()),
+            excluded_profiles: BTreeSet::new(),
+        };
+        let header = json!({"timestamp": Utc::now(), "type": "session_meta",
+            "payload": {"id": "t-live", "cwd": "app"}});
+        fs::write(&path_a, format!("{header}\n{}", event("task_started", "a"))).unwrap();
+        fs::write(&path_b, format!("{header}\n{}", event("task_started", "b"))).unwrap();
+        fs::write(
+            home_a.path().join("session_index.jsonl"),
+            format!("{}\n", json!({"id": "t-live", "thread_name": "Alpha"})),
+        )
+        .unwrap();
+        fs::write(
+            home_b.path().join("session_index.jsonl"),
+            format!("{}\n", json!({"id": "t-live", "thread_name": "Beta"})),
+        )
+        .unwrap();
+
+        let mut scanner = Scanner::default();
+        let both = scanner.scan(&[src_a.clone(), src_b]);
+        assert_eq!(both[&MAIN][0].title.as_deref(), Some("Alpha"));
+        assert_eq!(both[&id_b][0].title.as_deref(), Some("Beta"));
+        assert!(scanner.names[&MAIN].cached_prefix.is_some());
+        assert!(scanner.names[&id_b].cached_prefix.is_some());
+
+        // Removing the second profile drops its cached_prefix immediately.
+        let only_first = scanner.scan(&[src_a]);
+        assert_eq!(only_first[&MAIN][0].title.as_deref(), Some("Alpha"));
+        assert!(scanner.names[&MAIN].cached_prefix.is_some());
+        assert!(scanner.names[&id_b].cached_prefix.is_none());
+        assert_eq!(
+            scanner.names[&id_b].names.get("t-live").map(String::as_str),
+            Some("Beta")
+        );
     }
 
     #[test]
