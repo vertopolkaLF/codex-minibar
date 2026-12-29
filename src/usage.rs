@@ -1299,12 +1299,11 @@ pub(crate) fn claude_rollup(cache: &ClaudeUsageCache) -> Rollup {
 /// beats a sidechain replay; otherwise retain the richer/larger record. Each
 /// surviving entry keeps the log it came from.
 fn deduplicate_claude_entries(cache: &ClaudeUsageCache) -> Vec<(&str, &CachedClaudeUsageEntry)> {
-    let total_entries: usize = cache.files.values().map(|file| file.entries.len()).sum();
-    let mut entries: Vec<(&str, &CachedClaudeUsageEntry)> = Vec::with_capacity(total_entries);
+    let mut entries: Vec<(&str, &CachedClaudeUsageEntry)> = Vec::new();
     // For any message_id, surviving entries are either a single sidechain at
     // `first` or one or more non-sidechain originals starting at `first`
     // (a sidechain can never replace an original and always collides with `first`).
-    let mut first_by_message = HashMap::<&str, usize>::with_capacity(total_entries);
+    let mut first_by_message = HashMap::<&str, usize>::new();
     // Keyed by `(first, request_id)` for extra originals beyond the first slot;
     // `first` uniquely identifies `message_id` without rehashing the message id.
     let mut extra_originals = HashSet::<(usize, Option<&str>)>::new();
