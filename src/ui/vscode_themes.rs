@@ -3,8 +3,8 @@
 //! Themes come from `.vsix` packages (a local file or Open VSX) or from a
 //! bare theme `.json`. Only the workbench `colors` map matters to the popup,
 //! so each theme is stored resolved (its `include` chain merged) as one JSON
-//! file under `<config>/vscode-themes`. The library is loaded on first use
-//! and kept in memory; every window reads it when it builds a palette.
+//! file under `<config>/vscode-themes`. Until the picker needs the entire
+//! library, a popup can use just the selected theme.
 
 pub mod open_vsx;
 
@@ -96,13 +96,6 @@ pub struct VsCodeTheme {
 }
 
 impl VsCodeTheme {
-    /// Inserting sorted keys from installed JSON leaves B-tree nodes roughly
-    /// half full. Bulk collection packs them more densely, moving the strings.
-    fn compact(mut self) -> Self {
-        self.colors = self.colors.into_iter().collect();
-        self
-    }
-
     /// Dark when the theme's own background is dark. The declared kind is
     /// only a fallback: some light themes ship as `hc-black` (Bearded Theme
     /// Milkshake), which would pick dark-surface logos and glyphs.
@@ -149,9 +142,20 @@ pub fn parse_hex_color(value: &str) -> Option<[u8; 4]> {
 
 pub type Library = Arc<Vec<Arc<VsCodeTheme>>>;
 
+static LIBRARY: OnceLock<RwLock<Library>> = OnceLock::new();
+static SELECTED: Mutex<Option<Arc<VsCodeTheme>>> = Mutex::new(None);
+
 fn library_cell() -> &'static RwLock<Library> {
-    static LIBRARY: OnceLock<RwLock<Library>> = OnceLock::new();
-    LIBRARY.get_or_init(|| RwLock::new(Arc::new(load_library())))
+    if let Some(library) = LIBRARY.get() {
+        return library;
+    }
+    let library = LIBRARY.get_or_init(|| RwLock::new(Arc::new(load_library())));
+    // Once published, this snapshot is authoritative for all lookups and
+    // edits. An in-flight reader can keep its own Arc until the next frame.
+    if let Ok(mut selected) = SELECTED.lock() {
+        *selected = None;
+    }
+    library
 }
 
 /// Every installed theme, sorted by label.
@@ -164,6 +168,21 @@ pub fn installed() -> Library {
 
 /// One installed theme by id.
 pub fn get(id: &str) -> Option<Arc<VsCodeTheme>> {
+    // Most startups only need the saved theme. A miss, a non-canonical
+    // filename or a second id falls back to the normal sorted library once.
+    if LIBRARY.get().is_none()
+        && let Ok(mut selected) = SELECTED.lock()
+        && LIBRARY.get().is_none()
+    {
+        if selected.is_none() {
+            *selected = crate::platform::paths::vscode_themes()
+                .ok()
+                .and_then(|dir| load_selected(&dir, id));
+        }
+        if let Some(theme) = selected.as_ref().filter(|theme| theme.id == id) {
+            return Some(Arc::clone(theme));
+        }
+    }
     installed().iter().find(|theme| theme.id == id).cloned()
 }
 
@@ -199,6 +218,29 @@ pub fn preview_generation() -> u64 {
     PREVIEW_GENERATION.load(Ordering::SeqCst)
 }
 
+fn load_selected(dir: &Path, id: &str) -> Option<Arc<VsCodeTheme>> {
+    // Only open a file enumerated in the library, never an arbitrary path
+    // from settings. The file name and the stored id must agree.
+    let name = std::ffi::OsString::from(format!("{id}.json"));
+    let entry = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .find(|entry| entry.file_name() == name)?;
+    let theme = read_theme(&entry.path())?;
+    (theme.id == id).then_some(theme)
+}
+
+fn read_theme(path: &Path) -> Option<Arc<VsCodeTheme>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    match serde_json::from_str::<VsCodeTheme>(&text) {
+        Ok(theme) => Some(Arc::new(theme)),
+        Err(error) => {
+            eprintln!("skipping VS Code theme {}: {error:#}", path.display());
+            None
+        }
+    }
+}
+
 fn load_library() -> Vec<Arc<VsCodeTheme>> {
     let Ok(dir) = crate::platform::paths::vscode_themes() else {
         return Vec::new();
@@ -210,16 +252,7 @@ fn load_library() -> Vec<Arc<VsCodeTheme>> {
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|path| {
-            let text = std::fs::read_to_string(&path).ok()?;
-            match serde_json::from_str::<VsCodeTheme>(&text) {
-                Ok(theme) => Some(Arc::new(theme.compact())),
-                Err(error) => {
-                    eprintln!("skipping VS Code theme {}: {error:#}", path.display());
-                    None
-                }
-            }
-        })
+        .filter_map(|path| read_theme(&path))
         .collect::<Vec<_>>();
     sort_library(&mut themes);
     themes
@@ -238,10 +271,6 @@ fn sort_library(themes: &mut [Arc<VsCodeTheme>]) {
 pub fn install(themes: Vec<VsCodeTheme>) -> Result<Vec<String>> {
     let dir = crate::platform::paths::vscode_themes()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
-    let themes = themes
-        .into_iter()
-        .map(VsCodeTheme::compact)
-        .collect::<Vec<_>>();
     for theme in &themes {
         let path = dir.join(format!("{}.json", theme.id));
         let temp = path.with_extension("json.tmp");
@@ -703,29 +732,26 @@ mod tests {
     }
 
     #[test]
-    fn compact_theme_preserves_full_json_and_arbitrary_lookups() {
-        let mut theme: VsCodeTheme = serde_json::from_str(
-            r##"{
-            "id":"test", "label":"Test", "kind":"light",
+    fn selected_theme_requires_matching_file_and_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let data = r##"{
+            "id":"file.test", "label":"Test", "kind":"light",
             "source":{"type":"file","name":"test.json"},
-            "colors":{"editor.background":"bad", "sideBar.background":"#123",
-                      "custom.цвет":"  #aBcD ", "custom.empty":""}
-        }"##,
-        )
-        .unwrap();
-        for i in 0..600 {
-            theme
-                .colors
-                .insert(format!("custom.{i:03}"), format!("#{i:06x}"));
-        }
-        let json = serde_json::to_vec_pretty(&theme).unwrap();
-        let compact = theme.compact();
-        assert_eq!(serde_json::to_vec_pretty(&compact).unwrap(), json);
-        assert!(compact.is_dark());
-        assert_eq!(compact.color("custom.цвет"), Some([170, 187, 204, 221]));
-        assert_eq!(compact.color("custom.599"), Some([0, 2, 87, 255]));
-        assert_eq!(compact.color("custom.empty"), None);
-        assert_eq!(compact.color("custom.missing"), None);
+            "colors":{"editor.background":"#123", "other.key":"#abcd"}
+        }"##;
+        std::fs::write(path.join("file.test.json"), data).unwrap();
+        std::fs::write(path.join("wrong.json"), data).unwrap();
+        std::fs::write(path.join("invalid.json"), "{").unwrap();
+        let entry = load_selected(path, "file.test").unwrap();
+        assert_eq!(entry.color("other.key"), Some([170, 187, 204, 221]));
+        assert!(entry.is_dark());
+        assert!(load_selected(path, "wrong").is_none());
+        assert!(load_selected(path, "invalid").is_none());
+        assert!(load_selected(path, "missing").is_none());
+        let empty = path.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        assert!(load_selected(&empty, "../file.test").is_none());
     }
 
     #[test]
