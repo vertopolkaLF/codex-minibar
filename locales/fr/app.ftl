@@ -940,6 +940,8 @@ enable-active-threads = Suivre les fils actifs
 active-threads-description = Afficher l’activité des fournisseurs inclus dans les statistiques d’utilisation tant que le panneau est ouvert.
 show-active-threads-tab = Afficher dans la barre inférieure
 active-threads-tab-description = Vous pouvez aussi ouvrir la liste en cliquant sur l’indicateur d’activité du fournisseur.
+hide-empty-threads-tab = Masquer l’onglet quand aucun fil n’est actif
+active-threads-tab-disabled = Activez d’abord l’affichage de l’onglet dans la barre inférieure.
 active-threads-disabled = Activez d’abord le suivi des fils.
 
 # src/ui/settings_window/customize.rs

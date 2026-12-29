@@ -2538,6 +2538,8 @@ pub struct Settings {
     pub active_threads_enabled: bool,
     /// The bottom bar shortcut is independent of opening the page from an indicator.
     pub show_active_threads_tab: bool,
+    /// Only show the shortcut while at least one tracked thread is active.
+    pub hide_empty_threads_tab: bool,
     /// ISO currency used only when displaying usage costs.
     pub usage_currency: String,
     /// Marks usage costs instead of `$` or the code; empty uses the default.
@@ -2648,6 +2650,7 @@ impl Default for Settings {
             usage_stats_enabled: true,
             active_threads_enabled: true,
             show_active_threads_tab: true,
+            hide_empty_threads_tab: false,
             usage_currency: "USD".into(),
             usage_currency_symbol: String::new(),
             usage_currency_symbol_after: false,
@@ -3585,23 +3588,32 @@ mod tests {
     }
 
     #[test]
-    fn active_thread_preferences_default_on_and_persist_independently() {
+    fn active_thread_preferences_preserve_existing_defaults_and_persist_independently() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.toml");
         fs::write(&path, format!("version = {SETTINGS_VERSION}\n")).unwrap();
         let mut settings = Settings::load_or_create(&path).unwrap();
         assert!(settings.active_threads_enabled && settings.show_active_threads_tab);
-        for (enabled, tab) in [(true, false), (false, false), (false, true), (true, true)] {
+        assert!(!settings.hide_empty_threads_tab);
+        for (enabled, tab, hide_empty) in [
+            (true, true, true),
+            (true, false, true),
+            (false, false, false),
+            (false, true, true),
+            (true, true, false),
+        ] {
             settings.active_threads_enabled = enabled;
             settings.show_active_threads_tab = tab;
+            settings.hide_empty_threads_tab = hide_empty;
             settings.save(&path).unwrap();
             settings = Settings::read(&path).unwrap();
             assert_eq!(
                 (
                     settings.active_threads_enabled,
-                    settings.show_active_threads_tab
+                    settings.show_active_threads_tab,
+                    settings.hide_empty_threads_tab,
                 ),
-                (enabled, tab)
+                (enabled, tab, hide_empty)
             );
         }
     }

@@ -653,6 +653,8 @@ enable-active-threads = Monitorar tópicos ativos
 active-threads-description = Enquanto o painel estiver aberto, mostre a atividade dos provedores incluídos nas estatísticas de uso.
 show-active-threads-tab = Mostrar na barra inferior
 active-threads-tab-description = Você também pode abrir a lista clicando no indicador de atividade do provedor.
+hide-empty-threads-tab = Ocultar a aba quando não houver tópicos ativos
+active-threads-tab-disabled = Primeiro, ative a exibição da aba na barra inferior.
 active-threads-disabled = Ative primeiro o monitoramento de tópicos.
 
 usage-widget = Widget de uso

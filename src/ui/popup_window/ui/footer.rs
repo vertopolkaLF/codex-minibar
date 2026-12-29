@@ -199,7 +199,7 @@ impl PopupRoot {
             .into_any_element()
     }
 
-    fn tab_specs(&self) -> Vec<TabSpec> {
+    fn tab_specs(&self, show_threads: bool) -> Vec<TabSpec> {
         let ui = Rc::clone(&self.ui);
         let current = self.pager.current;
         let mut tabs = vec![TabSpec {
@@ -224,7 +224,7 @@ impl PopupRoot {
                 selected: current == PopupView::Usage,
             });
         }
-        if ui.show_threads_tab() {
+        if show_threads {
             tabs.push(TabSpec {
                 id: "threads".into(),
                 icon: "fluent-threads",
@@ -300,7 +300,6 @@ impl PopupRoot {
     pub(super) fn render_footer(
         &mut self,
         capsule_width: f32,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let size = crate::ui::popup::bottom_bar_size();
@@ -308,7 +307,11 @@ impl PopupRoot {
         let spacing = size.tab_spacing() as f32;
         let palette = self.palette.clone();
         let radius = crate::ui::popup::corner_radius_dip() as f32;
-        let tabs = self.tab_specs();
+        let show_threads = self.ui.show_threads_tab(&self.agents.sessions);
+        let threads_presence =
+            self.fx
+                .toggle(fx::key("threads-tab-presence"), show_threads, fx::NORMAL);
+        let tabs = self.tab_specs(show_threads);
         let step = button + spacing;
         let content_width = tabs.len() as f32 * step - spacing;
         // With the action bar hidden, the footer carries the essential controls.
@@ -345,6 +348,31 @@ impl PopupRoot {
             .left(px(-scroll))
             .h(px(button))
             .w(px(content_width.max(0.0)));
+        if !show_threads {
+            let hover_id = fx::key(("tab", "threads"));
+            self.set_hover(hover_id, false);
+            if self.tip.as_ref().is_some_and(|tip| tip.owner == hover_id) {
+                self.tip = None;
+            }
+            // Fade the old glyph without keeping a clickable slot as providers slide left.
+            if threads_presence > 0.0 {
+                strip = strip.child(
+                    div()
+                        .absolute()
+                        .left(px(PopupView::Threads.order(&[]) as f32 * step))
+                        .size(px(button))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(threads_presence)
+                        .child(icon(
+                            "fluent-threads",
+                            size.icon_glyph_size() as f32,
+                            palette.chrome_icon,
+                        )),
+                );
+            }
+        }
         let selected_index = tabs.iter().position(|tab| tab.selected);
         // One sliding selection indicator instead of per-tab fades.
         if let Some(index) = selected_index {
@@ -373,7 +401,16 @@ impl PopupRoot {
         }
         let reorderable: Vec<PopupView> = model::provider_tabs(&self.ui);
         for (index, tab) in tabs.into_iter().enumerate() {
-            let element = self.render_tab(tab, index, step, button, size, &reorderable, window, cx);
+            let element = self.render_tab(
+                tab,
+                index,
+                step,
+                button,
+                size,
+                &reorderable,
+                threads_presence,
+                cx,
+            );
             strip = strip.child(element);
         }
 
@@ -503,7 +540,7 @@ impl PopupRoot {
         button: f32,
         size: crate::settings::BottomBarSize,
         reorderable: &[PopupView],
-        _window: &mut Window,
+        threads_presence: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = self.palette.clone();
@@ -541,7 +578,13 @@ impl PopupRoot {
             .items_center()
             .justify_center()
             .rounded(px(palette.control_radius))
-            .opacity(if dragging_this { 0.45 } else { 1.0 })
+            .opacity(if view == PopupView::Threads {
+                threads_presence
+            } else if dragging_this {
+                0.45
+            } else {
+                1.0
+            })
             .on_hover(self.hover_listener(hover_id, Some(tab.tip.clone().into()), cx))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.navigate(view, cx);

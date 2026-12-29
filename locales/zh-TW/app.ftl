@@ -650,6 +650,8 @@ enable-active-threads = 追蹤執行中的執行緒
 active-threads-description = 彈出視窗開啟時，顯示已納入用量統計的供應商活動。
 show-active-threads-tab = 顯示於底部列
 active-threads-tab-description = 也可點選供應商旁的活動指示器開啟清單。
+hide-empty-threads-tab = 沒有執行中的執行緒時隱藏分頁
+active-threads-tab-disabled = 請先啟用在底部列顯示分頁的選項。
 active-threads-disabled = 請先啟用執行緒追蹤。
 
 usage-widget = 用量小工具

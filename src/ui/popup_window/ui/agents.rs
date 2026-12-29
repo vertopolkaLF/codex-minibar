@@ -22,7 +22,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct Monitor {
     sources: Vec<Source>,
-    sessions: Snapshot,
+    pub(super) sessions: Snapshot,
     ready: bool,
     _task: Option<Task<()>>,
 }

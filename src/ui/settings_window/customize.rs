@@ -241,6 +241,23 @@ impl SettingsWindow {
                         this.edit(cx, move |settings| settings.show_active_threads_tab = value)
                     }),
                 ),
+                kit::toggle_row_with(
+                    k,
+                    "customize-hide-empty-threads-tab",
+                    crate::i18n::tr("hide-empty-threads-tab"),
+                    None,
+                    self.settings.hide_empty_threads_tab,
+                    if !self.settings.active_threads_enabled {
+                        Some(crate::i18n::tr("active-threads-disabled").into())
+                    } else if !self.settings.show_active_threads_tab {
+                        Some(crate::i18n::tr("active-threads-tab-disabled").into())
+                    } else {
+                        None
+                    },
+                    Self::h(cx, |this, value: bool, _, cx| {
+                        this.edit(cx, move |settings| settings.hide_empty_threads_tab = value)
+                    }),
+                ),
             ]
         });
         let cards = kit::card_of(k, |k| {

@@ -328,8 +328,14 @@ impl UiState {
         self.thread_sources().next().is_some()
     }
 
-    pub(super) fn show_threads_tab(&self) -> bool {
-        self.settings.show_active_threads_tab && self.threads_available()
+    pub(super) fn show_threads_tab(&self, sessions: &crate::usage::live::Snapshot) -> bool {
+        self.settings.show_active_threads_tab
+            && self.thread_sources().any(|source| {
+                !self.settings.hide_empty_threads_tab
+                    || sessions
+                        .get(&source.provider_id())
+                        .is_some_and(|threads| !threads.is_empty())
+            })
     }
 
     pub(crate) fn usage_stats_provider_enabled(&self, provider: ProviderId) -> bool {

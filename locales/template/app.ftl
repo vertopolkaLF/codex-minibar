@@ -1456,6 +1456,10 @@ active-threads-description = { "" }
 show-active-threads-tab = { "" }
 # active-threads-tab-description = You can always open the list by clicking a provider’s activity indicator.
 active-threads-tab-description = { "" }
+# hide-empty-threads-tab = Hide the tab when there are no active threads
+hide-empty-threads-tab = { "" }
+# active-threads-tab-disabled = Show the tab in the bottom bar first.
+active-threads-tab-disabled = { "" }
 # active-threads-disabled = Turn on thread tracking first.
 active-threads-disabled = { "" }
 

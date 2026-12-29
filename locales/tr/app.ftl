@@ -953,6 +953,8 @@ enable-active-threads = Etkin sohbetleri izle
 active-threads-description = Açılır panel açıkken kullanım istatistiklerine dahil edilen sağlayıcıların etkinliğini göster.
 show-active-threads-tab = Alt çubukta göster
 active-threads-tab-description = Listeyi sağlayıcının yanındaki etkinlik göstergesine tıklayarak da açabilirsiniz.
+hide-empty-threads-tab = Etkin sohbet yoksa sekmeyi gizle
+active-threads-tab-disabled = Önce sekmeyi alt çubukta göstermeyi etkinleştirin.
 active-threads-disabled = Önce sohbet izlemeyi açın.
 
 # src/ui/settings_window/customize.rs

@@ -1433,6 +1433,8 @@ pub(crate) fn instance_fixture() -> Settings {
 
 #[test]
 fn hiding_the_threads_tab_keeps_the_page_and_monitor_available() {
+    use crate::usage::live::{Session, Snapshot};
+
     let mut settings = instance_fixture();
     settings.usage_stats_enabled = true;
     for instance in &mut settings.instances {
@@ -1440,17 +1442,38 @@ fn hiding_the_threads_tab_keeps_the_page_and_monitor_available() {
         instance.usage_stats = true;
     }
     let mut ui = ui_from(&settings);
-    assert!(ui.show_threads_tab());
+    let mut sessions = Snapshot::new();
+    assert!(ui.show_threads_tab(&sessions));
     let sources = |ui: &UiState| {
         ui.thread_sources()
             .map(ProviderInstance::provider_id)
             .collect::<Vec<_>>()
     };
     let providers = sources(&ui);
-    assert!(!providers.is_empty());
+    assert_eq!(providers.len(), 2);
+    settings.hide_empty_threads_tab = true;
+    ui.set_settings(settings.clone());
+    assert!(!ui.show_threads_tab(&sessions));
+    assert!(ui.threads_available());
+    assert_eq!(sources(&ui), providers);
+    sessions.insert(providers[0], Vec::new());
+    sessions.insert(
+        providers[1],
+        vec![Session {
+            id: "active".into(),
+            title: None,
+            started: chrono::Utc::now(),
+            project: None,
+            model: None,
+        }],
+    );
+    assert!(ui.show_threads_tab(&sessions));
+    let active = sessions.remove(&providers[1]).unwrap();
+    assert!(!ui.show_threads_tab(&sessions));
+    sessions.insert(providers[1], active);
     settings.show_active_threads_tab = false;
     ui.set_settings(settings.clone());
-    assert!(!ui.show_threads_tab());
+    assert!(!ui.show_threads_tab(&sessions));
     assert!(ui.threads_available());
     assert_eq!(sources(&ui), providers);
     for show in [false, true] {
@@ -1458,12 +1481,12 @@ fn hiding_the_threads_tab_keeps_the_page_and_monitor_available() {
         settings.show_active_threads_tab = show;
         ui.set_settings(settings.clone());
         assert!(sources(&ui).is_empty());
-        assert!(!ui.show_threads_tab());
+        assert!(!ui.show_threads_tab(&sessions));
         assert!(!ui.threads_available());
         settings.active_threads_enabled = true;
         ui.set_settings(settings.clone());
         assert_eq!(sources(&ui), providers);
-        assert_eq!(ui.show_threads_tab(), show);
+        assert_eq!(ui.show_threads_tab(&sessions), show);
     }
 }
 

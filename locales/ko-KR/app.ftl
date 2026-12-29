@@ -953,6 +953,8 @@ enable-active-threads = 실행 중인 스레드 추적
 active-threads-description = 팝업이 열려 있는 동안 사용 통계에 포함된 제공업체의 활동을 표시합니다.
 show-active-threads-tab = 하단 표시줄에 표시
 active-threads-tab-description = 제공업체 옆의 활동 표시기를 클릭해도 목록이 열립니다.
+hide-empty-threads-tab = 실행 중인 스레드가 없으면 탭 숨기기
+active-threads-tab-disabled = 먼저 하단 표시줄에 탭을 표시하도록 설정하세요.
 active-threads-disabled = 먼저 스레드 추적을 켜세요.
 
 # src/ui/settings_window/customize.rs

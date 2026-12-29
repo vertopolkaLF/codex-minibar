@@ -936,6 +936,8 @@ enable-active-threads = 実行中のスレッドを追跡
 active-threads-description = ポップアップを開いている間、使用統計に含まれるプロバイダーのアクティビティを表示します。
 show-active-threads-tab = 下部のバーに表示
 active-threads-tab-description = プロバイダー名の横にあるアクティビティ表示をクリックしても一覧を開けます。
+hide-empty-threads-tab = 実行中のスレッドがないときはタブを非表示にする
+active-threads-tab-disabled = 先に下部のバーにタブを表示する設定を有効にしてください。
 active-threads-disabled = 先にスレッドの追跡を有効にしてください。
 
 # src/ui/settings_window/customize.rs

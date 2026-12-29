@@ -653,6 +653,8 @@ enable-active-threads = Seguir los hilos activos
 active-threads-description = Mientras el panel esté abierto, muestra la actividad de los proveedores incluidos en las estadísticas de uso.
 show-active-threads-tab = Mostrar en la barra inferior
 active-threads-tab-description = También puedes abrir la lista pulsando el indicador de actividad del proveedor.
+hide-empty-threads-tab = Ocultar la pestaña cuando no haya hilos activos
+active-threads-tab-disabled = Primero activa la pestaña en la barra inferior.
 active-threads-disabled = Primero activa el seguimiento de hilos.
 
 usage-widget = Widget de uso

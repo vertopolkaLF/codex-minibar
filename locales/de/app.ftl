@@ -939,6 +939,8 @@ enable-active-threads = Aktive Threads verfolgen
 active-threads-description = Bei geöffnetem Popup die Aktivität der in der Nutzungsstatistik enthaltenen Anbieter anzeigen.
 show-active-threads-tab = In der unteren Leiste anzeigen
 active-threads-tab-description = Die Liste lässt sich auch über die Aktivitätsanzeige neben dem Anbieter öffnen.
+hide-empty-threads-tab = Tab ausblenden, wenn keine Threads aktiv sind
+active-threads-tab-disabled = Aktiviere zuerst die Anzeige in der unteren Leiste.
 active-threads-disabled = Aktiviere zuerst die Thread-Verfolgung.
 
 # src/ui/settings_window/customize.rs

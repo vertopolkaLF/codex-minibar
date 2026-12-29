@@ -957,6 +957,8 @@ enable-active-threads = Отслеживать активные треды
 active-threads-description = Пока попап открыт, показывать активность провайдеров, включённых в статистику использования.
 show-active-threads-tab = Показывать в нижней панели
 active-threads-tab-description = Список можно открыть и по клику на индикатор активности рядом с провайдером.
+hide-empty-threads-tab = Скрывать вкладку, если нет активных тредов
+active-threads-tab-disabled = Сначала включите показ вкладки в нижней панели.
 active-threads-disabled = Сначала включите отслеживание тредов.
 
 # src/ui/settings_window/customize.rs

@@ -2627,7 +2627,7 @@ impl Render for PopupRoot {
         .absolute()
         .w(px(chrome_width))
         .h(px(self.footer_height()))
-        .child(self.render_footer(capsule_w, window, cx));
+        .child(self.render_footer(capsule_w, cx));
         let mut chrome = vec![footer.into_any_element()];
         if self.host.header_height > 0.0 {
             chrome.push(

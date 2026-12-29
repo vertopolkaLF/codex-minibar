@@ -956,6 +956,8 @@ enable-active-threads = Track active threads
 active-threads-description = Show activity next to providers included in Usage Stats while the popup is open.
 show-active-threads-tab = Show in the bottom bar
 active-threads-tab-description = You can always open the list by clicking a provider’s activity indicator.
+hide-empty-threads-tab = Hide the tab when there are no active threads
+active-threads-tab-disabled = Show the tab in the bottom bar first.
 active-threads-disabled = Turn on thread tracking first.
 
 # src/ui/settings_window/customize.rs

@@ -650,6 +650,8 @@ enable-active-threads = 跟踪运行中的线程
 active-threads-description = 弹窗打开时，显示已纳入用量统计的提供商的活动。
 show-active-threads-tab = 在底栏显示
 active-threads-tab-description = 也可点击提供商旁的活动指示器打开列表。
+hide-empty-threads-tab = 没有运行中的线程时隐藏标签页
+active-threads-tab-disabled = 请先启用在底栏显示标签页的选项。
 active-threads-disabled = 请先启用线程跟踪。
 
 usage-widget = 用量组件
