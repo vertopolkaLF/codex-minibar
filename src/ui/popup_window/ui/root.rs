@@ -299,6 +299,9 @@ pub(super) struct SnapshotCache {
     pub(super) key: Option<String>,
     pub(super) pending: Option<String>,
     pub(super) value: Arc<OverviewSnapshot>,
+    /// Paired `Tokens` projection for `SnapshotSlot::Overview` (derived from
+    /// the same store read as `value`).
+    pub(super) tokens: Option<Arc<OverviewSnapshot>>,
     pub(super) task: Option<Task<()>>,
 }
 
@@ -308,7 +311,52 @@ impl Default for SnapshotCache {
             key: None,
             pending: None,
             value: Arc::new(OverviewSnapshot::default()),
+            tokens: None,
             task: None,
+        }
+    }
+}
+
+impl SnapshotCache {
+    pub(super) fn for_metric(&self, metric: OverviewMetric) -> Arc<OverviewSnapshot> {
+        match metric {
+            OverviewMetric::Cost => Arc::clone(&self.value),
+            OverviewMetric::Tokens => Arc::clone(self.tokens.as_ref().unwrap_or(&self.value)),
+        }
+    }
+
+    pub(super) fn lookup_or_schedule(
+        &mut self,
+        key: &str,
+        metric: OverviewMetric,
+    ) -> (Arc<OverviewSnapshot>, bool) {
+        if self.key.as_deref() == Some(key) {
+            // Returning to a committed key cancels any superseded in-flight load.
+            self.pending = None;
+            self.task = None;
+            return (self.for_metric(metric), false);
+        }
+        if self.pending.as_deref() == Some(key) {
+            return (self.for_metric(metric), false);
+        }
+        self.pending = Some(key.to_owned());
+        (self.for_metric(metric), true)
+    }
+
+    pub(super) fn commit_pair(
+        &mut self,
+        task_key: &str,
+        pair: crate::usage::overview::OverviewSnapshots,
+    ) -> bool {
+        if self.pending.as_deref() == Some(task_key) {
+            self.value = Arc::new(pair.cost);
+            self.tokens = Some(Arc::new(pair.tokens));
+            self.key = Some(task_key.to_owned());
+            self.pending = None;
+            self.task = None;
+            true
+        } else {
+            false
         }
     }
 }
@@ -2217,6 +2265,40 @@ impl PopupRoot {
             }));
         }
         Arc::clone(&cache.value)
+    }
+
+    /// Stale-while-revalidate dual-metric usage aggregation on the background
+    /// executor. Both `Cost` and `Tokens` come from one store read so metric
+    /// switches reuse the committed pair with zero DB queries.
+    pub(super) fn overview_snapshot(
+        &mut self,
+        key: String,
+        enabled: Vec<ProviderId>,
+        metric: OverviewMetric,
+        range: OverviewRange,
+        cx: &mut Context<Self>,
+    ) -> Arc<OverviewSnapshot> {
+        let cache = self.snapshots.entry(SnapshotSlot::Overview).or_default();
+        let (current, should_spawn) = cache.lookup_or_schedule(&key, metric);
+        if should_spawn {
+            let limits = (*self.limits).clone();
+            let task_key = key;
+            cache.task = Some(cx.spawn(async move |this, cx| {
+                let pair = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::usage::overview::build_overview_snapshots(&limits, &enabled, range)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let cache = this.snapshots.entry(SnapshotSlot::Overview).or_default();
+                    if cache.commit_pair(&task_key, pair) {
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        current
     }
 
     // ----- pages ----------------------------------------------------------------

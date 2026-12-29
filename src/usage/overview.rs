@@ -138,7 +138,7 @@ impl UsageBucket {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProviderOverview {
     pub provider: UsageBucket,
     pub sessions: u64,
@@ -150,7 +150,7 @@ pub struct ProviderOverview {
     pub excluded: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DailySeriesPoint {
     pub at: DateTime<Local>,
     pub date: NaiveDate,
@@ -158,10 +158,12 @@ pub struct DailySeriesPoint {
     pub total: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BreakdownRow {
     pub label: String,
     pub weekday: Option<String>,
+    /// Exact local hour instant for hourly `day_rows` (preserves DST transitions).
+    pub at: Option<DateTime<Local>>,
     pub provider: Option<UsageBucket>,
     pub cost_microusd: u64,
     pub tokens: u64,
@@ -174,13 +176,16 @@ pub struct BreakdownRow {
     /// Project folder the row opens when clicked; only set for folders that
     /// exist on this PC.
     pub path: Option<String>,
+    /// Canonical `BTreeMap` rank before metric sorting so re-projecting to
+    /// another metric preserves exact stable tie order.
+    pub(crate) sort_rank: usize,
 }
 
 /// Projects that cost less than this in the selected range are left out of
 /// the project breakdown: ten cents, in micro-USD.
 const MIN_PROJECT_COST_MICROUSD: u64 = 100_000;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct OverviewSnapshot {
     pub start_date: NaiveDate,
     pub end_date: NaiveDate,
@@ -193,6 +198,22 @@ pub struct OverviewSnapshot {
     /// One row per repository; `by_provider` holds each provider's share.
     pub project_rows: Vec<BreakdownRow>,
     pub day_rows: Vec<BreakdownRow>,
+}
+
+/// Both metric views (`Cost` and `Tokens`) derived from a single store read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverviewSnapshots {
+    pub cost: OverviewSnapshot,
+    pub tokens: OverviewSnapshot,
+}
+
+impl OverviewSnapshots {
+    pub fn get(&self, metric: OverviewMetric) -> &OverviewSnapshot {
+        match metric {
+            OverviewMetric::Cost => &self.cost,
+            OverviewMetric::Tokens => &self.tokens,
+        }
+    }
 }
 
 /// Calendar window for the Home Usage Stats card. Thirty days matches the
@@ -528,6 +549,7 @@ fn assemble_overview_snapshot(
                     .collect();
                 let mut row = BreakdownRow {
                     label: format_hour_label(at),
+                    at: Some(at),
                     by_provider,
                     ..Default::default()
                 };
@@ -629,6 +651,85 @@ fn assemble_overview_snapshot(
         .sort_by_key(|row| std::cmp::Reverse(row_metric(metric, row)));
     snapshot.project_rows = project_rows(project_cwds, metric, total_metric);
     snapshot
+}
+
+impl OverviewSnapshot {
+    /// Re-projects an unfiltered snapshot onto `metric` in memory, preserving
+    /// canonical tie-breaking, daily zero buckets, and hourly DST/zero rules.
+    pub fn with_metric(&self, metric: OverviewMetric) -> Self {
+        let total_metric = metric_value(metric, &self.totals).max(1);
+        let mut out = self.clone();
+
+        for row in &mut out.day_rows {
+            row.share = share(row_metric(metric, row), total_metric);
+        }
+
+        if out.hourly {
+            let by_instant: BTreeMap<DateTime<Local>, &BreakdownRow> = self
+                .day_rows
+                .iter()
+                .filter_map(|row| Some((row.at?, row)))
+                .collect();
+            for point in &mut out.daily_series {
+                point.by_provider = by_instant
+                    .get(&point.at)
+                    .map(|row| {
+                        row.by_provider
+                            .iter()
+                            .filter_map(|(provider, usage)| {
+                                let value = metric_value(metric, usage);
+                                (value > 0).then_some((provider.clone(), value))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                point.total = sum_values(point.by_provider.values());
+            }
+        } else {
+            debug_assert_eq!(out.daily_series.len(), self.day_rows.len());
+            for (point, row) in out.daily_series.iter_mut().zip(self.day_rows.iter().rev()) {
+                point.by_provider = row
+                    .by_provider
+                    .iter()
+                    .map(|(provider, usage)| (provider.clone(), metric_value(metric, usage)))
+                    .collect();
+                point.total = sum_values(point.by_provider.values());
+            }
+        }
+
+        for row in &mut out.model_rows {
+            row.share = share(row_metric(metric, row), total_metric);
+        }
+        out.model_rows.sort_by(|left, right| {
+            row_metric(metric, right)
+                .cmp(&row_metric(metric, left))
+                .then_with(|| left.provider.cmp(&right.provider))
+                .then_with(|| left.label.cmp(&right.label))
+        });
+
+        for row in &mut out.project_rows {
+            row.share = share(row_metric(metric, row), total_metric);
+        }
+        out.project_rows.sort_by(|left, right| {
+            left.unknown
+                .cmp(&right.unknown)
+                .then_with(|| row_metric(metric, right).cmp(&row_metric(metric, left)))
+                .then_with(|| left.sort_rank.cmp(&right.sort_rank))
+        });
+
+        out
+    }
+}
+
+/// Builds both `Cost` and `Tokens` overview snapshots from a single store read.
+pub fn build_overview_snapshots(
+    limits: &ProviderLimits,
+    enabled: &[ProviderId],
+    range: OverviewRange,
+) -> OverviewSnapshots {
+    let cost = build_overview_snapshot(limits, enabled, OverviewMetric::Cost, range);
+    let tokens = cost.with_metric(OverviewMetric::Tokens);
+    OverviewSnapshots { cost, tokens }
 }
 
 fn metric_value(metric: OverviewMetric, usage: &TokenUsage) -> u64 {
@@ -808,9 +909,11 @@ pub fn combine_groups(
             let mut next = BreakdownRow {
                 label: row.label.clone(),
                 weekday: row.weekday.clone(),
+                at: row.at,
                 by_provider,
                 unknown: row.unknown,
                 path: row.path.clone(),
+                sort_rank: row.sort_rank,
                 ..Default::default()
             };
             sum_row_providers(&mut next);
@@ -863,9 +966,11 @@ pub fn combine_groups(
             let mut next = BreakdownRow {
                 label: row.label.clone(),
                 weekday: row.weekday.clone(),
+                at: row.at,
                 by_provider,
                 unknown: row.unknown,
                 path: row.path.clone(),
+                sort_rank: row.sort_rank,
                 ..Default::default()
             };
             sum_row_providers(&mut next);
@@ -957,7 +1062,8 @@ fn project_rows(
     }
     let mut rows: Vec<BreakdownRow> = projects
         .into_iter()
-        .map(|(key, (name, root, by_provider))| {
+        .enumerate()
+        .map(|(sort_rank, (key, (name, root, by_provider)))| {
             let label = if key.is_empty() {
                 crate::i18n::tr("unknown-project").to_owned()
             } else if name_counts.get(&name.to_lowercase()).copied().unwrap_or(0) > 1 {
@@ -972,6 +1078,7 @@ fn project_rows(
                 path: (!key.is_empty() && std::path::Path::new(&root).is_dir())
                     .then(|| root.clone()),
                 by_provider,
+                sort_rank,
                 ..Default::default()
             };
             sum_row_providers(&mut row);
@@ -1434,5 +1541,264 @@ mod tests {
         assert_eq!(rows[0].by_provider.len(), 2);
         // A name is not a folder on this PC, so the row is not clickable.
         assert_eq!(rows[0].path, None);
+    }
+
+    #[test]
+    fn with_metric_preserves_tied_ordering_and_zero_daily_buckets() {
+        let codex = ProviderId::primary(ProviderKind::Codex);
+        let claude = ProviderId::primary(ProviderKind::Claude);
+        let mk = |cost: u64, tokens: u64| TokenUsage {
+            input_tokens: tokens,
+            requests: 1,
+            estimated_cost_microusd: cost,
+            priced_requests: u64::from(cost > 0),
+            ..Default::default()
+        };
+        let d1 = NaiveDate::from_ymd_opt(2026, 10, 5).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 10, 6).unwrap();
+        let c_b = UsageBucket::Instance(codex);
+        let cl_b = UsageBucket::Instance(claude);
+
+        // Two projects where canonical BTreeMap key order ("a/zebra" < "b/alpha")
+        // is the opposite of label order ("alpha" < "zebra")!
+        let project_cwds = vec![
+            (codex, "c:/a/zebra".into(), mk(400_000, 200)),
+            (codex, "c:/b/alpha".into(), mk(400_000, 200)),
+            (codex, "c:/c/beta".into(), mk(150_000, 800)),
+            (codex, "c:/d/tiny".into(), mk(99_999, 9999)),
+            (codex, String::new(), mk(900_000, 9000)),
+        ];
+
+        let mut base = OverviewSnapshot {
+            start_date: d1,
+            end_date: d2,
+            hourly: false,
+            providers: vec![
+                ProviderOverview {
+                    provider: c_b.clone(),
+                    sessions: 3,
+                    usage: mk(1_200_000, 1_600),
+                    ..Default::default()
+                },
+                ProviderOverview {
+                    provider: cl_b.clone(),
+                    sessions: 1,
+                    usage: mk(100_000, 0),
+                    ..Default::default()
+                },
+            ],
+            daily_series: vec![
+                DailySeriesPoint {
+                    at: crate::platform::local_time::start_of_local_day(d1),
+                    date: d1,
+                    by_provider: BTreeMap::from([(c_b.clone(), 0), (cl_b.clone(), 100_000)]),
+                    total: 100_000,
+                },
+                DailySeriesPoint {
+                    at: crate::platform::local_time::start_of_local_day(d2),
+                    date: d2,
+                    by_provider: BTreeMap::from([(c_b.clone(), 1_200_000)]),
+                    total: 1_200_000,
+                },
+            ],
+            day_rows: vec![
+                BreakdownRow {
+                    label: crate::i18n::month_day(d2),
+                    weekday: Some(weekday_short(d2).to_owned()),
+                    by_provider: BTreeMap::from([(c_b.clone(), mk(1_200_000, 1_100))]),
+                    cost_microusd: 1_200_000,
+                    tokens: 1_100,
+                    requests: 1,
+                    priced_requests: 1,
+                    ..Default::default()
+                },
+                BreakdownRow {
+                    label: crate::i18n::month_day(d1),
+                    weekday: Some(weekday_short(d1).to_owned()),
+                    by_provider: BTreeMap::from([
+                        (c_b.clone(), mk(0, 500)),
+                        (cl_b.clone(), mk(100_000, 0)),
+                    ]),
+                    cost_microusd: 100_000,
+                    tokens: 500,
+                    requests: 2,
+                    priced_requests: 1,
+                    ..Default::default()
+                },
+            ],
+            model_rows: vec![
+                BreakdownRow {
+                    label: "model-a".into(),
+                    provider: Some(c_b.clone()),
+                    cost_microusd: 500_000,
+                    tokens: 100,
+                    ..Default::default()
+                },
+                BreakdownRow {
+                    label: "model-b".into(),
+                    provider: Some(c_b.clone()),
+                    cost_microusd: 500_000,
+                    tokens: 900,
+                    ..Default::default()
+                },
+                BreakdownRow {
+                    label: "model-c".into(),
+                    provider: Some(c_b.clone()),
+                    cost_microusd: 200_000,
+                    tokens: 100,
+                    ..Default::default()
+                },
+            ],
+            project_rows: project_rows(project_cwds.clone(), OverviewMetric::Cost, 1_300_000),
+            ..Default::default()
+        };
+        update_provider_totals(&mut base, &BTreeSet::new());
+
+        let tokens = base.with_metric(OverviewMetric::Tokens);
+        // Zero daily buckets preserved for both metrics.
+        assert_eq!(tokens.daily_series[0].by_provider.get(&c_b), Some(&500));
+        assert_eq!(tokens.daily_series[0].by_provider.get(&cl_b), Some(&0));
+        assert_eq!(tokens.daily_series[0].total, 500);
+        // Tied model rows keep canonical (provider, label) order: model-a before model-c.
+        let model_labels: Vec<&str> = tokens
+            .model_rows
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect();
+        assert_eq!(model_labels, vec!["model-b", "model-a", "model-c"]);
+        // Tied project rows match fresh project_rows(..., Tokens, ...) including key != label order.
+        let expected_projects = project_rows(project_cwds, OverviewMetric::Tokens, 1_600);
+        assert_eq!(tokens.project_rows, expected_projects);
+        assert_eq!(
+            tokens
+                .project_rows
+                .iter()
+                .map(|r| r.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["beta", "zebra", "alpha", crate::i18n::tr("unknown-project")]
+        );
+        // Round-trip back to Cost matches exact Cost project order too.
+        assert_eq!(
+            tokens.with_metric(OverviewMetric::Cost).project_rows,
+            base.project_rows
+        );
+    }
+
+    #[test]
+    fn with_metric_preserves_hourly_dst_instants_and_zero_buckets() {
+        let codex = UsageBucket::Instance(ProviderId::primary(ProviderKind::Codex));
+        let claude = UsageBucket::Instance(ProviderId::primary(ProviderKind::Claude));
+        let mk = |cost: u64, tokens: u64| TokenUsage {
+            input_tokens: tokens,
+            requests: 1,
+            estimated_cost_microusd: cost,
+            priced_requests: u64::from(cost > 0),
+            ..Default::default()
+        };
+        let (start_hour, _) = hour_window(Local::now());
+        let h_unpriced = start_hour + Duration::hours(2);
+        let h_priced = start_hour + Duration::hours(5);
+
+        let daily_series: Vec<DailySeriesPoint> = (0..24)
+            .map(|offset| {
+                let at = start_hour + Duration::hours(offset);
+                let by_provider = if at == h_priced {
+                    BTreeMap::from([(codex.clone(), 250_000), (claude.clone(), 500_000)])
+                } else {
+                    BTreeMap::new()
+                };
+                DailySeriesPoint {
+                    at,
+                    date: at.date_naive(),
+                    total: sum_values(by_provider.values()),
+                    by_provider,
+                }
+            })
+            .collect();
+        let mut base = OverviewSnapshot {
+            start_date: start_hour.date_naive(),
+            end_date: (start_hour + Duration::hours(23)).date_naive(),
+            hourly: true,
+            providers: vec![
+                ProviderOverview {
+                    provider: claude.clone(),
+                    sessions: 1,
+                    usage: mk(500_000, 1_000),
+                    ..Default::default()
+                },
+                ProviderOverview {
+                    provider: codex.clone(),
+                    sessions: 2,
+                    usage: mk(250_000, 1_000),
+                    ..Default::default()
+                },
+            ],
+            daily_series,
+            day_rows: vec![
+                BreakdownRow {
+                    label: format_hour_label(h_priced),
+                    at: Some(h_priced),
+                    by_provider: BTreeMap::from([
+                        (codex.clone(), mk(250_000, 250)),
+                        (claude.clone(), mk(500_000, 1_000)),
+                    ]),
+                    cost_microusd: 750_000,
+                    tokens: 1_250,
+                    requests: 2,
+                    priced_requests: 2,
+                    share: 100.0,
+                    ..Default::default()
+                },
+                BreakdownRow {
+                    label: format_hour_label(h_unpriced),
+                    at: Some(h_unpriced),
+                    by_provider: BTreeMap::from([(codex.clone(), mk(0, 750))]),
+                    cost_microusd: 0,
+                    tokens: 750,
+                    requests: 1,
+                    priced_requests: 0,
+                    share: 0.0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        update_provider_totals(&mut base, &BTreeSet::new());
+
+        let tokens = base.with_metric(OverviewMetric::Tokens);
+        assert_eq!(tokens.daily_series.len(), 24);
+        assert_eq!(tokens.daily_series[2].at, h_unpriced);
+        assert_eq!(tokens.daily_series[2].by_provider.get(&codex), Some(&750));
+        assert_eq!(tokens.daily_series[2].total, 750);
+        assert_eq!(tokens.daily_series[5].total, 1_250);
+        assert!(tokens.daily_series[0].by_provider.is_empty());
+        assert!((tokens.day_rows[1].share - 37.5).abs() < 1e-9);
+
+        // Round-trip back to Cost restores exact Cost snapshot (omitting unpriced hour in series).
+        assert_eq!(tokens.with_metric(OverviewMetric::Cost), base);
+    }
+
+    #[test]
+    fn build_overview_snapshots_empty_and_ineligible_match_single_metric() {
+        let limits = ProviderLimits::default();
+        let ineligible = [ProviderId::primary(ProviderKind::Copilot)];
+        for enabled in [&[][..], &ineligible[..]] {
+            for range in [
+                OverviewRange::Past24h,
+                OverviewRange::SevenDays,
+                OverviewRange::ThirtyDays,
+                OverviewRange::NinetyDays,
+            ] {
+                let pair = build_overview_snapshots(&limits, enabled, range);
+                assert_eq!(
+                    pair.cost,
+                    build_overview_snapshot(&limits, enabled, OverviewMetric::Cost, range)
+                );
+                assert_eq!(
+                    pair.tokens,
+                    build_overview_snapshot(&limits, enabled, OverviewMetric::Tokens, range)
+                );
+            }
+        }
     }
 }

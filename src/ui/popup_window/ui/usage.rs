@@ -228,6 +228,20 @@ fn usage_card(palette: &Palette) -> gpui::Div {
     card(palette).p(px(12.0)).flex().flex_col()
 }
 
+pub(super) fn overview_cache_key(
+    usage_revision: u64,
+    enabled: &[ProviderId],
+    account_id: &str,
+    hour: chrono::DateTime<Local>,
+    range: OverviewRange,
+    language_index: usize,
+    time_format: crate::settings::TimeFormat,
+) -> String {
+    format!(
+        "overview|{usage_revision}|{enabled:?}|{account_id}|{hour}|{range:?}|{language_index}|{time_format:?}"
+    )
+}
+
 impl PopupRoot {
     pub(super) fn render_usage_page(
         &mut self,
@@ -239,25 +253,16 @@ impl PopupRoot {
         let range = self.overview_range;
         let enabled = self.enabled_spend();
         let enabled_count = self.enabled_spend_buckets().len();
-        let key = format!(
-            "overview|{}|{:?}|{}|{}|{:?}|{:?}|{}",
+        let key = overview_cache_key(
             self.ui.usage_revision,
-            enabled,
-            crate::store::codex_accounts::cached_current_id(),
+            &enabled,
+            &crate::store::codex_accounts::cached_current_id(),
             crate::platform::local_time::truncate_hour(Local::now()),
-            metric,
             range,
-            crate::i18n::current_language().index()
+            crate::i18n::current_language().index(),
+            crate::settings::TimeFormat::current(),
         );
-        let snapshot = self.snapshot(
-            SnapshotSlot::Overview,
-            key,
-            enabled,
-            move |limits, enabled| {
-                crate::usage::overview::build_overview_snapshot(limits, enabled, metric, range)
-            },
-            cx,
-        );
+        let snapshot = self.overview_snapshot(key, enabled, metric, range, cx);
         let recalculating = self
             .ui
             .active_requests
@@ -2100,5 +2105,161 @@ mod tests {
         assert_eq!(format_micro_usd(0), "$0.00");
         assert_eq!(format_micro_usd(1_234_567), "$1.23");
         assert_eq!(format_micro_usd(1_500_000_000), "$1,500.00");
+    }
+
+    #[test]
+    fn overview_cache_key_changes_for_every_invalidation_dimension() {
+        use crate::settings::TimeFormat;
+
+        let codex = ProviderId::primary(ProviderKind::Codex);
+        let claude = ProviderId::primary(ProviderKind::Claude);
+        let hour = crate::platform::local_time::truncate_hour(Local::now());
+        let base = overview_cache_key(
+            1,
+            &[codex],
+            "acct-a",
+            hour,
+            OverviewRange::ThirtyDays,
+            0,
+            TimeFormat::Hour24,
+        );
+        let variants = [
+            overview_cache_key(
+                2,
+                &[codex],
+                "acct-a",
+                hour,
+                OverviewRange::ThirtyDays,
+                0,
+                TimeFormat::Hour24,
+            ),
+            overview_cache_key(
+                1,
+                &[codex, claude],
+                "acct-a",
+                hour,
+                OverviewRange::ThirtyDays,
+                0,
+                TimeFormat::Hour24,
+            ),
+            overview_cache_key(
+                1,
+                &[codex],
+                "acct-b",
+                hour,
+                OverviewRange::ThirtyDays,
+                0,
+                TimeFormat::Hour24,
+            ),
+            overview_cache_key(
+                1,
+                &[codex],
+                "acct-a",
+                hour + Duration::hours(1),
+                OverviewRange::ThirtyDays,
+                0,
+                TimeFormat::Hour24,
+            ),
+            overview_cache_key(
+                1,
+                &[codex],
+                "acct-a",
+                hour,
+                OverviewRange::SevenDays,
+                0,
+                TimeFormat::Hour24,
+            ),
+            overview_cache_key(
+                1,
+                &[codex],
+                "acct-a",
+                hour,
+                OverviewRange::ThirtyDays,
+                1,
+                TimeFormat::Hour24,
+            ),
+            overview_cache_key(
+                1,
+                &[codex],
+                "acct-a",
+                hour,
+                OverviewRange::ThirtyDays,
+                0,
+                TimeFormat::Hour12,
+            ),
+        ];
+        for variant in variants {
+            assert_ne!(base, variant);
+        }
+    }
+
+    #[test]
+    fn overview_snapshot_cache_reuses_pair_and_rejects_stale_loads() {
+        let pair = |cost_val, token_val| {
+            let mut cost = (*chart_snapshot()).clone();
+            cost.daily_series[0].total = cost_val;
+            let mut tokens = cost.clone();
+            tokens.daily_series[0].total = token_val;
+            crate::usage::overview::OverviewSnapshots { cost, tokens }
+        };
+
+        let mut cache = super::super::root::SnapshotCache::default();
+        let k30 = "overview|1|[codex]|acct|t|ThirtyDays|0|Hour24";
+        let k7 = "overview|1|[codex]|acct|t|SevenDays|0|Hour24";
+        let k90 = "overview|1|[codex]|acct|t|NinetyDays|0|Hour24";
+
+        // Cold load schedules once; switching metric while pending reuses it.
+        let (cold, spawn) = cache.lookup_or_schedule(k30, OverviewMetric::Cost);
+        assert!(cold.providers.is_empty() && spawn && cache.pending.is_some());
+        let (still_cold, respawn) = cache.lookup_or_schedule(k30, OverviewMetric::Tokens);
+        assert!(still_cold.providers.is_empty() && !respawn);
+
+        assert!(cache.commit_pair(k30, pair(100, 900)));
+        assert!(cache.pending.is_none());
+
+        // Six alternating Cost/Tokens lookups trigger zero extra loads.
+        let mut loads = 1usize;
+        for step in 0..6 {
+            let metric = if step % 2 == 0 {
+                OverviewMetric::Cost
+            } else {
+                OverviewMetric::Tokens
+            };
+            let (snap, spawn) = cache.lookup_or_schedule(k30, metric);
+            loads += usize::from(spawn);
+            assert_eq!(
+                snap.daily_series[0].total,
+                if metric == OverviewMetric::Cost {
+                    100
+                } else {
+                    900
+                }
+            );
+        }
+        assert_eq!(loads, 1);
+
+        // Rapid 30d -> 7d -> 30d cancels pending 7d and rejects its late completion.
+        let (stale_tok, spawn_7) = cache.lookup_or_schedule(k7, OverviewMetric::Tokens);
+        assert_eq!(stale_tok.daily_series[0].total, 900);
+        assert!(spawn_7);
+        let (back_cost, spawn_30) = cache.lookup_or_schedule(k30, OverviewMetric::Cost);
+        assert_eq!(back_cost.daily_series[0].total, 100);
+        assert!(!spawn_30 && cache.pending.is_none());
+        assert!(!cache.commit_pair(k7, pair(7, 70)));
+
+        // Replacing committed pair drops old Arcs (bounded memory).
+        let old_cost = Arc::downgrade(&cache.value);
+        let old_tokens = Arc::downgrade(cache.tokens.as_ref().unwrap());
+        drop(stale_tok);
+        drop(back_cost);
+        assert!(cache.lookup_or_schedule(k7, OverviewMetric::Cost).1);
+        assert!(cache.lookup_or_schedule(k90, OverviewMetric::Cost).1);
+        assert!(!cache.commit_pair(k7, pair(7, 70)));
+        assert!(cache.commit_pair(k90, pair(90, 9000)));
+        assert!(old_cost.upgrade().is_none() && old_tokens.upgrade().is_none());
+        assert_eq!(
+            cache.for_metric(OverviewMetric::Tokens).daily_series[0].total,
+            9000
+        );
     }
 }
