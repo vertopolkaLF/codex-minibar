@@ -384,6 +384,21 @@ mod tests {
     use serde_json::json;
     use std::fs;
 
+    fn store() -> ProviderStore {
+        let store = ProviderStore {
+            conn: Connection::open_in_memory().unwrap(),
+        };
+        store.migrate().unwrap();
+        store
+    }
+
+    fn pricer() -> impl Fn(ProviderKind, &str, RequestTokens) -> Option<(u64, u64)> {
+        pricing::test_pricer(&json!({
+            "gpt-6-luna": {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000004, "cache_read_input_token_cost": 0.0000001},
+            "claude-x": {"input_cost_per_token": 0.000003, "output_cost_per_token": 0.000015, "cache_read_input_token_cost": 0.0000003, "cache_creation_input_token_cost": 0.00000375}
+        }))
+    }
+
     // cargo test --locked bench_codex_repricing -- --ignored --nocapture
     #[test]
     #[ignore = "disk benchmark"]
@@ -393,11 +408,8 @@ mod tests {
         for count in [10000, 1, 0] {
             for _ in 0..3 {
                 let dir = tempfile::tempdir()?;
-                let s = ProviderStore {
-                    conn: Connection::open(dir.path().join("usage.db"))?,
-                };
-                s.migrate()?;
-                s.conn.execute_batch("PRAGMA journal_mode=WAL; BEGIN;")?;
+                let s = super::super::tests::test_store(&dir.path().join("usage.db"));
+                s.conn.execute_batch("BEGIN;")?;
                 s.conn.execute(
                     "WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<9999)
                      INSERT INTO usage_file_model_daily
@@ -495,21 +507,6 @@ mod tests {
         );
         assert!(!s.reprice_codex(&p)?);
         Ok(())
-    }
-
-    fn store() -> ProviderStore {
-        let store = ProviderStore {
-            conn: Connection::open_in_memory().unwrap(),
-        };
-        store.migrate().unwrap();
-        store
-    }
-
-    fn pricer() -> impl Fn(ProviderKind, &str, RequestTokens) -> Option<(u64, u64)> {
-        pricing::test_pricer(&json!({
-            "gpt-6-luna": {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000004, "cache_read_input_token_cost": 0.0000001},
-            "claude-x": {"input_cost_per_token": 0.000003, "output_cost_per_token": 0.000015, "cache_read_input_token_cost": 0.0000003, "cache_creation_input_token_cost": 0.00000375}
-        }))
     }
 
     #[test]

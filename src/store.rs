@@ -2132,7 +2132,7 @@ mod tests {
         ProviderId::primary(kind)
     }
 
-    fn test_store(path: &Path) -> ProviderStore {
+    pub(super) fn test_store(path: &Path) -> ProviderStore {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
         let store = ProviderStore { conn };
