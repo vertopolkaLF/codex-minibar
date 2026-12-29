@@ -247,6 +247,76 @@ fn member_used_at(series: &Series, t: i64) -> Option<u8> {
     }
 }
 
+enum MemberCursor<'a> {
+    Sorted {
+        cycles: &'a [Cycle],
+        first_ts: i64,
+        last_end: i64,
+        cycle_idx: usize,
+        point_idx: usize,
+    },
+    Fallback(&'a Series),
+}
+
+impl<'a> MemberCursor<'a> {
+    fn new(series: &'a Series) -> Self {
+        let (Some(first_cycle), Some(last_cycle)) = (series.cycles.first(), series.cycles.last())
+        else {
+            return Self::Fallback(series);
+        };
+        let sorted = series
+            .cycles
+            .iter()
+            .all(|c| !c.points.is_empty() && c.points.windows(2).all(|w| w[0].0 <= w[1].0))
+            && series
+                .cycles
+                .windows(2)
+                .all(|w| w[0].points[0].0 <= w[1].points[0].0);
+        if !sorted {
+            return Self::Fallback(series);
+        }
+        Self::Sorted {
+            cycles: &series.cycles,
+            first_ts: first_cycle.points[0].0,
+            last_end: last_cycle.reset.max(last_cycle.last),
+            cycle_idx: 0,
+            point_idx: 0,
+        }
+    }
+
+    /// Evaluates `member_used_at` across monotonically non-decreasing `t`.
+    fn used_at(&mut self, t: i64) -> Option<u8> {
+        match self {
+            Self::Fallback(series) => member_used_at(series, t),
+            Self::Sorted {
+                cycles,
+                first_ts,
+                last_end,
+                cycle_idx,
+                point_idx,
+            } => {
+                if t < *first_ts || t > *last_end {
+                    return None;
+                }
+                while *cycle_idx + 1 < cycles.len() && cycles[*cycle_idx + 1].points[0].0 <= t {
+                    *cycle_idx += 1;
+                    *point_idx = 0;
+                }
+                let cycle = &cycles[*cycle_idx];
+                if t <= cycle.reset.max(cycle.last) {
+                    while *point_idx + 1 < cycle.points.len() && cycle.points[*point_idx + 1].0 <= t
+                    {
+                        *point_idx += 1;
+                    }
+                    Some(cycle.points[*point_idx].1)
+                } else {
+                    Some(0)
+                }
+            }
+        }
+    }
+}
+
 fn merge_history_series(id: &str, sources: &[&Series]) -> Option<Series> {
     let mut timestamps: Vec<i64> = sources
         .iter()
@@ -265,12 +335,15 @@ fn merge_history_series(id: &str, sources: &[&Series]) -> Option<Series> {
         .max()?;
     let period_secs = infer_period_secs(id, sources).max(3_600);
 
-    let mut buckets: BTreeMap<i64, Vec<(i64, u8)>> = BTreeMap::new();
+    let mut cursors: Vec<MemberCursor<'_>> =
+        sources.iter().map(|&s| MemberCursor::new(s)).collect();
+    // `timestamps` is strictly increasing, so computed `reset` buckets are non-decreasing.
+    let mut buckets: Vec<(i64, Vec<(i64, u8)>)> = Vec::new();
     for t in timestamps {
         let mut sum = 0u64;
         let mut count = 0u64;
-        for series in sources {
-            if let Some(used) = member_used_at(series, t) {
+        for cursor in &mut cursors {
+            if let Some(used) = cursor.used_at(t) {
                 sum += u64::from(used);
                 count += 1;
             }
@@ -285,7 +358,11 @@ fn merge_history_series(id: &str, sources: &[&Series]) -> Option<Series> {
             (anchor_reset - t - 1) / period_secs
         };
         let reset = anchor_reset - bucket_index * period_secs;
-        buckets.entry(reset).or_default().push((t, avg));
+        if let Some((_, pts)) = buckets.last_mut().filter(|(r, _)| *r == reset) {
+            pts.push((t, avg));
+        } else {
+            buckets.push((reset, vec![(t, avg)]));
+        }
     }
 
     let cycles: Vec<Cycle> = buckets
@@ -762,5 +839,377 @@ mod tests {
             (178, 200)
         );
         assert_eq!(codex_with_luna.segments[0].remaining, 88);
+    }
+
+    fn merge_history_series_reference(id: &str, sources: &[&Series]) -> Option<Series> {
+        let mut timestamps: Vec<i64> = sources
+            .iter()
+            .flat_map(|s| s.cycles.iter())
+            .flat_map(|c| c.points.iter().map(|&(t, _)| t))
+            .collect();
+        timestamps.sort_unstable();
+        timestamps.dedup();
+        if timestamps.is_empty() {
+            return None;
+        }
+
+        let anchor_reset = sources
+            .iter()
+            .flat_map(|s| s.cycles.iter().map(|c| c.reset))
+            .max()?;
+        let period_secs = infer_period_secs(id, sources).max(3_600);
+
+        let mut buckets: BTreeMap<i64, Vec<(i64, u8)>> = BTreeMap::new();
+        for t in timestamps {
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for series in sources {
+                if let Some(used) = member_used_at(series, t) {
+                    sum += u64::from(used);
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                continue;
+            }
+            let avg = ((sum + count / 2) / count).min(100) as u8;
+            let bucket_index = if t >= anchor_reset {
+                0
+            } else {
+                (anchor_reset - t - 1) / period_secs
+            };
+            let reset = anchor_reset - bucket_index * period_secs;
+            buckets.entry(reset).or_default().push((t, avg));
+        }
+
+        let cycles: Vec<Cycle> = buckets
+            .into_iter()
+            .filter_map(|(reset, raw_points)| {
+                let last = raw_points.last()?.0;
+                let mut points: Vec<(i64, u8)> = Vec::with_capacity(raw_points.len());
+                for (index, &(t, used)) in raw_points.iter().enumerate() {
+                    let is_last = index + 1 == raw_points.len();
+                    if points.last().is_none_or(|&(_, prev)| prev != used) || is_last {
+                        points.push((t, used));
+                    }
+                }
+                Some(Cycle {
+                    reset,
+                    last,
+                    points,
+                })
+            })
+            .collect();
+        if cycles.is_empty() {
+            return None;
+        }
+
+        Some(Series {
+            id: id.to_owned(),
+            title: sources.iter().find_map(|s| s.title.clone()),
+            cycles,
+            imported: sources.iter().all(|s| s.imported),
+        })
+    }
+
+    fn series_fixture(id: &str, title: Option<&str>, imported: bool, cycles: Vec<Cycle>) -> Series {
+        Series {
+            id: id.into(),
+            title: title.map(str::to_owned),
+            cycles,
+            imported,
+        }
+    }
+
+    fn assert_matches_reference(id: &str, raw: &[Series]) {
+        let refs: Vec<&Series> = raw.iter().collect();
+        assert_eq!(
+            merge_history_series(id, &refs),
+            merge_history_series_reference(id, &refs),
+            "mismatch for id={id}, sources={raw:#?}"
+        );
+    }
+
+    #[test]
+    fn merge_history_series_matches_reference_on_gaps_and_endpoints() {
+        let s1 = series_fixture(
+            "session",
+            Some("Session"),
+            false,
+            vec![
+                Cycle {
+                    reset: 18_000,
+                    last: 10_000,
+                    points: vec![(1_000, 20), (10_000, 80)],
+                },
+                // Gap after 18_000 until 25_000; exact endpoint points at 18_000 and 18_001.
+                Cycle {
+                    reset: 36_000,
+                    last: 36_500, // `last > reset` extends cycle_end and last_end
+                    points: vec![(25_000, 10), (36_000, 40), (36_500, 50)],
+                },
+            ],
+        );
+        let s2 = series_fixture(
+            "session",
+            None,
+            false,
+            vec![
+                Cycle {
+                    reset: 18_000,
+                    last: 18_000,
+                    points: vec![
+                        (500, 15),
+                        (1_000, 30),
+                        (18_000, 60),
+                        (18_001, 70),
+                        (24_999, 90),
+                    ],
+                },
+                Cycle {
+                    reset: 36_000,
+                    last: 37_000,
+                    points: vec![(25_000, 50), (36_500, 70), (36_501, 80), (37_000, 80)],
+                },
+            ],
+        );
+        assert_matches_reference("session", &[s1, s2]);
+    }
+
+    #[test]
+    fn merge_history_series_matches_reference_on_empty_irregular_and_duplicate_cycles() {
+        // Empty first cycle still contributes sample timestamps from later cycles,
+        // while its own `member_used_at` returns `None`.
+        let empty_first = series_fixture(
+            "5h",
+            None,
+            true,
+            vec![
+                Cycle {
+                    reset: 18_000,
+                    last: 18_000,
+                    points: vec![],
+                },
+                Cycle {
+                    reset: 36_000,
+                    last: 25_000,
+                    points: vec![(20_000, 99), (25_000, 99)],
+                },
+            ],
+        );
+        // Duplicate timestamps, shadowed duplicate cycle starts, empty middle and trailing cycles,
+        // overlapping points past next cycle start, and `cycle_start > cycle_end`.
+        let irregular = series_fixture(
+            "5h",
+            Some("Irregular"),
+            true,
+            vec![
+                Cycle {
+                    reset: 18_000,
+                    last: 18_000,
+                    points: vec![(1_000, 10), (1_000, 40), (22_000, 75)],
+                },
+                Cycle {
+                    reset: 18_000,
+                    last: 18_000,
+                    points: vec![],
+                },
+                Cycle {
+                    reset: 20_000,
+                    last: 15_000,
+                    points: vec![(1_000, 55), (12_000, 120)],
+                },
+                Cycle {
+                    reset: 21_000,
+                    last: 21_000,
+                    points: vec![(23_000, 88)], // cycle_start > cycle_end -> Some(0)
+                },
+                Cycle {
+                    reset: 40_000,
+                    last: 40_000,
+                    points: vec![], // empty trailing cycle extends last_end to 40_000
+                },
+            ],
+        );
+        // `first_ts > last_end` always yields `None` but still contributes sample timestamps.
+        let inverted_bounds = series_fixture(
+            "5h",
+            None,
+            true,
+            vec![
+                Cycle {
+                    reset: 10_000,
+                    last: 10_000,
+                    points: vec![(30_000, 50)],
+                },
+                Cycle {
+                    reset: 5_000,
+                    last: 5_000,
+                    points: vec![(35_000, 60)],
+                },
+            ],
+        );
+        assert_matches_reference(
+            "5h",
+            &[empty_first.clone(), irregular.clone(), inverted_bounds],
+        );
+        assert_matches_reference("5h", &[empty_first]);
+        assert_matches_reference("5h", &[]);
+
+        // `last_end == i64::MAX` must not overflow when emitting post-end transitions.
+        let max_end = series_fixture(
+            "5h",
+            None,
+            false,
+            vec![Cycle {
+                reset: i64::MAX,
+                last: i64::MAX,
+                points: vec![(i64::MAX - 10, 25), (i64::MAX, 75)],
+            }],
+        );
+        assert_matches_reference("5h", &[max_end]);
+    }
+
+    #[test]
+    fn merge_history_series_matches_reference_on_unsorted_imported_fallback() {
+        let sorted = series_fixture(
+            "weekly",
+            Some("Sorted"),
+            false,
+            vec![
+                Cycle {
+                    reset: 604_800,
+                    last: 600_000,
+                    points: vec![(10_000, 10), (300_000, 50), (600_000, 80)],
+                },
+                Cycle {
+                    reset: 1_209_600,
+                    last: 1_100_000,
+                    points: vec![(700_000, 20), (1_100_000, 60)],
+                },
+            ],
+        );
+        let unsorted_points = series_fixture(
+            "weekly",
+            None,
+            true,
+            vec![Cycle {
+                reset: 604_800,
+                last: 604_800,
+                points: vec![(100_000, 20), (400_000, 70), (200_000, 90)],
+            }],
+        );
+        let unsorted_cycles = series_fixture(
+            "weekly",
+            None,
+            true,
+            vec![
+                Cycle {
+                    reset: 604_800,
+                    last: 604_800,
+                    points: vec![(50_000, 30)],
+                },
+                Cycle {
+                    reset: 1_209_600,
+                    last: 1_209_600,
+                    points: vec![(900_000, 60)],
+                },
+                // Out-of-order cycle start appearing after a cycle that starts past last_end.
+                Cycle {
+                    reset: 800_000,
+                    last: 800_000,
+                    points: vec![(250_000, 45), (500_000, 85)],
+                },
+            ],
+        );
+        assert_matches_reference("weekly", &[sorted, unsorted_points, unsorted_cycles]);
+    }
+
+    #[test]
+    fn merge_history_series_differential_fuzz_matches_reference() {
+        struct XorShift64(u64);
+        impl XorShift64 {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn range(&mut self, lo: i64, hi: i64) -> i64 {
+                lo + (self.next() % ((hi - lo + 1) as u64)) as i64
+            }
+        }
+
+        let mut rng = XorShift64(0x9E37_79B9_7F4A_7C15);
+        let ids = ["5h", "session", "weekly", "monthly", "custom"];
+
+        for _ in 0..1_000 {
+            let member_count = rng.range(0, 6) as usize;
+            let id = ids[(rng.next() as usize) % ids.len()];
+            let mut raw = Vec::with_capacity(member_count);
+            for idx in 0..member_count {
+                let mode = rng.next() % 5;
+                let cycle_count = rng.range(0, 7) as usize;
+                let mut cycles = Vec::with_capacity(cycle_count);
+                let mut base_t = rng.range(-50_000, 50_000);
+                for _ in 0..cycle_count {
+                    let point_count = if (mode == 2 || mode == 4) && rng.next().is_multiple_of(4) {
+                        0
+                    } else {
+                        rng.range(0, 6) as usize
+                    };
+                    let mut points = Vec::with_capacity(point_count);
+                    let mut t = base_t;
+                    for _ in 0..point_count {
+                        match mode {
+                            0 => t += rng.range(1, 500),
+                            1 => t += rng.range(0, 2_000),
+                            2 => t += rng.range(0, 5),
+                            3 => t = base_t + rng.range(-500, 1_000),
+                            _ => t = rng.range(-100, 100),
+                        }
+                        let used = if rng.next().is_multiple_of(20) {
+                            rng.range(0, 255) as u8
+                        } else {
+                            rng.range(0, 100) as u8
+                        };
+                        points.push((t, used));
+                    }
+                    let reset = match mode {
+                        0 => base_t + 18_000,
+                        1 => base_t + rng.range(-500, 25_000),
+                        2 => base_t + rng.range(-10, 20),
+                        3 => base_t + rng.range(-1_000, 20_000),
+                        _ => rng.range(-100, 100),
+                    };
+                    let last = if rng.next().is_multiple_of(3) {
+                        points.last().map_or(reset, |&(pt, _)| pt)
+                    } else {
+                        reset + rng.range(-20, 20)
+                    };
+                    cycles.push(Cycle {
+                        reset,
+                        last,
+                        points,
+                    });
+                    match mode {
+                        0 => base_t += 18_000 + rng.range(-100, 100),
+                        1 => base_t += rng.range(0, 30_000),
+                        2 => base_t += rng.range(0, 5),
+                        3 => base_t += rng.range(-10_000, 20_000),
+                        _ => base_t = rng.range(-100, 100),
+                    }
+                }
+                raw.push(Series {
+                    id: id.into(),
+                    title: rng.next().is_multiple_of(3).then(|| format!("t{idx}")),
+                    cycles,
+                    imported: rng.next().is_multiple_of(2),
+                });
+            }
+            assert_matches_reference(id, &raw);
+        }
     }
 }
