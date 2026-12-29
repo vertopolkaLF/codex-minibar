@@ -368,9 +368,7 @@ mod tests {
     use std::fs;
 
     fn store() -> ProviderStore {
-        let store = ProviderStore {
-            conn: Connection::open_in_memory().unwrap(),
-        };
+        let store = ProviderStore::from_conn(Connection::open_in_memory().unwrap());
         store.migrate().unwrap();
         store
     }
