@@ -420,7 +420,7 @@ impl Bridge {
         self.drain_usage_actions();
         if let Err(error) = self
             .tray
-            .refresh_system_theme(&self.widgets, &self.state.current_limits().for_display())
+            .refresh_system_theme_lazy(&self.widgets, || self.state.current_limits().for_display())
         {
             self.ui.set_popup_error(error.to_string());
             self.ui_changed = true;

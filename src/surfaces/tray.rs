@@ -568,6 +568,20 @@ fn render_fallback_lines(lines: &[(String, [u8; 3])], right_align: bool) -> Vec<
     pixels
 }
 
+fn system_theme_changed(
+    next_check: &mut std::time::Instant,
+    uses_light_theme: bool,
+    interval: std::time::Duration,
+    now: std::time::Instant,
+    read_light_theme: impl FnOnce() -> bool,
+) -> bool {
+    if now < *next_check {
+        return false;
+    }
+    *next_check = now + interval;
+    read_light_theme() != uses_light_theme
+}
+
 #[cfg(windows)]
 mod platform {
     use anyhow::{Context, Result};
@@ -669,6 +683,8 @@ mod platform {
             Ok(())
         }
 
+        const THEME_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+
         /// Refresh only when Windows changes between light and dark. The
         /// polling guard keeps registry reads cheap while repainting existing
         /// icons in place within a quarter second of a theme switch.
@@ -677,14 +693,34 @@ mod platform {
             widgets: &[TrayWidget],
             limits: &ProviderLimits,
         ) -> Result<()> {
-            if Instant::now() < self.next_theme_check {
-                return Ok(());
-            }
-            self.next_theme_check = Instant::now() + Duration::from_millis(250);
-            if crate::platform::win32::shell_uses_light_theme() == self.uses_light_theme {
+            if !self.theme_changed() {
                 return Ok(());
             }
             self.sync(widgets, limits, self.update_available)
+        }
+
+        /// Same as [`Self::refresh_system_theme`], computing `limits` only
+        /// when a theme change triggers a sync.
+        pub(crate) fn refresh_system_theme_lazy(
+            &mut self,
+            widgets: &[TrayWidget],
+            limits: impl FnOnce() -> ProviderLimits,
+        ) -> Result<()> {
+            if !self.theme_changed() {
+                return Ok(());
+            }
+            let limits = limits();
+            self.sync(widgets, &limits, self.update_available)
+        }
+
+        fn theme_changed(&mut self) -> bool {
+            system_theme_changed(
+                &mut self.next_theme_check,
+                self.uses_light_theme,
+                Self::THEME_CHECK_INTERVAL,
+                Instant::now(),
+                crate::platform::win32::shell_uses_light_theme,
+            )
         }
 
         /// Recreate after an order change: Windows assigns the newest icon next
@@ -981,20 +1017,42 @@ mod platform {
             Ok(())
         }
 
+        const THEME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
         /// Repaints when the panel switches between light and dark.
         pub fn refresh_system_theme(
             &mut self,
             widgets: &[TrayWidget],
             limits: &ProviderLimits,
         ) -> Result<()> {
-            if Instant::now() < self.next_theme_check {
-                return Ok(());
-            }
-            self.next_theme_check = Instant::now() + Duration::from_secs(1);
-            if crate::platform::win32::shell_uses_light_theme() == self.uses_light_theme {
+            if !self.theme_changed() {
                 return Ok(());
             }
             self.sync(widgets, limits, self.update_available)
+        }
+
+        /// Same as [`Self::refresh_system_theme`], computing `limits` only
+        /// when a theme change triggers a sync.
+        pub(crate) fn refresh_system_theme_lazy(
+            &mut self,
+            widgets: &[TrayWidget],
+            limits: impl FnOnce() -> ProviderLimits,
+        ) -> Result<()> {
+            if !self.theme_changed() {
+                return Ok(());
+            }
+            let limits = limits();
+            self.sync(widgets, &limits, self.update_available)
+        }
+
+        fn theme_changed(&mut self) -> bool {
+            system_theme_changed(
+                &mut self.next_theme_check,
+                self.uses_light_theme,
+                Self::THEME_CHECK_INTERVAL,
+                Instant::now(),
+                crate::platform::win32::shell_uses_light_theme,
+            )
         }
 
         /// Recreates every item so hosts lay them out in the new order.
@@ -1496,5 +1554,59 @@ mod tests {
         let truncated = truncate_tooltip(&value);
         assert!(truncated.encode_utf16().count() <= 127);
         assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn system_theme_gate_skips_until_interval_and_theme_change() {
+        use std::time::{Duration, Instant};
+
+        let interval = Duration::from_millis(250);
+        let base = Instant::now();
+        let mut next_check = base + interval;
+        let mut theme_reads = 0usize;
+
+        // Inside the polling gate: skips reading the OS theme and keeps the deadline.
+        assert!(!system_theme_changed(
+            &mut next_check,
+            false,
+            interval,
+            base + Duration::from_millis(100),
+            || {
+                theme_reads += 1;
+                true
+            },
+        ));
+        assert_eq!(theme_reads, 0);
+        assert_eq!(next_check, base + interval);
+
+        // Past the gate with unchanged theme: reads theme once and rearms the gate.
+        let t1 = base + interval;
+        assert!(!system_theme_changed(
+            &mut next_check,
+            false,
+            interval,
+            t1,
+            || {
+                theme_reads += 1;
+                false
+            },
+        ));
+        assert_eq!(theme_reads, 1);
+        assert_eq!(next_check, t1 + interval);
+
+        // Past the gate with flipped theme: reads theme once, rearms gate, signals sync.
+        let t2 = t1 + interval;
+        assert!(system_theme_changed(
+            &mut next_check,
+            false,
+            interval,
+            t2,
+            || {
+                theme_reads += 1;
+                true
+            },
+        ));
+        assert_eq!(theme_reads, 2);
+        assert_eq!(next_check, t2 + interval);
     }
 }
