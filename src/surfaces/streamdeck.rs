@@ -491,7 +491,11 @@ fn handle_request(
                 None => None,
             };
             match commands_tx.send(Command::OpenPopup { target }) {
-                Ok(()) => Response::Accepted { ok: true },
+                Ok(()) => {
+                    #[cfg(windows)]
+                    super::taskbar::wake_bridge();
+                    Response::Accepted { ok: true }
+                }
                 Err(error) => Response::Error {
                     ok: false,
                     error: format!("queue popup action: {error}"),

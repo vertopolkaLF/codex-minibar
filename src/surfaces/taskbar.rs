@@ -97,17 +97,19 @@ fn post_action(action: Action) {
         actions.push(action);
     }
     #[cfg(windows)]
-    {
-        let thread = BRIDGE_THREAD.load(Ordering::SeqCst);
-        if thread != 0 {
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
-                    thread,
-                    windows_sys::Win32::UI::WindowsAndMessaging::WM_NULL,
-                    0,
-                    0,
-                );
-            }
+    wake_bridge();
+}
+
+/// Interrupt the idle message wait after queuing an action. If the thread
+/// or its message queue isn't ready, the regular poll still drains the action.
+#[cfg(windows)]
+pub(super) fn wake_bridge() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
+
+    let thread = BRIDGE_THREAD.load(Ordering::SeqCst);
+    if thread != 0 {
+        unsafe {
+            PostThreadMessageW(thread, WM_NULL, 0, 0);
         }
     }
 }
