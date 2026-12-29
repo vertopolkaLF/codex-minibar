@@ -14,7 +14,7 @@ use windows_sys::Win32::{
     System::Threading::WaitForSingleObject,
 };
 
-type DirectoryId = (u32, u32, u32);
+pub(super) type DirectoryId = (u32, u32, u32);
 
 fn plain_directory(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|meta| {
@@ -24,7 +24,6 @@ fn plain_directory(path: &Path) -> bool {
 
 pub(super) struct Watch {
     change: Change,
-    id: DirectoryId,
     scanned: Instant,
     last_tick: SystemTime,
     paths: BTreeSet<PathBuf>,
@@ -42,6 +41,7 @@ impl Reader {
         // An explicitly linked projects root may be retargeted. Walk its
         // canonical target on every tick, just as before notifications.
         if !plain_directory(configured) {
+            self.root_ids.remove(root);
             discover(root, now, paths);
             return;
         }
@@ -50,8 +50,17 @@ impl Reader {
             collect(root, now, paths);
             return;
         };
+        // An incomplete walk drops the watch, but previously parsed tails
+        // survive. Match them to the directory even on the unarmed path.
+        let previous_id = self.root_ids.get(root).copied();
+        if previous_id != Some(id) {
+            self.root_ids.insert(root.to_owned(), id);
+            if previous_id.is_some() {
+                self.files.retain(|path, _| !path.starts_with(root));
+            }
+        }
         let change = match previous {
-            Some(mut watch) if watch.id == id => {
+            Some(mut watch) if previous_id == Some(id) => {
                 let Some(changed) = watch.change.poll() else {
                     collect(root, now, paths);
                     return;
@@ -64,10 +73,7 @@ impl Reader {
                 }
                 watch.change
             }
-            old => {
-                if old.is_some() {
-                    self.files.retain(|path, _| !path.starts_with(root));
-                }
+            _ => {
                 let Some(change) = Change::open(root, &dir) else {
                     collect(root, now, paths);
                     return;
@@ -78,7 +84,6 @@ impl Reader {
         // Arm before walking so changes during the walk wake the next tick.
         let mut watch = Watch {
             change,
-            id,
             scanned: Instant::now(),
             last_tick: now,
             paths: BTreeSet::new(),
@@ -86,8 +91,12 @@ impl Reader {
         // The path can be replaced between opening the notification handle
         // and enumerating the tree. Never cache that walk under the old ID.
         let complete = collect(root, now, &mut watch.paths);
-        if directory(root).is_none_or(|(_, current)| current != id) {
+        let current_id = directory(root).map(|(_, current)| current);
+        if current_id != Some(id) {
             self.files.retain(|path, _| !path.starts_with(root));
+            if let Some(current) = current_id {
+                self.root_ids.insert(root.to_owned(), current);
+            }
             if plain_directory(root) {
                 collect(root, now, paths);
             }
@@ -334,6 +343,8 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         expect(&[]);
         assert!(reader.watches.is_empty());
+        assert!(reader.root_ids.is_empty());
+        assert!(reader.files.is_empty());
     }
 
     #[test]
@@ -388,13 +399,13 @@ mod tests {
         let rows = scan(&mut reader, &sources, SystemTime::now());
         assert_eq!(rows[&sources[2].provider][0].id, "work");
         assert!(scan(&mut reader, &sources[..2], SystemTime::now()).is_empty());
-        assert!(
-            !reader
-                .watches
-                .contains_key(&other.join("projects").canonicalize().unwrap())
-        );
+        let removed = other.join("projects").canonicalize().unwrap();
+        assert!(!reader.watches.contains_key(&removed));
+        assert!(!reader.root_ids.contains_key(&removed));
+        assert!(reader.files.is_empty());
         scan(&mut reader, &[], SystemTime::now());
         assert!(reader.watches.is_empty());
+        assert!(reader.root_ids.is_empty());
     }
 
     #[test]
@@ -416,6 +427,45 @@ mod tests {
         start(&root.join("inside.jsonl"), "inside");
         expect_ids(&mut reader, &sources, &["inside"]);
         assert!(reader.watches.is_empty());
+        let root = root.canonicalize().unwrap();
+        if let Some((_, id)) = directory(&root) {
+            assert_eq!(reader.root_ids.get(&root), Some(&id));
+        }
+    }
+
+    #[test]
+    fn replacing_an_unwatched_root_invalidates_matching_file_stamps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("projects");
+        fs::create_dir(&root).unwrap();
+        let Some((_, id)) = directory(&root.canonicalize().unwrap()) else {
+            return;
+        };
+        let mut reader = Reader::default();
+        let sources = [source(tmp.path())];
+        let path = root.join("inside.jsonl");
+        start(&path, "inside");
+        expect_ids(&mut reader, &sources, &["inside"]);
+        // Simulate losing the watch without needing symlink privileges.
+        reader.watches.clear();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let replacement = fs::read_to_string(&path)
+            .unwrap()
+            .replace("inside", "second");
+        fs::rename(&root, tmp.path().join("archived")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(&path, replacement).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let rows = scan(&mut reader, &sources, SystemTime::now());
+        assert_eq!(rows[&sources[0].provider][0].id, "second");
+        let root = root.canonicalize().unwrap();
+        assert_ne!(reader.root_ids[&root], id);
+        assert_eq!(reader.root_ids[&root], directory(&root).unwrap().1);
     }
 
     #[test]
@@ -441,6 +491,7 @@ mod tests {
         let sources = [source(tmp.path())];
         expect_ids(&mut reader, &sources, &["shared"]);
         assert!(reader.watches.is_empty());
+        assert!(reader.root_ids.is_empty());
         symlink_dir(&shared, shared.join("cycle")).unwrap();
         start(&shared.join("t.jsonl"), "new");
         expect_ids(&mut reader, &sources, &["shared", "new"]);
@@ -451,5 +502,6 @@ mod tests {
         symlink_dir(other, root).unwrap();
         expect_ids(&mut reader, &sources, &["other"]);
         assert!(reader.watches.is_empty());
+        assert!(reader.root_ids.is_empty());
     }
 }

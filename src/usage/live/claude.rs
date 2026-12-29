@@ -11,6 +11,8 @@ pub(super) struct Reader {
     files: BTreeMap<PathBuf, Tail<Transcript>>,
     #[cfg(windows)]
     watches: BTreeMap<PathBuf, notify::Watch>,
+    #[cfg(windows)]
+    root_ids: BTreeMap<PathBuf, notify::DirectoryId>,
 }
 
 impl Reader {
@@ -58,7 +60,10 @@ impl Reader {
         }
         self.files = next;
         #[cfg(windows)]
-        self.watches.retain(|root, _| roots.contains(root));
+        {
+            self.watches.retain(|root, _| roots.contains(root));
+            self.root_ids.retain(|root, _| roots.contains(root));
+        }
     }
 }
 
