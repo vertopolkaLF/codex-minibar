@@ -3616,35 +3616,35 @@ mod tests {
         let store = test_store(&dir.path().join("plans.sqlite"));
         store.migrate().unwrap();
 
-        // Verify zero secondary indexes and zero triggers were added to usage_events.
-        let mut idx_stmt = store
+        // Other features may index usage_events. A cold count and a cache hit
+        // must both work without changing the database schema.
+        store
             .conn
-            .prepare("PRAGMA index_list('usage_events')")
-            .unwrap();
-        let secondary_indexes: Vec<String> = idx_stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(1)?, row.get::<_, String>(3)?))
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-            .into_iter()
-            .filter(|(_, origin)| origin == "c")
-            .map(|(name, _)| name)
-            .collect();
-        assert!(
-            secondary_indexes.is_empty(),
-            "expected no secondary index on usage_events, got: {secondary_indexes:?}"
-        );
-        let triggers: i64 = store
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='usage_events'",
-                [],
-                |r| r.get(0),
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS usage_events_unpriced ON usage_events(priced_requests)
+             WHERE requests > 0 AND priced_requests = 0 AND model IS NOT NULL;",
             )
             .unwrap();
-        assert_eq!(triggers, 0, "expected zero triggers on usage_events");
+        let schema_version = || {
+            store
+                .conn
+                .query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = schema_version();
+        for _ in 0..2 {
+            assert_eq!(
+                store
+                    .count_event_session_paths(
+                        "claude",
+                        "2026-12-28T00:00:00+00:00",
+                        "2026-12-29T00:00:00+00:00"
+                    )
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(schema_version(), before);
 
         let mut stmt = store
             .conn
