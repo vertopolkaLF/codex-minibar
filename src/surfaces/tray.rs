@@ -308,7 +308,7 @@ fn render_text_lines(lines: &[(String, [u8; 3])], right_align: bool) -> Vec<u8> 
         .map(|(line, _)| line.as_str())
         .collect::<Vec<_>>();
     let font_size = text_font_size(&line_refs);
-    let fonts = [font.clone()];
+    let fonts = [font];
     let mut pixels = vec![0; ICON_SIZE * ICON_SIZE * 4];
     let line_height = ICON_SIZE as f32 / lines.len().max(1) as f32;
     // Advance widths, not ink bounds: those differ per glyph ("3" vs "8") and
