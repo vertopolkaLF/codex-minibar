@@ -215,6 +215,14 @@ struct GoKeyRead {
     value: Option<String>,
 }
 
+#[derive(Default)]
+struct GoRateLimit {
+    /// One-shot signal for the worker, including partial 429s.
+    pending: AtomicBool,
+    /// The first poll after a 429 can be a manual refresh during cooldown.
+    serial_probe: AtomicBool,
+}
+
 #[derive(Clone)]
 pub struct OpenCodeClient {
     catalog: Catalog,
@@ -224,9 +232,7 @@ pub struct OpenCodeClient {
     keys: Vec<TrackedKey>,
     agent: ureq::Agent,
     cancelled: Arc<AtomicBool>,
-    /// Set when any key's usage request was rate limited, even if another key
-    /// still produced the instance's aggregate sample.
-    rate_limited: Arc<AtomicBool>,
+    go_rate_limit: Arc<GoRateLimit>,
 }
 
 impl OpenCodeClient {
@@ -241,7 +247,7 @@ impl OpenCodeClient {
                 .max_idle_connections_per_host(if catalog == Catalog::Go { 2 } else { 1 })
                 .build(),
             cancelled: Arc::new(AtomicBool::new(false)),
-            rate_limited: Arc::new(AtomicBool::new(false)),
+            go_rate_limit: Arc::default(),
         })
     }
 
@@ -343,6 +349,22 @@ impl OpenCodeClient {
             self.check_go_poll_active()?;
             return Ok(snapshot.into_iter().collect());
         }
+        if self.go_rate_limit.serial_probe.load(Ordering::Relaxed) {
+            let mut snapshots = Vec::with_capacity(reads.len());
+            while let Some(read) = self.next_go_key(&mut reads)? {
+                snapshots.push(fetch(read));
+            }
+            // A cancelled or entirely failed poll tells us nothing about
+            // recovery. A sibling's 429 still wins over a successful sample.
+            if !self.go_rate_limit.pending.load(Ordering::Relaxed)
+                && snapshots.iter().any(|row| row.error.is_none())
+            {
+                self.go_rate_limit
+                    .serial_probe
+                    .store(false, Ordering::Relaxed);
+            }
+            return Ok(snapshots);
+        }
 
         std::thread::scope(|scope| {
             // Drop both channels before the scope joins on early cancellation.
@@ -362,7 +384,7 @@ impl OpenCodeClient {
                 if helper.is_err()
                     || read.value.is_none()
                     || reads.len() == 0
-                    || self.rate_limited.load(Ordering::Relaxed)
+                    || self.go_rate_limit.pending.load(Ordering::Relaxed)
                 {
                     snapshots.push(fetch(read));
                     continue;
@@ -458,7 +480,10 @@ impl OpenCodeClient {
     /// reports, so the provider's pause is honoured.
     fn note_rate_limit(&self, error: &anyhow::Error) {
         if http_status_of(error) == Some(429) {
-            self.rate_limited.store(true, Ordering::Relaxed);
+            self.go_rate_limit.pending.store(true, Ordering::Relaxed);
+            self.go_rate_limit
+                .serial_probe
+                .store(true, Ordering::Relaxed);
         }
     }
 
@@ -569,7 +594,7 @@ impl LimitProvider for OpenCodeClient {
     }
 
     fn take_rate_limit_response(&mut self) -> bool {
-        self.rate_limited.swap(false, Ordering::Relaxed)
+        self.go_rate_limit.pending.swap(false, Ordering::Relaxed)
     }
 }
 
@@ -1316,6 +1341,63 @@ mod tests {
             );
         }
         assert!(client.take_rate_limit_response());
+        assert!(!client.take_rate_limit_response());
+    }
+
+    #[test]
+    fn go_429_requires_a_serial_sample_without_another_429_before_overlap() {
+        let mut client =
+            OpenCodeClient::new(ProviderId::primary(ProviderKind::OpenCodeGo)).unwrap();
+        let caller = std::thread::current().id();
+        client.note_rate_limit(&anyhow::Error::new(HttpStatusError(429)));
+        for limited in [true, false] {
+            assert!(client.take_rate_limit_response());
+            assert!(!client.take_rate_limit_response());
+            let reads = ["first", "second"].into_iter().map(go_read);
+            let rows = client
+                .read_go_keys(reads, |id| {
+                    assert_eq!(std::thread::current().id(), caller);
+                    if limited && id == "first" {
+                        return Err(HttpStatusError(429).into());
+                    }
+                    Ok(r#"{"rolling":{"percent":12}}"#.into())
+                })
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].error.is_some(), limited);
+            assert_eq!(rows[1].rolling.used_percent, Some(12));
+        }
+        assert!(!client.take_rate_limit_response());
+        assert!(!client.go_rate_limit.serial_probe.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn cancelled_missing_and_failed_go_reads_preserve_the_serial_probe() {
+        let mut client =
+            OpenCodeClient::new(ProviderId::primary(ProviderKind::OpenCodeGo)).unwrap();
+        client.note_rate_limit(&anyhow::Error::new(HttpStatusError(429)));
+        assert!(client.take_rate_limit_response());
+        let reads = || ["first", "second"].into_iter().map(go_read);
+        let result = client.read_go_keys(reads(), |id| {
+            assert_eq!(id, "first");
+            client.cancelled.store(true, Ordering::Release);
+            Ok(r#"{"rolling":{"percent":12}}"#.into())
+        });
+        assert!(result.is_err());
+        assert!(client.go_rate_limit.serial_probe.load(Ordering::Relaxed));
+        client.cancelled.store(false, Ordering::Release);
+
+        let missing = reads().map(|mut read| {
+            read.value = None;
+            read.snapshot.error = Some("No saved value".into());
+            read
+        });
+        client
+            .read_go_keys(missing, |_| panic!("missing key"))
+            .unwrap();
+        assert!(client.go_rate_limit.serial_probe.load(Ordering::Relaxed));
+        client.read_go_keys(reads(), |_| bail!("offline")).unwrap();
+        assert!(client.go_rate_limit.serial_probe.load(Ordering::Relaxed));
         assert!(!client.take_rate_limit_response());
     }
 
