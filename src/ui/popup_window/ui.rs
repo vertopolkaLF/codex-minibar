@@ -338,6 +338,11 @@ fn open_windows_host(
                 });
                 win32::park_hidden(hwnd);
                 cx.spawn(async move |cx| prewarm(window, cx).await).detach();
+                #[cfg(feature = "warp-start")]
+                if let Some(startup) = gpui_renderer_d3d11::GpuWarmup::take(gpu_startup::wake) {
+                    cx.spawn(async move |cx| gpu_startup::run(window, startup, cx).await)
+                        .detach();
+                }
             }
         }
         while let Some(command) = commands.next().await {
@@ -350,6 +355,9 @@ fn open_windows_host(
     })
     .detach();
 }
+
+#[cfg(all(windows, feature = "warp-start"))]
+mod gpu_startup;
 
 #[cfg(windows)]
 fn reposition_windows_host(window: &gpui::WindowHandle<PopupRoot>, cx: &mut gpui::AsyncApp) {

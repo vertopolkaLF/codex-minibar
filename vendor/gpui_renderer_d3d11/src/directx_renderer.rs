@@ -157,6 +157,40 @@ struct DirectComposition {
     comp_visual: IDCompositionVisual,
 }
 
+/// A detached composition chain for the parked (one physical pixel) popup.
+/// No HWND, DirectComposition target or live context crosses to the worker.
+#[cfg(feature = "warp-start")]
+pub struct PreparedGpu {
+    session: DirectXDevices,
+    devices: DirectXRendererDevices,
+    resources: DirectXResources,
+    globals: DirectXGlobalElements,
+    pipelines: DirectXRenderPipelines,
+}
+
+#[cfg(feature = "warp-start")]
+impl PreparedGpu {
+    pub fn prepare() -> Result<Self> {
+        let session = DirectXDevices::for_mode(false)?;
+        let desc = unsafe { session.adapter.GetDesc1()? };
+        anyhow::ensure!(
+            desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0,
+            "No hardware D3D11 adapter"
+        );
+        let devices = DirectXRendererDevices::new(&session, false)?;
+        let resources = DirectXResources::new(&devices, 1, 1, HWND::default(), false)?;
+        let globals = DirectXGlobalElements::new(&devices.device)?;
+        let pipelines = DirectXRenderPipelines::new(&devices.device)?;
+        Ok(Self {
+            session,
+            devices,
+            resources,
+            globals,
+            pipelines,
+        })
+    }
+}
+
 impl DirectXRendererDevices {
     pub(crate) fn new(
         directx_devices: &DirectXDevices,
@@ -190,12 +224,46 @@ impl DirectXRendererDevices {
 }
 
 impl D3D11Renderer {
+    #[cfg(feature = "warp-start")]
+    pub(crate) fn parked(&self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        (self.width, self.height) == (1, 1) && !unsafe { IsWindowVisible(self.hwnd) }.as_bool()
+    }
+
+    #[cfg(feature = "warp-start")]
+    pub(crate) fn install_parked(&mut self, gpu: PreparedGpu) -> Result<DirectXDevices> {
+        anyhow::ensure!(
+            self.parked() && !self.invalidate_devices.load(Ordering::Acquire),
+            "Popup is not parked"
+        );
+        unsafe { gpu.devices.device.GetDeviceRemovedReason()? };
+        let composition = self
+            .direct_composition
+            .as_ref()
+            .context("Missing composition target")?;
+        let old = self.resources.as_ref().context("Missing WARP resources")?;
+        // Keep the original target (unique per HWND/layer) and the previous
+        // chain alive until the new content commits. Never enter loss recovery.
+        if let Err(error) = composition.set_swap_chain(&gpu.resources.swap_chain) {
+            composition.set_swap_chain(&old.swap_chain).log_err();
+            return Err(error);
+        }
+        self.atlas
+            .handle_device_lost(&gpu.devices.device, &gpu.devices.device_context);
+        self.devices = Some(gpu.devices);
+        self.resources = Some(gpu.resources);
+        self.globals = gpu.globals;
+        self.pipelines = gpu.pipelines;
+        Ok(gpu.session)
+    }
+
     pub(crate) fn new(
         hwnd: HWND,
         directx_devices: &DirectXDevices,
         disable_direct_composition: bool,
         font_rendering_params: FontRenderingParams,
         invalidate_devices: Arc<AtomicBool>,
+        #[cfg(feature = "warp-start")] temporary_session: bool,
     ) -> Result<Self> {
         if disable_direct_composition {
             log::info!("Direct Composition is disabled.");
@@ -215,8 +283,16 @@ impl D3D11Renderer {
         let direct_composition = if disable_direct_composition {
             None
         } else {
-            let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
-                .context("Creating DirectComposition")?;
+            let dxgi = devices.dxgi_device.as_ref().unwrap();
+            #[cfg(feature = "warp-start")]
+            let composition = if temporary_session && directx_devices.software {
+                DirectComposition::independent(hwnd).or_else(|_| DirectComposition::new(dxgi, hwnd))
+            } else {
+                DirectComposition::new(dxgi, hwnd)
+            };
+            #[cfg(not(feature = "warp-start"))]
+            let composition = DirectComposition::new(dxgi, hwnd);
+            let composition = composition.context("Creating DirectComposition")?;
             composition
                 .set_swap_chain(&resources.swap_chain)
                 .context("Setting swap chain for DirectComposition")?;
@@ -1081,8 +1157,19 @@ impl DirectXRenderPipelines {
 }
 
 impl DirectComposition {
+    #[cfg(feature = "warp-start")]
+    fn independent(hwnd: HWND) -> Result<Self> {
+        // This visual only consumes DXGI swap chains. No CreateSurface calls,
+        // so its lifetime need not pin WARP after swapping in the GPU chain.
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice2;
+        Self::with_device(unsafe { DCompositionCreateDevice2(None)? }, hwnd)
+    }
+
     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
-        let comp_device = get_comp_device(dxgi_device)?;
+        Self::with_device(get_comp_device(dxgi_device)?, hwnd)
+    }
+
+    fn with_device(comp_device: IDCompositionDevice, hwnd: HWND) -> Result<Self> {
         // codex-minibar patch: keep GPUI on the topmost DirectComposition
         // target so the popup's rounded Acrylic/Mica backdrop visual can
         // attach to the lower (`topmost = false`) slot underneath it.

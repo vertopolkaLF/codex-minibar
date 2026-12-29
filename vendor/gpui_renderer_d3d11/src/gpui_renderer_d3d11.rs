@@ -3,6 +3,8 @@
 mod directx_atlas;
 mod directx_devices;
 mod directx_renderer;
+#[cfg(feature = "warp-start")]
+mod warmup;
 
 use std::sync::{
     Arc,
@@ -13,9 +15,12 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND;
 
-use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 pub use directx_devices::set_software_rendering;
+use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
+#[cfg(not(feature = "warp-start"))]
 pub use directx_renderer::D3D11Renderer;
+#[cfg(feature = "warp-start")]
+pub use warmup::{D3D11Renderer, GpuWarmup, Handoff, PreparedGpu};
 
 /// Text rendering preferences used by the D3D11 glyph shaders.
 #[derive(Clone, Copy)]
@@ -29,7 +34,10 @@ pub struct FontRenderingParams {
 /// Shared D3D11 devices for windows in one graphics session.
 #[derive(Clone)]
 pub struct D3D11Session {
+    #[cfg(not(feature = "warp-start"))]
     devices: DirectXDevices,
+    #[cfg(feature = "warp-start")]
+    devices: Arc<warmup::Session>,
     disable_direct_composition: bool,
     invalidate_devices: Arc<AtomicBool>,
 }
@@ -37,11 +45,22 @@ pub struct D3D11Session {
 impl D3D11Session {
     /// Creates the device set shared by the windows of a platform instance.
     pub fn new(disable_direct_composition: bool) -> Result<Self> {
+        #[cfg(feature = "warp-start")]
+        let devices = warmup::initial_devices(disable_direct_composition)?;
+        #[cfg(not(feature = "warp-start"))]
+        let devices = DirectXDevices::new().context("Creating DirectX devices")?;
         Ok(Self {
-            devices: DirectXDevices::new().context("Creating DirectX devices")?,
+            devices,
             disable_direct_composition,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    fn current_devices(&self) -> impl std::ops::Deref<Target = DirectXDevices> + '_ {
+        #[cfg(feature = "warp-start")]
+        return self.devices.active.lock();
+        #[cfg(not(feature = "warp-start"))]
+        &self.devices
     }
 
     /// Whether windows need a DirectComposition presentation target.
@@ -55,19 +74,24 @@ impl D3D11Session {
         hwnd: HWND,
         font_params: FontRenderingParams,
     ) -> Result<D3D11Renderer> {
-        D3D11Renderer::new(
+        let renderer = directx_renderer::D3D11Renderer::new(
             hwnd,
-            &self.devices,
+            &self.current_devices(),
             self.disable_direct_composition,
             font_params,
             self.invalidate_devices.clone(),
+            #[cfg(feature = "warp-start")]
+            self.devices.temporary,
         )
-        .context("Creating DirectX renderer")
+        .context("Creating DirectX renderer")?;
+        #[cfg(feature = "warp-start")]
+        let renderer = D3D11Renderer::wrap(renderer, &self.devices);
+        Ok(renderer)
     }
 
     /// Rebuilds one window's resources using the recovered session's devices.
     pub fn recover_renderer(&self, renderer: &mut D3D11Renderer) -> Result<()> {
-        renderer.handle_device_lost(&self.devices)
+        renderer.handle_device_lost(&self.current_devices())
     }
 
     /// True for snapshots of the same session, including after device replacement.
@@ -82,9 +106,20 @@ impl D3D11Session {
         on_recovered: impl Fn(&D3D11Session) + Send + 'static,
     ) -> impl FnMut() -> Result<()> + Send + 'static {
         let mut graphics = self.clone();
-        let mut software_rendering = graphics.devices.software;
+        let mut software_rendering = graphics.current_devices().software;
+        #[cfg(feature = "warp-start")]
+        if graphics.devices.temporary {
+            // Temporary WARP is not a request to change the user's GPU preference.
+            software_rendering = false;
+        }
         move || {
-            let device_lost = unsafe { graphics.devices.device.GetDeviceRemovedReason() };
+            #[cfg(feature = "warp-start")]
+            let Some(active) = graphics.devices.active.try_lock() else {
+                return Ok(());
+            };
+            #[cfg(not(feature = "warp-start"))]
+            let active = &graphics.devices;
+            let device_lost = unsafe { active.device.GetDeviceRemovedReason() };
             if let Err(error) = &device_lost {
                 log::error!("DirectX device lost detected: {error:?}");
             }
@@ -100,6 +135,16 @@ impl D3D11Session {
             if !lost && !switch {
                 return Ok(());
             }
+            #[cfg(feature = "warp-start")]
+            {
+                if graphics.devices.temporary {
+                    graphics.devices.cancelled.store(true, Ordering::Release);
+                    if !lost && active.software == requested {
+                        return Ok(());
+                    }
+                }
+                drop(active);
+            }
 
             // Recreating the device too soon after loss can leave windows blank.
             if lost {
@@ -111,7 +156,19 @@ impl D3D11Session {
             });
             match recovered {
                 Ok(devices) => {
-                    graphics.devices = devices;
+                    #[cfg(feature = "warp-start")]
+                    {
+                        if !lost
+                            && devices.software != directx_devices::software_rendering_requested()
+                        {
+                            return Ok(());
+                        }
+                        graphics.devices = warmup::Session::new(devices, false);
+                    }
+                    #[cfg(not(feature = "warp-start"))]
+                    {
+                        graphics.devices = devices;
+                    }
                     log::info!("DirectX devices successfully recreated.");
                     on_recovered(&graphics);
                     Ok(())

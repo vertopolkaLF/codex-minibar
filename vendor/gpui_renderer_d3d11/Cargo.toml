@@ -27,6 +27,7 @@ repository = "https://github.com/zed-industries/gpui"
 resolver = "2"
 
 [features]
+warp-start = []
 test-support = [
     "gpui/test-support",
     "dep:image",
