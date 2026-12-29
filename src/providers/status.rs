@@ -10,7 +10,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -222,10 +222,12 @@ pub enum ProviderStatusCommand {
         collapsed: bool,
     },
     Shutdown,
+    /// Internal completion, serialized with watch changes.
+    Fetched(ProviderKind, Result<ProviderStatus>),
 }
 
 pub struct ProviderStatusWorker {
-    pub commands: mpsc::Sender<ProviderStatusCommand>,
+    pub commands: Arc<mpsc::Sender<ProviderStatusCommand>>,
 }
 
 impl ProviderStatusWorker {
@@ -242,9 +244,45 @@ pub fn start_worker(
     publish: impl Fn(ProviderStatusSnapshot) + Send + 'static,
 ) -> ProviderStatusWorker {
     let (commands, command_receiver) = mpsc::channel();
+    let commands = Arc::new(commands);
+    let replies = Arc::downgrade(&commands);
     let watched = watched_kinds(settings);
-    thread::spawn(move || run(watched, cache_path, command_receiver, publish));
+    thread::spawn(move || {
+        let agent = http_agent();
+        run(
+            watched,
+            cache_path,
+            command_receiver,
+            STALE_AFTER,
+            move |source| {
+                let kind = source.kind;
+                let agent = agent.clone();
+                spawn_request(kind, &replies, move || fetch(&agent, &source));
+            },
+            publish,
+        );
+    });
     ProviderStatusWorker { commands }
+}
+
+// Every attempt must report completion, even when the OS refuses a new
+// thread or the fetch unwinds. Otherwise this driver stays busy forever.
+fn spawn_request(
+    kind: ProviderKind,
+    replies: &std::sync::Weak<mpsc::Sender<ProviderStatusCommand>>,
+    fetch: impl FnOnce() -> Result<ProviderStatus> + Send + 'static,
+) {
+    let sender = replies.clone();
+    if let Err(error) = thread::Builder::new().spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fetch))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("status request panicked")));
+        if let Some(tx) = sender.upgrade() {
+            let _ = tx.send(ProviderStatusCommand::Fetched(kind, result));
+        }
+    }) && let Some(tx) = replies.upgrade()
+    {
+        let _ = tx.send(ProviderStatusCommand::Fetched(kind, Err(error.into())));
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -265,68 +303,94 @@ fn run(
     mut watched: Vec<ProviderKind>,
     cache_path: PathBuf,
     commands: mpsc::Receiver<ProviderStatusCommand>,
+    stale_after: Duration,
+    request: impl Fn(Source),
     publish: impl Fn(ProviderStatusSnapshot),
 ) {
     let mut cache = load_cache(&cache_path);
     let mut known = HashMap::<ProviderKind, Known>::new();
-    let agent = http_agent();
     let mut next_refresh = Instant::now();
     crate::platform::logger::info(format!(
         "Provider status starting: watched={watched:?}, notified_ids={}",
         cache.notified_ids.len()
     ));
 
+    // One slot per registered status page. Removed drivers keep their slot
+    // until the old request finishes, even if immediately re-enabled.
+    let mut active = HashMap::<ProviderKind, bool>::new(); // kind -> still wanted
+    let mut pending = HashSet::<ProviderKind>::new();
     loop {
-        if !watched.is_empty() && next_refresh <= Instant::now() {
-            for source in sources().filter(|source| watched.contains(&source.kind)) {
-                match fetch(&agent, &source) {
+        let now = Instant::now();
+        let before = known.len();
+        known.retain(|_, entry| entry.fetched_at + stale_after > now);
+        if known.len() != before {
+            send_snapshot(&publish, &watched, &known, &cache);
+        }
+        if next_refresh <= now {
+            pending.extend(
+                watched
+                    .iter()
+                    .copied()
+                    .filter(|kind| !active.contains_key(kind)),
+            );
+            next_refresh = now + REFRESH_INTERVAL;
+        }
+        for source in sources() {
+            let kind = source.kind;
+            if active.contains_key(&kind) || !pending.remove(&kind) {
+                continue;
+            }
+            active.insert(kind, true);
+            request(source);
+        }
+
+        let deadline = known
+            .values()
+            .map(|entry| entry.fetched_at + stale_after)
+            .fold(next_refresh, Instant::min);
+        let command = if watched.is_empty() {
+            commands
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            commands.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        };
+        match command {
+            Ok(ProviderStatusCommand::Fetched(kind, result)) => {
+                if active.remove(&kind) != Some(true) {
+                    continue;
+                }
+                match result {
                     Ok(status) => {
                         known.insert(
-                            source.kind,
+                            kind,
                             Known {
                                 status,
                                 fetched_at: Instant::now(),
                             },
                         );
+                        send_snapshot(&publish, &watched, &known, &cache);
                     }
-                    Err(error) => {
-                        crate::platform::logger::info(format!(
-                            "{} status refresh failed: {error:#}",
-                            source.kind.display_name()
-                        ));
-                        if known
-                            .get(&source.kind)
-                            .is_some_and(|known| known.fetched_at.elapsed() > STALE_AFTER)
-                        {
-                            known.remove(&source.kind);
-                        }
-                    }
+                    Err(error) => crate::platform::logger::info(format!(
+                        "{} status refresh failed: {error:#}",
+                        kind.display_name()
+                    )),
                 }
             }
-            send_snapshot(&publish, &watched, &known, &cache);
-            next_refresh = Instant::now() + REFRESH_INTERVAL;
-            continue;
-        }
-
-        let wait = if watched.is_empty() {
-            Duration::from_secs(24 * 60 * 60)
-        } else {
-            next_refresh.saturating_duration_since(Instant::now())
-        };
-        match commands.recv_timeout(wait) {
             Ok(ProviderStatusCommand::Watch(kinds)) => {
                 if kinds == watched {
                     continue;
                 }
-                let added = kinds.iter().any(|kind| !watched.contains(kind));
+                pending.retain(|kind| kinds.contains(kind));
+                pending.extend(kinds.iter().copied().filter(|kind| !watched.contains(kind)));
+                for (kind, wanted) in &mut active {
+                    *wanted &= kinds.contains(kind);
+                }
                 watched = kinds;
                 known.retain(|kind, _| watched.contains(kind));
                 // Removed drivers disappear at once; added ones are fetched
                 // right away instead of waiting for the next tick.
                 send_snapshot(&publish, &watched, &known, &cache);
-                if added {
-                    next_refresh = Instant::now();
-                }
             }
             Ok(ProviderStatusCommand::MarkNotified(id)) => {
                 if !id.trim().is_empty() && !cache.notified_ids.contains(&id) {
@@ -699,9 +763,8 @@ fn finish(mut incidents: Vec<StatusIncident>) -> Vec<StatusIncident> {
 fn http_agent() -> Agent {
     crate::platform::net::native_tls_agent()
         .timeout_connect(Duration::from_secs(10))
-        // OpenAI's page answers slowly under load.
-        .timeout_read(Duration::from_secs(30))
-        .timeout_write(Duration::from_secs(15))
+        // Bound trickling responses too: a re-enabled driver waits for its slot.
+        .timeout(Duration::from_secs(30))
         .build()
 }
 
@@ -727,6 +790,126 @@ mod tests {
 
     fn source(kind: ProviderKind) -> Source {
         sources().find(|source| source.kind == kind).unwrap()
+    }
+
+    #[test]
+    fn unwinding_request_reports_failure_to_release_its_slot() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(tx);
+        spawn_request(ProviderKind::Claude, &Arc::downgrade(&tx), || {
+            panic!("test")
+        });
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(3)),
+            Ok(ProviderStatusCommand::Fetched(ProviderKind::Claude, Err(_)))
+        ));
+    }
+
+    #[test]
+    fn watch_changes_discard_old_requests_without_blocking_other_drivers() {
+        use ProviderKind::{Claude, Codex};
+        use ProviderStatusCommand::{Fetched, MarkNotified, Shutdown, Watch};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cache");
+        let cache = path.clone();
+        let (tx, rx) = mpsc::channel();
+        let (requests, started) = mpsc::channel();
+        let (updates, snapshots) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            run(
+                vec![Codex, Claude],
+                path,
+                rx,
+                STALE_AFTER,
+                |source| requests.send(source.kind).unwrap(),
+                |snapshot| updates.send(snapshot).unwrap(),
+            );
+        });
+        let timeout = Duration::from_secs(3);
+        let next = || snapshots.recv_timeout(timeout).unwrap();
+        let request = || started.recv_timeout(timeout).unwrap();
+        let complete = |kind, page_url| {
+            Fetched(
+                kind,
+                Ok(ProviderStatus {
+                    kind,
+                    page_url,
+                    incidents: vec![],
+                }),
+            )
+        };
+        assert_eq!(
+            HashSet::from([request(), request()]),
+            HashSet::from([Codex, Claude])
+        );
+        for _ in 0..2 {
+            tx.send(MarkNotified("seen".into())).unwrap();
+        }
+        tx.send(complete(Claude, "fast")).unwrap();
+        let snapshot = next();
+        assert_eq!(snapshot.statuses[0].kind, Claude);
+        assert_eq!(snapshot.notified_ids, ["seen"]);
+        assert_eq!(load_cache(&cache).notified_ids, ["seen"]);
+
+        for _ in 0..32 {
+            tx.send(Watch(vec![])).unwrap();
+            tx.send(Watch(vec![Codex])).unwrap();
+            assert!(next().statuses.is_empty());
+            assert!(next().statuses.is_empty());
+        }
+        tx.send(Watch(vec![])).unwrap();
+        assert!(next().statuses.is_empty());
+        tx.send(Watch(vec![Codex])).unwrap();
+        assert!(next().statuses.is_empty());
+        tx.send(Watch(vec![Codex, Claude])).unwrap();
+        assert!(next().statuses.is_empty());
+        assert_eq!(request(), Claude);
+        tx.send(complete(Codex, "old")).unwrap();
+        assert_eq!(request(), Codex);
+        tx.send(complete(Codex, "fresh")).unwrap();
+        assert_eq!(next().statuses[0].page_url, "fresh");
+
+        // Claude is still in flight.
+        tx.send(Shutdown).unwrap();
+        assert!(matches!(
+            snapshots.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn status_expires_while_another_page_is_still_pending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cache");
+        let (tx, rx) = mpsc::channel();
+        let (updates, snapshots) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            run(
+                vec![ProviderKind::Codex, ProviderKind::Claude],
+                path,
+                rx,
+                Duration::from_millis(20),
+                |_| {},
+                |snapshot| updates.send(snapshot).unwrap(),
+            );
+        });
+        let kind = ProviderKind::Claude;
+        tx.send(ProviderStatusCommand::Fetched(
+            kind,
+            Ok(ProviderStatus {
+                kind,
+                page_url: "",
+                incidents: vec![],
+            }),
+        ))
+        .unwrap();
+        let next = || snapshots.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(next().statuses.len(), 1);
+        assert!(next().statuses.is_empty());
+        drop(tx);
+        worker.join().unwrap();
     }
 
     #[test]
