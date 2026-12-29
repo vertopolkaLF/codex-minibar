@@ -339,10 +339,13 @@ impl OpenCodeClient {
             None => read.snapshot,
         };
         if reads.len() <= 1 {
-            return Ok(reads.map(fetch).collect());
+            let snapshot = self.next_go_key(&mut reads)?.map(fetch);
+            self.check_go_poll_active()?;
+            return Ok(snapshot.into_iter().collect());
         }
 
         std::thread::scope(|scope| {
+            // Drop both channels before the scope joins on early cancellation.
             let (send, jobs) = mpsc::sync_channel(0);
             let (reply, results) = mpsc::sync_channel(0);
             // Spawn before touching any credentials. On failure the original
@@ -355,9 +358,7 @@ impl OpenCodeClient {
                 }
             });
             let mut snapshots = Vec::with_capacity(reads.len());
-            loop {
-                self.check_go_poll_active()?;
-                let Some(read) = reads.next() else { break };
+            while let Some(read) = self.next_go_key(&mut reads)? {
                 if helper.is_err()
                     || read.value.is_none()
                     || reads.len() == 0
@@ -371,8 +372,7 @@ impl OpenCodeClient {
                 match results.recv_timeout(GO_OVERLAP_DELAY) {
                     Ok(snapshot) => snapshots.push(snapshot),
                     Err(RecvTimeoutError::Timeout) => {
-                        self.check_go_poll_active()?;
-                        let next = reads.next().map(fetch);
+                        let next = self.next_go_key(&mut reads)?.map(fetch);
                         // Preserve settings order even if the second key won.
                         snapshots.push(results.recv().context("OpenCode Go helper stopped")?);
                         snapshots.extend(next);
@@ -382,6 +382,17 @@ impl OpenCodeClient {
             }
             Ok(snapshots)
         })
+    }
+
+    fn next_go_key(
+        &self,
+        reads: &mut impl Iterator<Item = GoKeyRead>,
+    ) -> Result<Option<GoKeyRead>> {
+        self.check_go_poll_active()?;
+        let read = reads.next();
+        // Cancellation can arrive while the OS keyring is blocked.
+        self.check_go_poll_active()?;
+        Ok(read)
     }
 
     fn check_go_poll_active(&self) -> Result<()> {
@@ -1340,13 +1351,64 @@ mod tests {
         LimitProvider::set_cancellation(&mut client, cancelled.clone());
         let reads = ["first", "second"].into_iter().map(|id| {
             assert_eq!(id, "first");
+            // Simulate cancellation during a keyring read, before the helper
+            // can race the overlap timeout on a busy machine.
+            cancelled.store(true, Ordering::Release);
             go_read(id)
         });
-        let result = client.read_go_keys(reads, |_| {
-            cancelled.store(true, Ordering::Release);
+        let result = client.read_go_keys(reads, |_| panic!("sent a cancelled request"));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn cancellation_during_overlapping_go_read_skips_second_request() {
+        let mut client =
+            OpenCodeClient::new(ProviderId::primary(ProviderKind::OpenCodeGo)).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        LimitProvider::set_cancellation(&mut client, cancelled.clone());
+        let (release, wait) = mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        let reads = ["slow", "second"].into_iter().map(|id| {
+            if id == "second" {
+                cancelled.store(true, Ordering::Release);
+                release.send(()).unwrap();
+            }
+            go_read(id)
+        });
+        let result = client.read_go_keys(reads, |id| {
+            assert_eq!(id, "slow");
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
             Ok(r#"{"rolling":{"percent":12}}"#.into())
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn cancelled_single_go_key_skips_credentials_and_http() {
+        let mut client =
+            OpenCodeClient::new(ProviderId::primary(ProviderKind::OpenCodeGo)).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(true));
+        LimitProvider::set_cancellation(&mut client, cancelled.clone());
+        let reads = std::iter::once_with(|| panic!("read a cancelled credential"));
+        assert!(
+            client
+                .read_go_keys(reads, |_| panic!("sent a cancelled request"))
+                .is_err()
+        );
+
+        cancelled.store(false, Ordering::Release);
+        let reads = std::iter::once_with(|| {
+            cancelled.store(true, Ordering::Release);
+            go_read("only")
+        });
+        assert!(
+            client
+                .read_go_keys(reads, |_| panic!("sent a cancelled request"))
+                .is_err()
+        );
     }
 
     #[test]
