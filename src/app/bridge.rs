@@ -1123,8 +1123,8 @@ impl Bridge {
         // The tray repaint in this pass's flush reports its own failure.
         self.ui.error = None;
         self.ui.clear_provider_error(provider);
-        let limits = self.state.current_limits();
-        let limits = limits.get(provider);
+        let limits = self.state.current_provider_limits(provider);
+        let limits = &limits;
         if !self.importing_quota.contains(&provider)
             && let Some(instance) = self.ui.settings.instance(provider)
             && crate::quota::history::backfill::start(
