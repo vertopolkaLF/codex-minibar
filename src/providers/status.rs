@@ -257,18 +257,32 @@ pub fn start_worker(
             move |source| {
                 let kind = source.kind;
                 let agent = agent.clone();
-                let replies = replies.clone();
-                thread::spawn(move || {
-                    let result = fetch(&agent, &source);
-                    if let Some(tx) = replies.upgrade() {
-                        let _ = tx.send(ProviderStatusCommand::Fetched(kind, result));
-                    }
-                });
+                spawn_request(kind, &replies, move || fetch(&agent, &source));
             },
             publish,
         );
     });
     ProviderStatusWorker { commands }
+}
+
+// Every attempt must report completion, even when the OS refuses a new
+// thread or the fetch unwinds. Otherwise this driver stays busy forever.
+fn spawn_request(
+    kind: ProviderKind,
+    replies: &std::sync::Weak<mpsc::Sender<ProviderStatusCommand>>,
+    fetch: impl FnOnce() -> Result<ProviderStatus> + Send + 'static,
+) {
+    let sender = replies.clone();
+    if let Err(error) = thread::Builder::new().spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fetch))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("status request panicked")));
+        if let Some(tx) = sender.upgrade() {
+            let _ = tx.send(ProviderStatusCommand::Fetched(kind, result));
+        }
+    }) && let Some(tx) = replies.upgrade()
+    {
+        let _ = tx.send(ProviderStatusCommand::Fetched(kind, Err(error.into())));
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -749,9 +763,8 @@ fn finish(mut incidents: Vec<StatusIncident>) -> Vec<StatusIncident> {
 fn http_agent() -> Agent {
     crate::platform::net::native_tls_agent()
         .timeout_connect(Duration::from_secs(10))
-        // OpenAI's page answers slowly under load.
-        .timeout_read(Duration::from_secs(30))
-        .timeout_write(Duration::from_secs(15))
+        // Bound trickling responses too: a re-enabled driver waits for its slot.
+        .timeout(Duration::from_secs(30))
         .build()
 }
 
@@ -777,6 +790,19 @@ mod tests {
 
     fn source(kind: ProviderKind) -> Source {
         sources().find(|source| source.kind == kind).unwrap()
+    }
+
+    #[test]
+    fn unwinding_request_reports_failure_to_release_its_slot() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(tx);
+        spawn_request(ProviderKind::Claude, &Arc::downgrade(&tx), || {
+            panic!("test")
+        });
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(3)),
+            Ok(ProviderStatusCommand::Fetched(ProviderKind::Claude, Err(_)))
+        ));
     }
 
     #[test]
@@ -826,6 +852,12 @@ mod tests {
         assert_eq!(snapshot.notified_ids, ["seen"]);
         assert_eq!(load_cache(&cache).notified_ids, ["seen"]);
 
+        for _ in 0..32 {
+            tx.send(Watch(vec![])).unwrap();
+            tx.send(Watch(vec![Codex])).unwrap();
+            assert!(next().statuses.is_empty());
+            assert!(next().statuses.is_empty());
+        }
         tx.send(Watch(vec![])).unwrap();
         assert!(next().statuses.is_empty());
         tx.send(Watch(vec![Codex])).unwrap();
