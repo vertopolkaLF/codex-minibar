@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -101,12 +101,46 @@ pub(crate) fn account_models(
     }
 }
 
+// Single-field `#[derive(Deserialize)]` structs also accept JSON arrays via
+// `visit_seq`, so verify the slice starts with an object before projecting.
+fn ensure_json_object(raw: &str, context: &str) -> Result<()> {
+    ensure!(
+        raw.trim_start().starts_with('{'),
+        "OpenRouter: {context} must be a JSON object"
+    );
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct HourlyProjection {
+    #[serde(default)]
+    hourly: Option<HourlyCache>,
+}
+
+#[derive(Deserialize)]
+struct AccountDataProjection<'a> {
+    #[serde(borrow, default)]
+    account_data: BTreeMap<String, &'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct AccountDaysProjection<'a> {
+    #[serde(borrow)]
+    days: BTreeMap<NaiveDate, &'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct DayModelsProjection {
+    models: BTreeMap<String, TokenUsage>,
+}
+
 fn cached_hourly_rows(
     raw: &str,
     start: DateTime<Local>,
     end: DateTime<Local>,
 ) -> Result<Vec<(String, DateTime<Local>, TokenUsage)>> {
-    let cache: Cache = serde_json::from_str(raw)?;
+    ensure_json_object(raw, "analytics cache")?;
+    let cache: HourlyProjection = serde_json::from_str(raw)?;
     let mut rows = BTreeMap::<(String, DateTime<Local>), TokenUsage>::new();
     if let Some(hourly) = cache.hourly {
         for row in hourly.rows {
@@ -288,18 +322,22 @@ fn cached_account_models(
     end: NaiveDate,
 ) -> Result<Vec<(String, NaiveDate, TokenUsage)>> {
     ensure!(start <= end, "OpenRouter: invalid cached model date range");
-    let cache: Cache = serde_json::from_str(raw)?;
-    Ok(cache
-        .account_data
-        .get(id)
-        .into_iter()
-        .flat_map(|account| account.days.range(start..=end))
-        .flat_map(|(&date, day)| {
-            day.models
-                .iter()
-                .map(move |(model, usage)| (model.clone(), date, usage.clone()))
-        })
-        .collect())
+    ensure_json_object(raw, "analytics cache")?;
+    let cache: AccountDataProjection<'_> = serde_json::from_str(raw)?;
+    let Some(account_raw) = cache.account_data.get(id) else {
+        return Ok(Vec::new());
+    };
+    ensure_json_object(account_raw.get(), "account cache")?;
+    let account: AccountDaysProjection<'_> = serde_json::from_str(account_raw.get())?;
+    let mut rows = Vec::new();
+    for (&date, day_raw) in account.days.range(start..=end) {
+        ensure_json_object(day_raw.get(), "cached day")?;
+        let day: DayModelsProjection = serde_json::from_str(day_raw.get())?;
+        for (model, usage) in day.models {
+            rows.push((model, date, usage));
+        }
+    }
+    Ok(rows)
 }
 
 pub(super) fn load(client: &OpenRouterClient, history_days: u16) -> Result<UsageStatistics> {
@@ -1333,5 +1371,275 @@ mod tests {
         assert!(fresh(&day, day.start, day.end, now + Duration::minutes(4)));
         assert!(!fresh(&day, day.start, day.end, now + Duration::minutes(5)));
         assert!(!fresh(&day, day.start + Duration::hours(1), day.end, now));
+    }
+
+    #[test]
+    fn projections_match_full_cache_deserialization_with_ambiguous_ids_and_escaped_keys() {
+        let end = truncate_hour(Local::now());
+        let start = end - Duration::hours(23);
+        let today = end.date_naive();
+        let yesterday = today - Duration::days(1);
+        let older = today - Duration::days(2);
+
+        let make_account = |identity: &str, base_req: u64, error: Option<&str>| {
+            let mut days = BTreeMap::new();
+            for (offset, date) in [older, yesterday, today].into_iter().enumerate() {
+                let (day_start, day_end) = boundaries(date).unwrap();
+                days.insert(
+                    date,
+                    CachedDay {
+                        start: day_start,
+                        end: day_end,
+                        fetched_at: Utc::now(),
+                        models: BTreeMap::from([
+                            (
+                                "model/b".into(),
+                                TokenUsage {
+                                    requests: base_req + offset as u64,
+                                    input_tokens: 100,
+                                    ..Default::default()
+                                },
+                            ),
+                            (
+                                "model/a".into(),
+                                TokenUsage {
+                                    requests: base_req * 10 + offset as u64,
+                                    output_tokens: 50,
+                                    ..Default::default()
+                                },
+                            ),
+                        ]),
+                    },
+                );
+            }
+            AccountCache {
+                identity: identity.into(),
+                days,
+                hourly: Some(HourlyCache {
+                    fetched_at: Utc::now(),
+                    granularity: "hour".into(),
+                    rows: vec![HourlyRow {
+                        at: end.with_timezone(&Utc),
+                        model: format!("model/{identity}"),
+                        usage: TokenUsage {
+                            requests: base_req,
+                            ..Default::default()
+                        },
+                    }],
+                }),
+                error: error.map(str::to_owned),
+            }
+        };
+
+        let tricky_ids = [
+            "account-1",
+            "account-10",
+            "account-100",
+            "prefix-account-1",
+            "days",
+            "hourly",
+            "account_data",
+            "acct\"quote\\slash",
+            "",
+        ];
+        let mut cache = Cache::default();
+        for (i, id) in tricky_ids.iter().enumerate() {
+            // Embed another account's ID and JSON-looking syntax inside `error`
+            // to ensure projection never confuses string payloads with map keys.
+            let decoy_error = format!(r#""account-1":{{"days":{{"{today}":{{"models":{{}}}}}}}}"#);
+            cache.account_data.insert(
+                (*id).to_owned(),
+                make_account(&format!("id-{i}"), (i + 1) as u64, Some(&decoy_error)),
+            );
+        }
+        combine_accounts(&mut cache);
+        let raw = serde_json::to_string(&cache).unwrap();
+
+        // Compare hourly projection against full `Cache` deserialization.
+        let full: Cache = serde_json::from_str(&raw).unwrap();
+        let mut expected_hourly = BTreeMap::<(String, DateTime<Local>), TokenUsage>::new();
+        for row in full.hourly.unwrap().rows {
+            if let Some(at) = window_bucket(row.at, start, end) {
+                expected_hourly
+                    .entry((row.model, at))
+                    .or_default()
+                    .add(&row.usage);
+            }
+        }
+        let expected_hourly: Vec<_> = expected_hourly
+            .into_iter()
+            .map(|((model, at), usage)| (model, at, usage))
+            .collect();
+        assert_eq!(
+            cached_hourly_rows(&raw, start, end).unwrap(),
+            expected_hourly
+        );
+
+        // Compare account model projection for every tricky ID and multiple date windows.
+        for id in tricky_ids {
+            for (q_start, q_end) in [(yesterday, today), (today, today), (older, today)] {
+                let expected: Vec<_> = full
+                    .account_data
+                    .get(id)
+                    .into_iter()
+                    .flat_map(|account| account.days.range(q_start..=q_end))
+                    .flat_map(|(&date, day)| {
+                        day.models
+                            .iter()
+                            .map(move |(model, usage)| (model.clone(), date, usage.clone()))
+                    })
+                    .collect();
+                assert_eq!(
+                    cached_account_models(&raw, id, q_start, q_end).unwrap(),
+                    expected,
+                    "mismatch for id={id:?} range={q_start}..={q_end}"
+                );
+            }
+        }
+
+        // JSON-escaped account key (`\u002d` == `-`) and unsorted day keys still
+        // match accurately and return rows sorted by `(date, model)`.
+        let escaped_raw = format!(
+            r#"{{
+                "revision": 1,
+                "accounts": ["account-1", "account-10"],
+                "days": {{}},
+                "account_data": {{
+                    "account\u002d10": {{
+                        "identity": "k10",
+                        "days": {{
+                            "{today}": {{"start":"2026-10-02T00:00:00Z","end":"2026-10-03T00:00:00Z","fetched_at":"2026-10-02T00:00:00Z","models":{{"m":{{"input_tokens":1,"cached_input_tokens":0,"output_tokens":0,"requests":99}}}}}}
+                        }},
+                        "hourly": null,
+                        "error": null
+                    }},
+                    "account\u002d1": {{
+                        "identity": "k1",
+                        "days": {{
+                            "{today}": {{"start":"2026-10-02T00:00:00Z","end":"2026-10-03T00:00:00Z","fetched_at":"2026-10-02T00:00:00Z","models":{{"z":{{"input_tokens":1,"cached_input_tokens":0,"output_tokens":0,"requests":2}},"a":{{"input_tokens":1,"cached_input_tokens":0,"output_tokens":0,"requests":1}}}}}},
+                            "{older}": {{"start":"2026-09-30T00:00:00Z","end":"2026-10-01T00:00:00Z","fetched_at":"2026-09-30T00:00:00Z","models":{{"out-of-range":{{"input_tokens":1,"cached_input_tokens":0,"output_tokens":0,"requests":50}}}}}},
+                            "{yesterday}": {{"start":"2026-10-01T00:00:00Z","end":"2026-10-02T00:00:00Z","fetched_at":"2026-10-01T00:00:00Z","models":{{"y":{{"input_tokens":1,"cached_input_tokens":0,"output_tokens":0,"requests":3}}}}}}
+                        }},
+                        "hourly": null,
+                        "error": null
+                    }}
+                }}
+            }}"#
+        );
+        let rows = cached_account_models(&escaped_raw, "account-1", yesterday, today).unwrap();
+        let summary: Vec<_> = rows
+            .iter()
+            .map(|(model, date, usage)| (model.as_str(), *date, usage.requests))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("y", yesterday, 3), ("a", today, 1), ("z", today, 2)]
+        );
+
+        // Duplicate account and date keys keep last-wins semantics like `BTreeMap`.
+        let dup_raw = format!(
+            r#"{{
+                "account_data": {{
+                    "dup": {{"days": {{"{today}": {{"models": {{"old": {{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"requests":1}}}}}}}}}},
+                    "dup": {{"days": {{
+                        "{today}": {{"models": {{"first": {{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"requests":2}}}}}},
+                        "{today}": {{"models": {{"second": {{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"requests":3}}}}}}
+                    }}}}
+                }}
+            }}"#
+        );
+        let dup_rows = cached_account_models(&dup_raw, "dup", today, today).unwrap();
+        assert_eq!(dup_rows.len(), 1);
+        assert_eq!(dup_rows[0].0, "second");
+        assert_eq!(dup_rows[0].1, today);
+        assert_eq!(dup_rows[0].2.requests, 3);
+    }
+
+    #[test]
+    fn projections_handle_legacy_caches_and_reject_invalid_json_or_corrupted_needed_fields() {
+        let end = truncate_hour(Local::now());
+        let start = end - Duration::hours(23);
+        let today = end.date_naive();
+
+        // Legacy caches without `hourly` / `account_data`, or with `hourly: null`.
+        for legacy in [
+            r#"{"revision":0,"accounts":[],"days":{}}"#,
+            r#"{"revision":0,"accounts":[],"days":{},"hourly":null}"#,
+        ] {
+            assert!(cached_hourly_rows(legacy, start, end).unwrap().is_empty());
+            assert!(
+                cached_account_models(legacy, "account-0", today, today)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        // Malformed JSON syntax (even in skipped sections or trailing garbage) must fail.
+        let invalid_json_cases = [
+            "",
+            "[]",
+            "[null]",
+            "null",
+            r#"{"hourly":null,"account_data":{"a":{"days":{}}}} trailing"#,
+            r#"{"hourly":null,"account_data":{"other":{"days":{broken}},"a":{"days":{}}}}"#,
+            r#"{"hourly":null,"account_data":{"a":{"days":{}},"other":{"days":{broken}}}}"#,
+            r#"{"days":{broken},"hourly":null,"account_data":{}}"#,
+            r#"{"hourly":{"fetched_at":"2026-10-01T00:00:00Z","granularity":"hour","rows":[]},"account_data":{"a":{"days":{}"#,
+        ];
+        for raw in invalid_json_cases {
+            assert!(
+                cached_hourly_rows(raw, start, end).is_err(),
+                "expected hourly error for invalid JSON: {raw}"
+            );
+            assert!(
+                cached_account_models(raw, "a", today, today).is_err(),
+                "expected account_models error for invalid JSON: {raw}"
+            );
+        }
+
+        // Corrupted needed fields for `cached_hourly_rows`.
+        let bad_hourly_cases = [
+            r#"{"hourly":123}"#,
+            r#"{"hourly":[]}"#,
+            r#"{"hourly":{"fetched_at":"not-a-date","granularity":"hour","rows":[]}}"#,
+            r#"{"hourly":{"fetched_at":"2026-10-01T00:00:00Z","granularity":"hour"}}"#,
+            r#"{"hourly":{"fetched_at":"2026-10-01T00:00:00Z","granularity":"hour","rows":[{"at":"bad","model":"m","usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"requests":1}}]}}"#,
+            r#"{"hourly":{"fetched_at":"2026-10-01T00:00:00Z","granularity":"hour","rows":[{"at":"2026-10-01T00:00:00Z","model":"m","usage":{"input_tokens":"bad","cached_input_tokens":0,"output_tokens":0,"requests":1}}]}}"#,
+            r#"{"hourly":null,"hourly":null}"#,
+        ];
+        for raw in bad_hourly_cases {
+            assert!(
+                cached_hourly_rows(raw, start, end).is_err(),
+                "expected hourly error for corrupted needed field: {raw}"
+            );
+        }
+
+        // Corrupted needed fields for `cached_account_models`.
+        let bad_account_cases = [
+            r#"{"account_data":null}"#,
+            r#"{"account_data":[]}"#,
+            r#"{"account_data":{},"account_data":{}}"#,
+            r#"{"account_data":{"a":null}}"#,
+            r#"{"account_data":{"a":[{}]}}"#,
+            r#"{"account_data":{"a":{"identity":"k"}}}"#,
+            r#"{"account_data":{"a":{"days":{},"days":{}}}}"#,
+            r#"{"account_data":{"a":{"days":null}}}"#,
+            r#"{"account_data":{"a":{"days":{"not-a-date":{"models":{}}}}}}"#,
+            &format!(r#"{{"account_data":{{"a":{{"days":{{"{today}":{{}}}}}}}}}}"#),
+            &format!(r#"{{"account_data":{{"a":{{"days":{{"{today}":[{{}}]}}}}}}}}"#),
+            &format!(r#"{{"account_data":{{"a":{{"days":{{"{today}":{{"models":null}}}}}}}}}}"#),
+            &format!(
+                r#"{{"account_data":{{"a":{{"days":{{"{today}":{{"models":{{"m":{{"input_tokens":"bad","cached_input_tokens":0,"output_tokens":0,"requests":1}}}}}}}}}}}}}}"#
+            ),
+            &format!(
+                r#"{{"account_data":{{"a":{{"days":{{"{today}":{{"models":{{}},"models":{{}}}}}}}}}}}}"#
+            ),
+        ];
+        for raw in bad_account_cases {
+            assert!(
+                cached_account_models(raw, "a", today, today).is_err(),
+                "expected account_models error for corrupted needed field: {raw}"
+            );
+        }
     }
 }
