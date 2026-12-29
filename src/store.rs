@@ -1558,6 +1558,16 @@ impl ProviderStore {
         if start_ts >= end_ts {
             return Ok(0);
         }
+        // Hold a single deferred read snapshot across the bounds probe and the
+        // follow-up count query so concurrent commits on another connection
+        // cannot land between them (critical when dispatching to the unfiltered
+        // full-history PK scan). If the caller already opened a transaction,
+        // reuse its snapshot without starting a nested transaction.
+        let _read_snapshot = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction()?)
+        } else {
+            None
+        };
         let (min_ts, max_ts): (Option<String>, Option<String>) =
             self.conn
                 .query_row(SQL_EVENT_TS_BOUNDS, params![provider], |row| {
@@ -2034,86 +2044,6 @@ struct LegacyCursorUsageCache {
 
 const HOURLY_RETENTION_HOURS: i64 = 4 * HOURLY_WINDOW_HOURS;
 
-/// Narrow-index O(log N) bounds probe for `usage_events`.
-const SQL_EVENT_TS_BOUNDS: &str = "
-    SELECT
-        (SELECT ts FROM usage_events WHERE provider = ?1 ORDER BY ts ASC LIMIT 1),
-        (SELECT ts FROM usage_events WHERE provider = ?1 ORDER BY ts DESC LIMIT 1)
-";
-
-/// Covering loose-index scan on the primary key `(provider, path, event_ord)`
-/// when `[start_ts, end_ts)` spans every stored event for `provider`.
-const SQL_COUNT_ALL_EVENT_PATHS: &str = "
-    WITH RECURSIVE paths(path) AS (
-        SELECT MIN(path) FROM usage_events WHERE provider = ?1
-        UNION ALL
-        SELECT (
-            SELECT MIN(path) FROM usage_events
-            WHERE provider = ?1 AND path > paths.path
-        )
-        FROM paths
-        WHERE paths.path IS NOT NULL
-    )
-    SELECT COUNT(*) FROM paths WHERE path IS NOT NULL
-";
-
-/// Loose-index scan over distinct `path` values on the primary key with an
-/// early-exit `EXISTS` check (`+e.ts` forces the PK seek per path instead of
-/// `usage_events_provider_ts`) for wide windows covering most of the history.
-const SQL_COUNT_WIDE_EVENT_PATHS: &str = "
-    WITH RECURSIVE paths(path) AS (
-        SELECT MIN(path) FROM usage_events WHERE provider = ?1
-        UNION ALL
-        SELECT (
-            SELECT MIN(path) FROM usage_events
-            WHERE provider = ?1 AND path > paths.path
-        )
-        FROM paths
-        WHERE paths.path IS NOT NULL
-    )
-    SELECT COUNT(*) FROM paths
-    WHERE path IS NOT NULL
-      AND EXISTS (
-          SELECT 1 FROM usage_events e
-          WHERE e.provider = ?1 AND e.path = paths.path
-            AND +e.ts >= ?2 AND +e.ts < ?3
-      )
-";
-
-/// Range scan on the narrow `usage_events_provider_ts(provider, ts)` index
-/// followed by ascending `rowid` table lookups to preserve page locality when
-/// sessions span multiple days.
-const SQL_COUNT_WINDOW_EVENT_PATHS: &str = "
-    WITH matched AS MATERIALIZED (
-        SELECT rowid AS id FROM usage_events
-        WHERE provider = ?1 AND ts >= ?2 AND ts < ?3
-        ORDER BY rowid
-    )
-    SELECT COUNT(DISTINCT u.path)
-    FROM matched m
-    JOIN usage_events u ON u.rowid = m.id
-";
-
-/// True when `[start_ts, end_ts)` overlaps at least half of `[min_ts, max_ts]`.
-fn covers_most_of_span(start_ts: &str, end_ts: &str, min_ts: &str, max_ts: &str) -> bool {
-    let (Some(start), Some(end), Some(min), Some(max)) = (
-        parse_datetime_option(start_ts),
-        parse_datetime_option(end_ts),
-        parse_datetime_option(min_ts),
-        parse_datetime_option(max_ts),
-    ) else {
-        return false;
-    };
-    let total = (max - min).num_milliseconds();
-    if total <= 0 {
-        return false;
-    }
-    let overlap_start = start.max(min);
-    let overlap_end = end.min(max);
-    let overlap = (overlap_end - overlap_start).num_milliseconds().max(0);
-    overlap.saturating_mul(2) >= total
-}
-
 /// Canonical UTC key for `usage_hourly.hour`; lexical order equals time order.
 fn hour_key<Tz: TimeZone>(at: DateTime<Tz>) -> String {
     at.with_timezone(&Utc)
@@ -2235,6 +2165,86 @@ fn parse_datetime_option(raw: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
         .ok()
+}
+
+/// Narrow-index O(log N) bounds probe for `usage_events`.
+const SQL_EVENT_TS_BOUNDS: &str = "
+    SELECT
+        (SELECT ts FROM usage_events WHERE provider = ?1 ORDER BY ts ASC LIMIT 1),
+        (SELECT ts FROM usage_events WHERE provider = ?1 ORDER BY ts DESC LIMIT 1)
+";
+
+/// Covering loose-index scan on the primary key `(provider, path, event_ord)`
+/// when `[start_ts, end_ts)` spans every stored event for `provider`.
+const SQL_COUNT_ALL_EVENT_PATHS: &str = "
+    WITH RECURSIVE paths(path) AS (
+        SELECT MIN(path) FROM usage_events WHERE provider = ?1
+        UNION ALL
+        SELECT (
+            SELECT MIN(path) FROM usage_events
+            WHERE provider = ?1 AND path > paths.path
+        )
+        FROM paths
+        WHERE paths.path IS NOT NULL
+    )
+    SELECT COUNT(*) FROM paths WHERE path IS NOT NULL
+";
+
+/// Loose-index scan over distinct `path` values on the primary key with an
+/// early-exit `EXISTS` check (`+e.ts` forces the PK seek per path instead of
+/// `usage_events_provider_ts`) for wide windows covering most of the history.
+const SQL_COUNT_WIDE_EVENT_PATHS: &str = "
+    WITH RECURSIVE paths(path) AS (
+        SELECT MIN(path) FROM usage_events WHERE provider = ?1
+        UNION ALL
+        SELECT (
+            SELECT MIN(path) FROM usage_events
+            WHERE provider = ?1 AND path > paths.path
+        )
+        FROM paths
+        WHERE paths.path IS NOT NULL
+    )
+    SELECT COUNT(*) FROM paths
+    WHERE path IS NOT NULL
+      AND EXISTS (
+          SELECT 1 FROM usage_events e
+          WHERE e.provider = ?1 AND e.path = paths.path
+            AND +e.ts >= ?2 AND +e.ts < ?3
+      )
+";
+
+/// Range scan on the narrow `usage_events_provider_ts(provider, ts)` index
+/// followed by ascending `rowid` table lookups to preserve page locality when
+/// sessions span multiple days.
+const SQL_COUNT_WINDOW_EVENT_PATHS: &str = "
+    WITH matched AS MATERIALIZED (
+        SELECT rowid AS id FROM usage_events
+        WHERE provider = ?1 AND ts >= ?2 AND ts < ?3
+        ORDER BY rowid
+    )
+    SELECT COUNT(DISTINCT u.path)
+    FROM matched m
+    JOIN usage_events u ON u.rowid = m.id
+";
+
+/// True when `[start_ts, end_ts)` overlaps at least half of `[min_ts, max_ts]`.
+fn covers_most_of_span(start_ts: &str, end_ts: &str, min_ts: &str, max_ts: &str) -> bool {
+    let (Some(start), Some(end), Some(min), Some(max)) = (
+        parse_datetime_option(start_ts),
+        parse_datetime_option(end_ts),
+        parse_datetime_option(min_ts),
+        parse_datetime_option(max_ts),
+    ) else {
+        return false;
+    };
+    let total = (max - min).num_milliseconds();
+    if total <= 0 {
+        return false;
+    }
+    let overlap_start = start.max(min);
+    let overlap_end = end.min(max);
+    let overlap = (overlap_end - overlap_start).num_milliseconds().max(0);
+    overlap.saturating_mul(2) >= total
 }
 
 /// Convenience helper used by workers that only need a short critical section.
@@ -3219,132 +3229,6 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_codex_model_daily_into_breakdown() {
-        let dir = tempdir().unwrap();
-        let store = test_store(&dir.path().join("test.sqlite"));
-        store
-            .save_codex_cache(id(ProviderKind::Codex), &sample_codex_cache(), Vec::new())
-            .unwrap();
-        let loaded = store.load_codex_cache(id(ProviderKind::Codex)).unwrap();
-        let file = loaded.files.get("sessions/sample.jsonl").unwrap();
-        assert_eq!(
-            file.model_daily
-                .get("gpt-5")
-                .map(|days| days[0].usage.total_tokens()),
-            Some(15)
-        );
-        let today = Local::now().date_naive();
-        let models = store
-            .load_model_breakdown(
-                crate::providers::instances::ProviderId::from(ProviderKind::Codex),
-                today,
-                today,
-            )
-            .unwrap();
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].0, "gpt-5");
-        assert_eq!(models[0].1.total_tokens(), 15);
-    }
-
-    #[test]
-    fn codex_project_breakdown_joins_stored_log_cwd() {
-        let dir = tempdir().unwrap();
-        let store = test_store(&dir.path().join("test.sqlite"));
-        let codex = id(ProviderKind::Codex);
-        let mut cache = sample_codex_cache();
-        let file = cache.files.get_mut("sessions/sample.jsonl").unwrap();
-        file.cwd = Some("/work/app".into());
-        store.save_codex_cache(codex, &cache, Vec::new()).unwrap();
-
-        let loaded = store.load_codex_cache(codex).unwrap();
-        let file = loaded.files.get("sessions/sample.jsonl").unwrap();
-        assert_eq!(file.cwd.as_deref(), Some("/work/app"));
-        assert!(file.cwd_persisted);
-
-        let today = Local::now().date_naive();
-        let projects = store.load_project_breakdown(codex, today, today).unwrap();
-        assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].0, "/work/app");
-        assert_eq!(projects[0].1.total_tokens(), 15);
-
-        // A log that left the cache takes its cwd row with it.
-        store
-            .save_codex_cache(codex, &UsageCache::default(), Vec::new())
-            .unwrap();
-        let rows: i64 = store
-            .conn
-            .query_row("SELECT COUNT(*) FROM usage_source_cwd", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(rows, 0);
-    }
-
-    #[test]
-    fn claude_project_rollup_round_trips_and_clears_missing_flag() {
-        let dir = tempdir().unwrap();
-        let store = test_store(&dir.path().join("test.sqlite"));
-        let claude = id(ProviderKind::Claude);
-        let today = Local::now().date_naive();
-        let usage = TokenUsage {
-            input_tokens: 7,
-            output_tokens: 3,
-            requests: 1,
-            ..Default::default()
-        };
-        let cache = ClaudeUsageCache {
-            version: CLAUDE_CACHE_VERSION,
-            files: BTreeMap::from([(
-                "/home/me/.claude/projects/-work-app/s.jsonl".into(),
-                CachedClaudeSessionFile {
-                    offset: 10,
-                    cwd: Some("/work/app".into()),
-                    ..Default::default()
-                },
-            )]),
-        };
-        store.save_claude_cache(claude, &cache).unwrap();
-        assert!(!store.claude_rollup_missing(claude).unwrap());
-        store
-            .replace_usage_project_daily(claude, &[("/work/app".into(), today, usage.clone())])
-            .unwrap();
-        let projects = store.load_project_breakdown(claude, today, today).unwrap();
-        assert_eq!(projects, vec![("/work/app".to_owned(), usage)]);
-        assert!(
-            store
-                .load_project_breakdown(id(ProviderKind::Cursor), today, today)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn every_provider_reads_back_its_project_rollup() {
-        let dir = tempdir().unwrap();
-        let store = test_store(&dir.path().join("test.sqlite"));
-        let today = Local::now().date_naive();
-        let usage = TokenUsage {
-            input_tokens: 5,
-            requests: 1,
-            ..Default::default()
-        };
-        let rollup = Rollup {
-            daily: vec![DailyTokenUsage {
-                date: today,
-                usage: usage.clone(),
-            }],
-            projects: vec![("C:\\Dev\\app".into(), today, usage.clone())],
-            ..Rollup::default()
-        };
-        let command_code = id(ProviderKind::CommandCode);
-        store.save_rollup(command_code, &rollup, None).unwrap();
-        assert_eq!(
-            store
-                .load_project_breakdown(command_code, today, today)
-                .unwrap(),
-            vec![("C:\\Dev\\app".to_owned(), usage)]
-        );
-    }
-
-    #[test]
     fn claude_count_session_paths_exact_boundaries_and_distinct() {
         let dir = tempdir().unwrap();
         let store = test_store(&dir.path().join("claude-sessions.sqlite"));
@@ -3478,6 +3362,196 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn claude_count_session_paths_snapshot_isolation_and_active_tx() {
+        use std::sync::Barrier;
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("claude-concurrency.sqlite");
+        let store = test_store(&db_path);
+        store
+            .conn
+            .execute_batch("PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;")
+            .unwrap();
+        let claude = id(ProviderKind::Claude);
+        let day = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let d0_start = start_of_local_day(day).with_timezone(&Utc);
+        let d1_start = start_of_local_day(day + Duration::days(1)).with_timezone(&Utc);
+        let d5_start = start_of_local_day(day + Duration::days(5)).with_timezone(&Utc);
+
+        let insert_on = |conn: &Connection,
+                         provider: &str,
+                         path: &str,
+                         ord: i64,
+                         ts: DateTime<Utc>| {
+            conn.execute(
+                "INSERT INTO usage_events(
+                    provider, path, event_ord, ts, message_id, request_id,
+                    is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                    output_tokens, requests, estimated_cost_microusd, priced_requests,
+                    cache_savings_microusd, model
+                 ) VALUES(?1, ?2, ?3, ?4, NULL, NULL, 0, 0, 1, 0, 1, 1, 1, 1, 0, 'claude-sonnet-4-20250514')",
+                params![provider, path, ord, ts.to_rfc3339()],
+            )
+            .unwrap();
+        };
+
+        // 1. Caller already inside an open transaction: must reuse it cleanly
+        // without failing on nested BEGIN or closing the caller's transaction.
+        insert_on(&store.conn, claude.id(), "/p/committed.jsonl", 0, d0_start);
+        {
+            let _outer_tx = store.conn.unchecked_transaction().unwrap();
+            assert!(!store.conn.is_autocommit());
+            insert_on(
+                &store.conn,
+                claude.id(),
+                "/p/uncommitted-in.jsonl",
+                0,
+                d0_start + Duration::hours(1),
+            );
+            insert_on(
+                &store.conn,
+                claude.id(),
+                "/p/uncommitted-out.jsonl",
+                0,
+                d5_start,
+            );
+            assert_eq!(store.count_session_paths(claude, day, day).unwrap(), 2);
+            assert_eq!(
+                store
+                    .count_session_paths(claude, day, day + Duration::days(10))
+                    .unwrap(),
+                3
+            );
+            assert!(
+                !store.conn.is_autocommit(),
+                "count_session_paths must not commit or roll back caller's active transaction"
+            );
+        }
+        assert!(store.conn.is_autocommit());
+        assert_eq!(
+            store
+                .count_session_paths(claude, day, day + Duration::days(10))
+                .unwrap(),
+            1
+        );
+
+        // 2. Deterministic WAL snapshot check: once the deferred read snapshot
+        // reads MIN/MAX(ts), an out-of-range commit on a second connection must
+        // not become visible to SQL_COUNT_ALL_EVENT_PATHS inside the snapshot.
+        insert_on(
+            &store.conn,
+            claude.id(),
+            "/p/committed-2.jsonl",
+            0,
+            d0_start + Duration::hours(2),
+        );
+        let writer = Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
+            )
+            .unwrap();
+        {
+            let _read_tx = store.conn.unchecked_transaction().unwrap();
+            let (min_ts, max_ts): (Option<String>, Option<String>) = store
+                .conn
+                .query_row(SQL_EVENT_TS_BOUNDS, params![claude.id()], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .unwrap();
+            let start_ts = d0_start.to_rfc3339();
+            let end_ts = d1_start.to_rfc3339();
+            assert!(start_ts <= min_ts.unwrap() && end_ts > max_ts.unwrap());
+
+            // Commit an out-of-range path on the second connection right between
+            // the bounds probe and the unfiltered full-history PK scan.
+            insert_on(
+                &writer,
+                claude.id(),
+                "/p/concurrent-future.jsonl",
+                0,
+                d1_start,
+            );
+
+            let count_in_snapshot: i64 = store
+                .conn
+                .query_row(SQL_COUNT_ALL_EVENT_PATHS, params![claude.id()], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count_in_snapshot, 2);
+        }
+        assert!(store.conn.is_autocommit());
+        // After the snapshot ends, the future event is excluded by range filter
+        // on [day, day] and included on [day, day + 1].
+        assert_eq!(store.count_session_paths(claude, day, day).unwrap(), 2);
+        assert_eq!(
+            store
+                .count_session_paths(claude, day, day + Duration::days(1))
+                .unwrap(),
+            3
+        );
+
+        // 3. Multi-threaded two-connection WAL race across many providers that
+        // each start entirely inside [day, day] (exercising SQL_COUNT_ALL_EVENT_PATHS)
+        // while a concurrent writer commits out-of-range paths before/after [day, day].
+        let rounds = 25usize;
+        let providers: Vec<ProviderId> = (0..rounds)
+            .map(|r| {
+                let name = format!("claude-race-{r}");
+                ProviderId::new(ProviderKind::Claude, &name)
+            })
+            .collect();
+        {
+            let tx = store.conn.unchecked_transaction().unwrap();
+            for &prov in &providers {
+                insert_on(&tx, prov.id(), "/p/in-0.jsonl", 0, d0_start);
+                insert_on(
+                    &tx,
+                    prov.id(),
+                    "/p/in-1.jsonl",
+                    0,
+                    d0_start + Duration::hours(3),
+                );
+            }
+            tx.commit().unwrap();
+        }
+
+        let barrier = Barrier::new(2);
+        std::thread::scope(|s| {
+            let providers_ref = &providers;
+            let barrier_ref = &barrier;
+            s.spawn(move || {
+                barrier_ref.wait();
+                for &prov in providers_ref {
+                    for k in 0..4i64 {
+                        let ts = if k % 2 == 0 {
+                            d1_start + Duration::seconds(k)
+                        } else {
+                            d0_start - Duration::seconds(k + 1)
+                        };
+                        insert_on(&writer, prov.id(), &format!("/p/out-{k}.jsonl"), 0, ts);
+                    }
+                }
+            });
+
+            barrier.wait();
+            for _ in 0..4 {
+                for &prov in &providers {
+                    let count = store.count_session_paths(prov, day, day).unwrap();
+                    assert_eq!(
+                        count,
+                        2,
+                        "concurrent out-of-range commit leaked into count for {}",
+                        prov.id()
+                    );
+                    assert!(store.conn.is_autocommit());
+                }
+            }
+        });
     }
 
     #[test]
@@ -3806,5 +3880,131 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn round_trips_codex_model_daily_into_breakdown() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("test.sqlite"));
+        store
+            .save_codex_cache(id(ProviderKind::Codex), &sample_codex_cache(), Vec::new())
+            .unwrap();
+        let loaded = store.load_codex_cache(id(ProviderKind::Codex)).unwrap();
+        let file = loaded.files.get("sessions/sample.jsonl").unwrap();
+        assert_eq!(
+            file.model_daily
+                .get("gpt-5")
+                .map(|days| days[0].usage.total_tokens()),
+            Some(15)
+        );
+        let today = Local::now().date_naive();
+        let models = store
+            .load_model_breakdown(
+                crate::providers::instances::ProviderId::from(ProviderKind::Codex),
+                today,
+                today,
+            )
+            .unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].0, "gpt-5");
+        assert_eq!(models[0].1.total_tokens(), 15);
+    }
+
+    #[test]
+    fn codex_project_breakdown_joins_stored_log_cwd() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("test.sqlite"));
+        let codex = id(ProviderKind::Codex);
+        let mut cache = sample_codex_cache();
+        let file = cache.files.get_mut("sessions/sample.jsonl").unwrap();
+        file.cwd = Some("/work/app".into());
+        store.save_codex_cache(codex, &cache, Vec::new()).unwrap();
+
+        let loaded = store.load_codex_cache(codex).unwrap();
+        let file = loaded.files.get("sessions/sample.jsonl").unwrap();
+        assert_eq!(file.cwd.as_deref(), Some("/work/app"));
+        assert!(file.cwd_persisted);
+
+        let today = Local::now().date_naive();
+        let projects = store.load_project_breakdown(codex, today, today).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].0, "/work/app");
+        assert_eq!(projects[0].1.total_tokens(), 15);
+
+        // A log that left the cache takes its cwd row with it.
+        store
+            .save_codex_cache(codex, &UsageCache::default(), Vec::new())
+            .unwrap();
+        let rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM usage_source_cwd", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn claude_project_rollup_round_trips_and_clears_missing_flag() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("test.sqlite"));
+        let claude = id(ProviderKind::Claude);
+        let today = Local::now().date_naive();
+        let usage = TokenUsage {
+            input_tokens: 7,
+            output_tokens: 3,
+            requests: 1,
+            ..Default::default()
+        };
+        let cache = ClaudeUsageCache {
+            version: CLAUDE_CACHE_VERSION,
+            files: BTreeMap::from([(
+                "/home/me/.claude/projects/-work-app/s.jsonl".into(),
+                CachedClaudeSessionFile {
+                    offset: 10,
+                    cwd: Some("/work/app".into()),
+                    ..Default::default()
+                },
+            )]),
+        };
+        store.save_claude_cache(claude, &cache).unwrap();
+        assert!(!store.claude_rollup_missing(claude).unwrap());
+        store
+            .replace_usage_project_daily(claude, &[("/work/app".into(), today, usage.clone())])
+            .unwrap();
+        let projects = store.load_project_breakdown(claude, today, today).unwrap();
+        assert_eq!(projects, vec![("/work/app".to_owned(), usage)]);
+        assert!(
+            store
+                .load_project_breakdown(id(ProviderKind::Cursor), today, today)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn every_provider_reads_back_its_project_rollup() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("test.sqlite"));
+        let today = Local::now().date_naive();
+        let usage = TokenUsage {
+            input_tokens: 5,
+            requests: 1,
+            ..Default::default()
+        };
+        let rollup = Rollup {
+            daily: vec![DailyTokenUsage {
+                date: today,
+                usage: usage.clone(),
+            }],
+            projects: vec![("C:\\Dev\\app".into(), today, usage.clone())],
+            ..Rollup::default()
+        };
+        let command_code = id(ProviderKind::CommandCode);
+        store.save_rollup(command_code, &rollup, None).unwrap();
+        assert_eq!(
+            store
+                .load_project_breakdown(command_code, today, today)
+                .unwrap(),
+            vec![("C:\\Dev\\app".to_owned(), usage)]
+        );
     }
 }
