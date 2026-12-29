@@ -496,7 +496,6 @@ impl Bridge {
     fn sync_limits(&mut self) {
         let limits = self.state.current_limits().for_display();
         self.sync_tray(&limits);
-        crate::surfaces::taskbar::publish_limits(&limits);
         crate::ui::settings_window::publish_limits(&limits);
         if self
             .ui
@@ -505,10 +504,11 @@ impl Bridge {
             .clone()
             .absorb_discovered_bricks(&limits)
         {
-            self.ui.edit_settings(move |settings| {
+            self.ui.edit_settings(|settings| {
                 settings.popup_visibility.absorb_discovered_bricks(&limits);
             });
         }
+        crate::surfaces::taskbar::publish_display_limits(limits);
         self.ui_changed = true;
     }
 
