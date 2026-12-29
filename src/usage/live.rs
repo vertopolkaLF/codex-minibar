@@ -5,7 +5,7 @@ use crate::providers::registry::ProviderKind;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
-    io::{self, BufRead, BufReader, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -147,6 +147,7 @@ impl Scanner {
                 }
             }
         }
+        Self::prune_cached_prefixes(&mut self.names, &snapshot, MAX_TOTAL_CACHED_INDEX_BYTES);
         self.files = found;
         self.claude.scan(sources, now, &mut snapshot);
         if let Some(source) = sources
@@ -175,7 +176,35 @@ impl Scanner {
         }
         snapshot
     }
+
+    fn prune_cached_prefixes(
+        indexes: &mut BTreeMap<ProviderId, ThreadIndex>,
+        active_codex: &Snapshot,
+        max_total_bytes: usize,
+    ) {
+        let mut retained = 0usize;
+        for (id, index) in indexes.iter_mut() {
+            if !active_codex.contains_key(id) {
+                index.cached_prefix = None;
+                continue;
+            }
+            if let Some(prefix) = index.cached_prefix.as_ref() {
+                if retained.saturating_add(prefix.len()) <= max_total_bytes {
+                    retained += prefix.len();
+                } else {
+                    index.cached_prefix = None;
+                }
+            }
+        }
+    }
 }
+
+/// Maximum `session_index.jsonl` size cached for exact-prefix incremental refreshes.
+/// Covers thousands of Codex thread renames while bounding steady-state memory per
+/// active Codex home; larger files fall back to streaming without keeping a buffer.
+const MAX_CACHED_INDEX_BYTES: usize = 1024 * 1024;
+/// Aggregate cap on retained `cached_prefix` bytes across concurrently active Codex profiles.
+const MAX_TOTAL_CACHED_INDEX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Codex appends renames here. Use only explicit names and subagent nicknames.
 /// In particular the SQLite "title" column can contain the entire first prompt.
@@ -183,15 +212,17 @@ impl Scanner {
 struct ThreadIndex {
     stamp: Option<(u64, SystemTime)>,
     names: BTreeMap<String, String>,
+    /// Exact UTF-8 bytes of the last cached file when `<= MAX_CACHED_INDEX_BYTES`
+    /// and newline-terminated so appended bytes start on a clean line boundary.
+    cached_prefix: Option<Vec<u8>>,
 }
 
 impl ThreadIndex {
     fn refresh(&mut self, path: &Path) {
-        #[derive(Deserialize)]
-        struct Entry {
-            id: String,
-            thread_name: String,
-        }
+        self.refresh_with_limit(path, MAX_CACHED_INDEX_BYTES);
+    }
+
+    fn refresh_with_limit(&mut self, path: &Path, max_cached_bytes: usize) {
         let Ok(meta) = path.metadata() else {
             *self = Self::default();
             return;
@@ -203,19 +234,113 @@ impl ThreadIndex {
         let Ok(file) = File::open(path) else {
             return;
         };
-        let mut names = BTreeMap::new();
-        for line in BufReader::new(file).lines() {
-            let Ok(line) = line else { return };
-            if let Ok(entry) = serde_json::from_str::<Entry>(&line) {
-                if let Some(name) = thread_name(entry.thread_name) {
-                    names.insert(entry.id, name);
-                } else {
-                    names.remove(&entry.id);
-                }
-            }
+        let (file_len, stamp) = match file.metadata() {
+            Ok(open_meta) => (
+                open_meta.len(),
+                open_meta.modified().ok().map(|at| (open_meta.len(), at)),
+            ),
+            Err(_) => (meta.len(), stamp),
+        };
+        if stamp.is_some() && self.stamp == stamp {
+            return;
         }
+
+        if file_len > max_cached_bytes as u64 {
+            let Some(names) = Self::parse_streaming(BufReader::new(file)) else {
+                return;
+            };
+            self.names = names;
+            self.stamp = stamp;
+            self.cached_prefix = None;
+            return;
+        }
+
+        // Leave spare capacity so `read_to_end` observes EOF without doubling the buffer.
+        let mut bytes = Vec::with_capacity((file_len as usize).saturating_add(64));
+        if (&file)
+            .take((max_cached_bytes as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return;
+        }
+
+        if bytes.len() > max_cached_bytes {
+            let Some(names) =
+                Self::parse_streaming(BufReader::new(io::Cursor::new(bytes).chain(file)))
+            else {
+                return;
+            };
+            self.names = names;
+            self.stamp = stamp;
+            self.cached_prefix = None;
+            return;
+        }
+
+        if let Some(prefix) = self.cached_prefix.as_deref()
+            && bytes.starts_with(prefix)
+        {
+            let Ok(suffix) = std::str::from_utf8(&bytes[prefix.len()..]) else {
+                return;
+            };
+            Self::apply_str(&mut self.names, suffix);
+            self.stamp = stamp;
+            self.cached_prefix = Self::cache_prefix(bytes);
+            return;
+        }
+
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return;
+        };
+        let mut names = BTreeMap::new();
+        Self::apply_str(&mut names, text);
         self.names = names;
         self.stamp = stamp;
+        self.cached_prefix = Self::cache_prefix(bytes);
+    }
+
+    fn cache_prefix(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+        if !bytes.ends_with(b"\n") {
+            return None;
+        }
+        if bytes.capacity() > bytes.len().saturating_add(4096) {
+            bytes.shrink_to_fit();
+        }
+        Some(bytes)
+    }
+
+    fn apply_str(names: &mut BTreeMap<String, String>, text: &str) {
+        for line in text.lines() {
+            Self::apply_line(names, line);
+        }
+    }
+
+    fn parse_streaming(mut reader: impl BufRead) -> Option<BTreeMap<String, String>> {
+        let mut names = BTreeMap::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => return Some(names),
+                Ok(_) => Self::apply_line(&mut names, &line),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn apply_line(names: &mut BTreeMap<String, String>, line: &str) {
+        #[derive(Deserialize)]
+        struct Entry {
+            id: String,
+            thread_name: String,
+        }
+        if let Ok(entry) = serde_json::from_str::<Entry>(line) {
+            if let Some(name) = thread_name(entry.thread_name) {
+                names.insert(entry.id, name);
+            } else {
+                names.remove(&entry.id);
+            }
+        }
     }
 }
 
@@ -624,6 +749,515 @@ mod tests {
     }
 
     #[test]
+    fn thread_index_incremental_append_rename_and_clear() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session_index.jsonl");
+        let mut index = ThreadIndex::default();
+
+        let line1 = format!("{}\n", json!({"id": "t1", "thread_name": "Initial"}));
+        let line2 = format!("{}\n", json!({"id": "t2", "thread_name": "Second"}));
+        fs::write(&path, format!("{line1}{line2}")).unwrap();
+
+        index.refresh(&path);
+        assert_eq!(index.names.get("t1").map(String::as_str), Some("Initial"));
+        assert_eq!(index.names.get("t2").map(String::as_str), Some("Second"));
+        assert_eq!(
+            index.cached_prefix.as_deref(),
+            Some(format!("{line1}{line2}").as_bytes())
+        );
+
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", json!({"id": "t1", "thread_name": "Renamed"})).unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"id": "t3", "thread_name": "  Added\n  title  "})
+        )
+        .unwrap();
+        drop(file);
+
+        index.refresh(&path);
+        assert_eq!(index.names.get("t1").map(String::as_str), Some("Renamed"));
+        assert_eq!(index.names.get("t2").map(String::as_str), Some("Second"));
+        assert_eq!(
+            index.names.get("t3").map(String::as_str),
+            Some("Added title")
+        );
+        assert!(index.cached_prefix.is_some());
+
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", json!({"id": "t2", "thread_name": "  \t\n "})).unwrap();
+        writeln!(file, "{}", json!({"id": "t3", "thread_name": ""})).unwrap();
+        drop(file);
+
+        index.refresh(&path);
+        assert_eq!(index.names.get("t1").map(String::as_str), Some("Renamed"));
+        assert!(!index.names.contains_key("t2"));
+        assert!(!index.names.contains_key("t3"));
+        assert!(index.cached_prefix.is_some());
+
+        fs::remove_file(&path).unwrap();
+        index.refresh(&path);
+        assert!(index.names.is_empty());
+        assert!(index.stamp.is_none());
+        assert!(index.cached_prefix.is_none());
+    }
+
+    #[test]
+    fn thread_index_invalid_tail_and_rewrite_are_atomic() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session_index.jsonl");
+        let mut index = ThreadIndex::default();
+
+        let initial = format!("{}\n", json!({"id": "t1", "thread_name": "Stable"}));
+        fs::write(&path, &initial).unwrap();
+        index.refresh(&path);
+        let original_stamp = index.stamp;
+        assert_eq!(index.names.get("t1").map(String::as_str), Some("Stable"));
+        assert_eq!(index.cached_prefix.as_deref(), Some(initial.as_bytes()));
+
+        // Appending a valid line followed by invalid UTF-8 must leave state untouched.
+        let mut invalid_append = initial.as_bytes().to_vec();
+        invalid_append.extend_from_slice(
+            format!("{}\n", json!({"id": "t2", "thread_name": "Leak"})).as_bytes(),
+        );
+        invalid_append.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        fs::write(&path, &invalid_append).unwrap();
+
+        index.refresh(&path);
+        assert_eq!(index.names.len(), 1);
+        assert_eq!(index.names.get("t1").map(String::as_str), Some("Stable"));
+        assert_eq!(index.stamp, original_stamp);
+        assert_eq!(index.cached_prefix.as_deref(), Some(initial.as_bytes()));
+
+        // Rewriting the whole file with invalid UTF-8 must also leave state untouched.
+        let mut invalid_rewrite =
+            format!("{}\n", json!({"id": "t3", "thread_name": "Replaced"})).into_bytes();
+        invalid_rewrite.push(0xff);
+        fs::write(&path, &invalid_rewrite).unwrap();
+
+        index.refresh(&path);
+        assert_eq!(index.names.len(), 1);
+        assert_eq!(index.names.get("t1").map(String::as_str), Some("Stable"));
+        assert_eq!(index.stamp, original_stamp);
+        assert_eq!(index.cached_prefix.as_deref(), Some(initial.as_bytes()));
+
+        // Once valid UTF-8 returns, malformed JSON lines are skipped without blocking updates.
+        let recovered = format!(
+            "{}\nnot-json-at-all\n{}\n",
+            json!({"id": "t1", "thread_name": "Recovered"}),
+            json!({"id": "t4", "thread_name": "AfterMalformed"})
+        );
+        fs::write(&path, &recovered).unwrap();
+
+        index.refresh(&path);
+        assert_eq!(index.names.get("t1").map(String::as_str), Some("Recovered"));
+        assert_eq!(
+            index.names.get("t4").map(String::as_str),
+            Some("AfterMalformed")
+        );
+        assert_eq!(index.cached_prefix.as_deref(), Some(recovered.as_bytes()));
+    }
+
+    #[test]
+    fn thread_index_nonterminated_json_then_append() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session_index.jsonl");
+        let mut index = ThreadIndex::default();
+
+        // Final JSON without trailing newline is accepted, and must not be cached as a prefix.
+        let nonterminated = json!({"id": "t1", "thread_name": "NoNewline"}).to_string();
+        fs::write(&path, &nonterminated).unwrap();
+
+        index.refresh(&path);
+        assert_eq!(index.names.get("t1").map(String::as_str), Some("NoNewline"));
+        assert!(index.cached_prefix.is_none());
+
+        // Appending a newline and another entry parses both and caches the newline-terminated file.
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "\n{}", json!({"id": "t2", "thread_name": "Second"})).unwrap();
+        drop(file);
+
+        index.refresh(&path);
+        assert_eq!(index.names.get("t1").map(String::as_str), Some("NoNewline"));
+        assert_eq!(index.names.get("t2").map(String::as_str), Some("Second"));
+        assert!(index.cached_prefix.is_some());
+
+        // Appending a valid non-terminated line applies it and drops the cached prefix so
+        // trailing bytes on the same line trigger a full reparse.
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(file, "{}", json!({"id": "t3", "thread_name": "Temporary"})).unwrap();
+        drop(file);
+
+        index.refresh(&path);
+        assert_eq!(index.names.get("t3").map(String::as_str), Some("Temporary"));
+        assert!(index.cached_prefix.is_none());
+
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, " trailing-junk").unwrap();
+        drop(file);
+
+        index.refresh(&path);
+        assert_eq!(index.names.get("t1").map(String::as_str), Some("NoNewline"));
+        assert_eq!(index.names.get("t2").map(String::as_str), Some("Second"));
+        assert!(!index.names.contains_key("t3"));
+        assert!(index.cached_prefix.is_some());
+
+        // Appending a split/partial JSON line then completing it later recovers on full reparse.
+        let full_t4 = format!("{}\n", json!({"id": "t4", "thread_name": "Completed"}));
+        let split = full_t4.len() / 2;
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&full_t4.as_bytes()[..split]).unwrap();
+        drop(file);
+
+        index.refresh(&path);
+        assert!(!index.names.contains_key("t4"));
+        assert!(index.cached_prefix.is_none());
+
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&full_t4.as_bytes()[split..]).unwrap();
+        drop(file);
+
+        index.refresh(&path);
+        assert_eq!(index.names.get("t4").map(String::as_str), Some("Completed"));
+        assert!(index.cached_prefix.is_some());
+    }
+
+    #[test]
+    fn thread_index_handles_shrink_and_larger_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session_index.jsonl");
+        let mut index = ThreadIndex::default();
+
+        let initial = format!(
+            "{}\n{}\n",
+            json!({"id": "t1", "thread_name": "First"}),
+            json!({"id": "t2", "thread_name": "Second"})
+        );
+        fs::write(&path, &initial).unwrap();
+        index.refresh(&path);
+        assert_eq!(index.names.get("t1").map(String::as_str), Some("First"));
+        assert_eq!(index.names.get("t2").map(String::as_str), Some("Second"));
+        assert!(index.cached_prefix.is_some());
+
+        // Larger replacement that rewrites earlier lines and drops `t2`.
+        let larger = format!(
+            "{}\n{}\n",
+            json!({"id": "t1", "thread_name": "Completely rewritten first title"}),
+            json!({"id": "t3", "thread_name": "Brand new third thread entry"})
+        );
+        assert!(larger.len() > initial.len());
+        fs::write(&path, &larger).unwrap();
+
+        index.refresh(&path);
+        assert_eq!(
+            index.names.get("t1").map(String::as_str),
+            Some("Completely rewritten first title")
+        );
+        assert!(!index.names.contains_key("t2"));
+        assert_eq!(
+            index.names.get("t3").map(String::as_str),
+            Some("Brand new third thread entry")
+        );
+        assert_eq!(index.cached_prefix.as_deref(), Some(larger.as_bytes()));
+
+        // Shrink to a smaller file containing only `t3`.
+        let shrunk = format!("{}\n", json!({"id": "t3", "thread_name": "Short"}));
+        assert!(shrunk.len() < larger.len());
+        fs::write(&path, &shrunk).unwrap();
+
+        index.refresh(&path);
+        assert_eq!(index.names.len(), 1);
+        assert_eq!(index.names.get("t3").map(String::as_str), Some("Short"));
+        assert_eq!(index.cached_prefix.as_deref(), Some(shrunk.as_bytes()));
+
+        // Same-size replacement with a bumped modification time.
+        let same_size = format!("{}\n", json!({"id": "t3", "thread_name": "Brief"}));
+        assert_eq!(same_size.len(), shrunk.len());
+        fs::write(&path, &same_size).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+
+        index.refresh(&path);
+        assert_eq!(index.names.get("t3").map(String::as_str), Some("Brief"));
+        assert_eq!(index.cached_prefix.as_deref(), Some(same_size.as_bytes()));
+    }
+
+    #[test]
+    fn thread_index_large_cap_streams_and_drops_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session_index.jsonl");
+        let mut index = ThreadIndex::default();
+        let cap = 160;
+
+        let small = format!("{}\n", json!({"id": "t1", "thread_name": "Cached"}));
+        assert!(small.len() <= cap);
+        fs::write(&path, &small).unwrap();
+        index.refresh_with_limit(&path, cap);
+        assert_eq!(index.names.get("t1").map(String::as_str), Some("Cached"));
+        assert!(index.cached_prefix.is_some());
+
+        // Growing past the cap switches to streaming and drops the cached buffer.
+        let mut oversized = small.clone();
+        for i in 0..8 {
+            oversized.push_str(&format!(
+                "{}\n",
+                json!({"id": format!("extra-{i}"), "thread_name": format!("Name {i}")})
+            ));
+        }
+        oversized.push_str(&json!({"id": "t1", "thread_name": "StreamedNoNewline"}).to_string());
+        assert!(oversized.len() > cap);
+        fs::write(&path, &oversized).unwrap();
+
+        index.refresh_with_limit(&path, cap);
+        assert_eq!(
+            index.names.get("t1").map(String::as_str),
+            Some("StreamedNoNewline")
+        );
+        assert_eq!(
+            index.names.get("extra-7").map(String::as_str),
+            Some("Name 7")
+        );
+        assert!(index.cached_prefix.is_none());
+
+        // Invalid UTF-8 in an oversized file keeps the previous state atomically.
+        let oversized_stamp = index.stamp;
+        let mut invalid_oversized = oversized.as_bytes().to_vec();
+        invalid_oversized.extend_from_slice(b"\n");
+        invalid_oversized.push(0xff);
+        fs::write(&path, &invalid_oversized).unwrap();
+
+        index.refresh_with_limit(&path, cap);
+        assert_eq!(
+            index.names.get("t1").map(String::as_str),
+            Some("StreamedNoNewline")
+        );
+        assert_eq!(index.stamp, oversized_stamp);
+        assert!(index.cached_prefix.is_none());
+
+        // Shrinking back within the cap resumes prefix caching.
+        let back_to_small = format!("{}\n", json!({"id": "t1", "thread_name": "SmallAgain"}));
+        fs::write(&path, &back_to_small).unwrap();
+        index.refresh_with_limit(&path, cap);
+        assert_eq!(
+            index.names.get("t1").map(String::as_str),
+            Some("SmallAgain")
+        );
+        assert_eq!(index.names.len(), 1);
+        assert_eq!(
+            index.cached_prefix.as_deref(),
+            Some(back_to_small.as_bytes())
+        );
+
+        // Also exercise the real production cap (> MAX_CACHED_INDEX_BYTES).
+        let mut real_large = String::with_capacity(MAX_CACHED_INDEX_BYTES + 4096);
+        let mut i = 0usize;
+        while real_large.len() <= MAX_CACHED_INDEX_BYTES {
+            real_large.push_str(&format!(
+                "{{\"id\":\"id-{i:06}\",\"thread_name\":\"Session entry {i:06} with padding text\"}}\n"
+            ));
+            i += 1;
+        }
+        real_large.push_str("{\"id\":\"id-000000\",\"thread_name\":\"Final real cap rename\"}\n");
+        fs::write(&path, &real_large).unwrap();
+        index.refresh(&path);
+        assert_eq!(
+            index.names.get("id-000000").map(String::as_str),
+            Some("Final real cap rename")
+        );
+        assert!(index.cached_prefix.is_none());
+    }
+
+    #[test]
+    fn scanner_releases_cached_prefix_when_inactive_and_reparses_on_append() {
+        let (temp, path, sources) = setup();
+        let mut scanner = Scanner::default();
+        let header = json!({"timestamp": Utc::now(), "type": "session_meta",
+            "payload": {"id": "thread-1", "cwd": "app"}});
+        fs::write(&path, format!("{header}\n{}", event("task_started", "t1"))).unwrap();
+
+        let index_path = temp.path().join("session_index.jsonl");
+        let initial = format!("{}\n", json!({"id": "thread-1", "thread_name": "Initial"}));
+        fs::write(&index_path, &initial).unwrap();
+
+        let first = scanner.scan(&sources);
+        assert_eq!(first[&MAIN][0].title.as_deref(), Some("Initial"));
+        let saved_stamp = scanner.names[&MAIN].stamp;
+        assert!(saved_stamp.is_some());
+        assert_eq!(
+            scanner.names[&MAIN].cached_prefix.as_deref(),
+            Some(initial.as_bytes())
+        );
+
+        // Ending the turn makes this profile inactive: cached_prefix is dropped while
+        // names and stamp stay intact.
+        let mut rollout = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(rollout, "{}", event("task_complete", "t1")).unwrap();
+        drop(rollout);
+        assert!(scanner.scan(&sources).is_empty());
+        assert!(scanner.names[&MAIN].cached_prefix.is_none());
+        assert_eq!(scanner.names[&MAIN].stamp, saved_stamp);
+        assert_eq!(
+            scanner.names[&MAIN]
+                .names
+                .get("thread-1")
+                .map(String::as_str),
+            Some("Initial")
+        );
+
+        // Appending a rename while evicted must cleanly reparse when active again.
+        let mut index_file = fs::OpenOptions::new()
+            .append(true)
+            .open(&index_path)
+            .unwrap();
+        writeln!(
+            index_file,
+            "{}",
+            json!({"id": "thread-1", "thread_name": "AfterEviction"})
+        )
+        .unwrap();
+        drop(index_file);
+
+        let mut rollout = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(rollout, "{}", event("task_started", "t2")).unwrap();
+        drop(rollout);
+
+        let resumed = scanner.scan(&sources);
+        assert_eq!(resumed[&MAIN][0].title.as_deref(), Some("AfterEviction"));
+        assert!(scanner.names[&MAIN].cached_prefix.is_some());
+
+        // Missing sessions directory also releases cached_prefix without wiping names/stamp.
+        let stamp_before_missing = scanner.names[&MAIN].stamp;
+        fs::remove_dir_all(temp.path().join("sessions")).unwrap();
+        assert!(scanner.scan(&sources).is_empty());
+        assert!(scanner.names[&MAIN].cached_prefix.is_none());
+        assert_eq!(scanner.names[&MAIN].stamp, stamp_before_missing);
+        assert_eq!(
+            scanner.names[&MAIN]
+                .names
+                .get("thread-1")
+                .map(String::as_str),
+            Some("AfterEviction")
+        );
+    }
+
+    #[test]
+    fn scanner_caps_total_cached_prefixes_across_many_active_profiles() {
+        let temp = tempfile::tempdir().unwrap();
+        let ids = [
+            ProviderId::primary(ProviderKind::Codex),
+            ProviderId::new(ProviderKind::Codex, "codex-a"),
+            ProviderId::new(ProviderKind::Codex, "codex-b"),
+            ProviderId::new(ProviderKind::Codex, "codex-c"),
+        ];
+        let mut indexes = BTreeMap::new();
+        let mut active = Snapshot::new();
+        let mut paths = Vec::new();
+        let mut line_len = 0usize;
+
+        for (i, id) in ids.iter().enumerate() {
+            let p = temp.path().join(format!("index-{i}.jsonl"));
+            let content = format!(
+                "{}\n",
+                json!({"id": format!("thread-{i}"), "thread_name": format!("Profile {i} title")})
+            );
+            line_len = content.len();
+            fs::write(&p, &content).unwrap();
+            let mut idx = ThreadIndex::default();
+            idx.refresh(&p);
+            assert!(idx.cached_prefix.is_some());
+            indexes.insert(*id, idx);
+            active.insert(*id, Vec::new());
+            paths.push(p);
+        }
+
+        // Allow only two profiles' prefixes in deterministic ProviderId order.
+        let cap = line_len * 2;
+        Scanner::prune_cached_prefixes(&mut indexes, &active, cap);
+        let retained_bytes: usize = indexes
+            .values()
+            .filter_map(|idx| idx.cached_prefix.as_ref().map(Vec::len))
+            .sum();
+        assert!(retained_bytes <= cap);
+        assert!(indexes[&ids[0]].cached_prefix.is_some());
+        assert!(indexes[&ids[1]].cached_prefix.is_some());
+        assert!(indexes[&ids[2]].cached_prefix.is_none());
+        assert!(indexes[&ids[3]].cached_prefix.is_none());
+        // Evicted profiles keep their parsed names and stamps intact.
+        for (i, id) in ids.iter().enumerate() {
+            assert!(indexes[id].stamp.is_some());
+            assert_eq!(
+                indexes[id]
+                    .names
+                    .get(&format!("thread-{i}"))
+                    .map(String::as_str),
+                Some(format!("Profile {i} title").as_str())
+            );
+        }
+
+        // Appending to an evicted profile still reparses accurately.
+        let mut evicted_file = fs::OpenOptions::new().append(true).open(&paths[2]).unwrap();
+        writeln!(
+            evicted_file,
+            "{}",
+            json!({"id": "thread-2", "thread_name": "Renamed after cap eviction"})
+        )
+        .unwrap();
+        drop(evicted_file);
+        indexes.get_mut(&ids[2]).unwrap().refresh(&paths[2]);
+        assert_eq!(
+            indexes[&ids[2]].names.get("thread-2").map(String::as_str),
+            Some("Renamed after cap eviction")
+        );
+
+        // Removing a profile from active_codex drops its cached_prefix while keeping others.
+        let (home_a, path_a, [src_a]) = setup();
+        let (home_b, path_b, _) = setup();
+        let id_b = ProviderId::new(ProviderKind::Codex, "codex-second");
+        let src_b = Source {
+            provider: id_b,
+            home: Some(home_b.path().to_path_buf()),
+            plan: Some("pro".into()),
+            excluded_profiles: BTreeSet::new(),
+        };
+        let header = json!({"timestamp": Utc::now(), "type": "session_meta",
+            "payload": {"id": "t-live", "cwd": "app"}});
+        fs::write(&path_a, format!("{header}\n{}", event("task_started", "a"))).unwrap();
+        fs::write(&path_b, format!("{header}\n{}", event("task_started", "b"))).unwrap();
+        fs::write(
+            home_a.path().join("session_index.jsonl"),
+            format!("{}\n", json!({"id": "t-live", "thread_name": "Alpha"})),
+        )
+        .unwrap();
+        fs::write(
+            home_b.path().join("session_index.jsonl"),
+            format!("{}\n", json!({"id": "t-live", "thread_name": "Beta"})),
+        )
+        .unwrap();
+
+        let mut scanner = Scanner::default();
+        let both = scanner.scan(&[src_a.clone(), src_b]);
+        assert_eq!(both[&MAIN][0].title.as_deref(), Some("Alpha"));
+        assert_eq!(both[&id_b][0].title.as_deref(), Some("Beta"));
+        assert!(scanner.names[&MAIN].cached_prefix.is_some());
+        assert!(scanner.names[&id_b].cached_prefix.is_some());
+
+        // Removing the second profile drops its cached_prefix immediately.
+        let only_first = scanner.scan(&[src_a]);
+        assert_eq!(only_first[&MAIN][0].title.as_deref(), Some("Alpha"));
+        assert!(scanner.names[&MAIN].cached_prefix.is_some());
+        assert!(scanner.names[&id_b].cached_prefix.is_none());
+        assert_eq!(
+            scanner.names[&id_b].names.get("t-live").map(String::as_str),
+            Some("Beta")
+        );
+    }
+
+    #[test]
     #[ignore = "manual local rollout scan, prints only anonymous counts and timings"]
     fn local_rollouts() {
         let mut scanner = Scanner::default();
@@ -651,6 +1285,89 @@ mod tests {
                 sessions.iter().filter(|s| s.project.is_some()).count(),
                 sessions.iter().filter(|s| s.title.is_some()).count(),
                 sessions.iter().filter(|s| s.model.is_some()).count()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "manual benchmark for ThreadIndex::refresh across small, 3k, and large files"]
+    fn bench_thread_index_refresh() {
+        fn build_lines(count: usize, first_name: &str) -> String {
+            let mut out = String::with_capacity(count * 128);
+            for i in 0..count {
+                let name = if i == 0 {
+                    first_name.to_string()
+                } else {
+                    format!("Investigate session task number {i:05}")
+                };
+                out.push_str(&format!(
+                    "{{\"id\":\"019d3f4a-0000-7000-8000-{i:012}\",\"thread_name\":\"{name}\",\"updated_at\":\"2026-04-01T12:00:00.000Z\"}}\n"
+                ));
+            }
+            out
+        }
+
+        fn run_case(label: &str, base: &str, updated: &str, expected_first: &str, iters: usize) {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("session_index.jsonl");
+            let mut samples = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                fs::write(&path, base).unwrap();
+                let mut index = ThreadIndex::default();
+                index.refresh(&path);
+                assert_eq!(
+                    index
+                        .names
+                        .get("019d3f4a-0000-7000-8000-000000000000")
+                        .map(String::as_str),
+                    Some("Initial title for thread zero")
+                );
+                fs::write(&path, updated).unwrap();
+                let start = Instant::now();
+                index.refresh(&path);
+                samples.push(start.elapsed());
+                assert_eq!(
+                    index
+                        .names
+                        .get("019d3f4a-0000-7000-8000-000000000000")
+                        .map(String::as_str),
+                    Some(expected_first)
+                );
+            }
+            samples.sort();
+            let total: Duration = samples.iter().copied().sum();
+            let mean = total / iters as u32;
+            let median = samples[iters / 2];
+            let p95 = samples[(iters * 95) / 100];
+            eprintln!(
+                "{label:<22} bytes={:<9} mean={mean:>9.3?} median={median:>9.3?} p95={p95:>9.3?}",
+                updated.len()
+            );
+        }
+
+        let rename_line = "{\"id\":\"019d3f4a-0000-7000-8000-000000000000\",\"thread_name\":\"Renamed thread zero after work\",\"updated_at\":\"2026-04-01T12:05:00.000Z\"}\n";
+        for (name, count, iters) in [
+            ("small-50", 50, 200),
+            ("mid-3001", 3001, 60),
+            ("large-12000", 12000, 20),
+        ] {
+            let base = build_lines(count, "Initial title for thread zero");
+            let mut appended = base.clone();
+            appended.push_str(rename_line);
+            let rewritten = build_lines(count, "Rewritten longer title for thread zero!");
+            run_case(
+                &format!("{name} append"),
+                &base,
+                &appended,
+                "Renamed thread zero after work",
+                iters,
+            );
+            run_case(
+                &format!("{name} rewrite"),
+                &base,
+                &rewritten,
+                "Rewritten longer title for thread zero!",
+                iters,
             );
         }
     }
