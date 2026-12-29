@@ -3,9 +3,14 @@
 use super::*;
 use crate::usage::claude_projects_roots;
 
+#[cfg(windows)]
+mod notify;
+
 #[derive(Default)]
 pub(super) struct Reader {
     files: BTreeMap<PathBuf, Tail<Transcript>>,
+    #[cfg(windows)]
+    watches: BTreeMap<PathBuf, notify::Watch>,
 }
 
 impl Reader {
@@ -22,11 +27,23 @@ impl Reader {
                 if let Ok(path) = root.canonicalize()
                     && roots.insert(path.clone())
                 {
+                    #[cfg(windows)]
+                    self.discover(&path, now, &mut paths);
+                    #[cfg(not(windows))]
                     discover(&path, now, &mut paths);
                 }
             }
             for path in paths {
+                #[cfg(windows)]
+                let Ok(meta) = path.symlink_metadata() else {
+                    continue;
+                };
+                #[cfg(not(windows))]
                 let Ok(meta) = path.metadata() else { continue };
+                #[cfg(windows)]
+                if !meta.is_file() || !recent(&meta, now) {
+                    continue;
+                }
                 let mut tail = self.files.remove(&path).unwrap_or_default();
                 if tail.update(&path, &meta, Transcript::ingest).is_err() {
                     continue;
@@ -40,6 +57,8 @@ impl Reader {
             }
         }
         self.files = next;
+        #[cfg(windows)]
+        self.watches.retain(|root, _| roots.contains(root));
     }
 }
 
@@ -197,7 +216,7 @@ mod tests {
     use serde_json::json;
     use std::io::Write;
 
-    fn source(home: &Path) -> Source {
+    pub(super) fn source(home: &Path) -> Source {
         Source {
             provider: ProviderId::primary(ProviderKind::Claude),
             home: Some(home.to_owned()),
