@@ -1392,25 +1392,160 @@ impl ProviderStore {
         Ok(())
     }
 
+    const SQL_CLAUDE_SCAN_PATHS: &str = "SELECT path FROM scan_files WHERE provider = ?1";
+    const SQL_CLAUDE_FIRST_EVENT_CHUNK: &str = "SELECT path FROM usage_events
+         WHERE provider = ?1
+         ORDER BY path ASC, event_ord ASC
+         LIMIT ?2";
+    const SQL_CLAUDE_NEXT_EVENT_CHUNK: &str = "SELECT path FROM usage_events
+         WHERE provider = ?1 AND path > ?2
+         ORDER BY path ASC, event_ord ASC
+         LIMIT ?3";
+    const SQL_CLAUDE_EVENT_PATHS_CTE_BURST: &str = "WITH RECURSIVE event_paths(path) AS (
+            SELECT MIN(path) FROM usage_events
+            WHERE provider = ?1 AND path > ?2
+            UNION ALL
+            SELECT (
+                SELECT MIN(path) FROM usage_events
+                WHERE provider = ?1 AND path > event_paths.path
+            )
+            FROM event_paths
+            WHERE event_paths.path IS NOT NULL
+         )
+         SELECT path FROM event_paths WHERE path IS NOT NULL
+         LIMIT ?3";
+
     /// Paths with stored scan or event rows that are no longer in `cache`.
     fn stale_claude_paths(
         &self,
         provider: ProviderId,
         cache: &ClaudeUsageCache,
     ) -> Result<Vec<String>> {
-        let mut statement = self.conn.prepare(
-            "SELECT path FROM scan_files WHERE provider = ?1
-             UNION SELECT DISTINCT path FROM usage_events WHERE provider = ?1",
-        )?;
-        let rows = statement.query_map(params![provider.id()], |row| row.get::<_, String>(0))?;
-        let mut stale = Vec::new();
-        for path in rows {
-            let path = path?;
-            if !cache.files.contains_key(&path) {
-                stale.push(path);
+        // Adaptively enumerate distinct `usage_events.path` values along the
+        // existing `PRIMARY KEY (provider, path, event_ord)` covering index:
+        // - In dense regions (many events per path), skip across duplicate
+        //   events with a bounded recursive CTE loose index scan (`MIN(path)`).
+        // - In sparse/short-file regions (few events per path), ramp the
+        //   sequential covering-index chunk size to avoid a B-tree seek per row.
+        const PROBE_LIMIT: i64 = 8;
+        const MAX_SEQ_LIMIT: i64 = 4096;
+        const MIN_CTE_BURST: i64 = 128;
+        const MAX_CTE_BURST: i64 = 1024;
+
+        // Hold a single deferred read snapshot across `scan_files` and the
+        // `usage_events` walk so concurrent WAL commits cannot split them; reuse
+        // any caller-opened transaction without nesting.
+        let _read_snapshot = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction()?)
+        } else {
+            None
+        };
+
+        let provider_id = provider.id();
+        let mut stale = BTreeSet::new();
+        {
+            let mut scan_stmt = self.conn.prepare_cached(Self::SQL_CLAUDE_SCAN_PATHS)?;
+            let mut rows = scan_stmt.query(params![provider_id])?;
+            while let Some(row) = rows.next()? {
+                let path = row.get_ref(0)?.as_str()?;
+                if !cache.files.contains_key(path) {
+                    stale.insert(path.to_owned());
+                }
             }
         }
-        Ok(stale)
+
+        let mut cur_path = String::new();
+        let mut has_prev = false;
+        let mut seq_limit = PROBE_LIMIT;
+        let mut cte_burst = MIN_CTE_BURST;
+
+        {
+            let mut first_stmt = self
+                .conn
+                .prepare_cached(Self::SQL_CLAUDE_FIRST_EVENT_CHUNK)?;
+            let mut next_stmt = None;
+            let mut cte_burst_stmt = None;
+
+            loop {
+                let mut fetched: i64 = 0;
+                let mut distinct: i64 = 0;
+                let mut tail_run: i64 = 0;
+                {
+                    let mut rows = if !has_prev {
+                        first_stmt.query(params![provider_id, seq_limit])?
+                    } else {
+                        let stmt = match next_stmt.as_mut() {
+                            Some(stmt) => stmt,
+                            None => next_stmt.insert(
+                                self.conn
+                                    .prepare_cached(Self::SQL_CLAUDE_NEXT_EVENT_CHUNK)?,
+                            ),
+                        };
+                        stmt.query(params![provider_id, cur_path.as_str(), seq_limit])?
+                    };
+                    while let Some(row) = rows.next()? {
+                        let path = row.get_ref(0)?.as_str()?;
+                        fetched += 1;
+                        if distinct == 0 || path != cur_path.as_str() {
+                            distinct += 1;
+                            tail_run = 1;
+                            cur_path.clear();
+                            cur_path.push_str(path);
+                            if !cache.files.contains_key(path) {
+                                stale.insert(path.to_owned());
+                            }
+                        } else {
+                            tail_run += 1;
+                        }
+                    }
+                }
+
+                if fetched < seq_limit {
+                    break;
+                }
+                has_prev = true;
+
+                if distinct == 1 || distinct * 8 < fetched {
+                    let stmt = match cte_burst_stmt.as_mut() {
+                        Some(stmt) => stmt,
+                        None => cte_burst_stmt.insert(
+                            self.conn
+                                .prepare_cached(Self::SQL_CLAUDE_EVENT_PATHS_CTE_BURST)?,
+                        ),
+                    };
+                    let mut burst_count: i64 = 0;
+                    {
+                        let mut rows =
+                            stmt.query(params![provider_id, cur_path.as_str(), cte_burst])?;
+                        while let Some(row) = rows.next()? {
+                            let path = row.get_ref(0)?.as_str()?;
+                            burst_count += 1;
+                            cur_path.clear();
+                            cur_path.push_str(path);
+                            if !cache.files.contains_key(path) {
+                                stale.insert(path.to_owned());
+                            }
+                        }
+                    }
+                    if burst_count < cte_burst {
+                        break;
+                    }
+                    seq_limit = PROBE_LIMIT;
+                    cte_burst = (cte_burst * 2).min(MAX_CTE_BURST);
+                } else {
+                    cte_burst = MIN_CTE_BURST;
+                    if tail_run >= 8 {
+                        seq_limit = PROBE_LIMIT;
+                    } else if distinct * 4 >= fetched {
+                        seq_limit = (seq_limit * 2).min(MAX_SEQ_LIMIT);
+                    } else {
+                        seq_limit = (seq_limit / 2).max(PROBE_LIMIT);
+                    }
+                }
+            }
+        }
+
+        Ok(stale.into_iter().collect())
     }
 
     fn provider_flags(&self, provider: ProviderId) -> Result<serde_json::Value> {
@@ -2810,6 +2945,548 @@ mod tests {
         cache.files.clear();
         store.save_claude_cache(claude, &cache).unwrap();
         assert!(store.load_claude_cache(claude).unwrap().files.is_empty());
+    }
+
+    fn naive_stale_claude_paths(
+        store: &ProviderStore,
+        provider: ProviderId,
+        cache: &ClaudeUsageCache,
+    ) -> Result<Vec<String>> {
+        let mut statement = store.conn.prepare(
+            "SELECT path FROM scan_files WHERE provider = ?1
+             UNION SELECT DISTINCT path FROM usage_events WHERE provider = ?1",
+        )?;
+        let rows = statement.query_map(params![provider.id()], |row| row.get::<_, String>(0))?;
+        let mut stale = Vec::new();
+        for path in rows {
+            let path = path?;
+            if !cache.files.contains_key(&path) {
+                stale.push(path);
+            }
+        }
+        Ok(stale)
+    }
+
+    fn insert_raw_claude_event(store: &ProviderStore, provider: &str, path: &str, event_ord: i64) {
+        store
+            .conn
+            .execute(
+                "INSERT INTO usage_events(
+                    provider, path, event_ord, ts, message_id, request_id,
+                    is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                    output_tokens, requests, estimated_cost_microusd, priced_requests,
+                    cache_savings_microusd, model
+                 ) VALUES(?1, ?2, ?3, '2026-10-01T12:00:00Z', 'm', 'r', 0, 0, 10, 0, 5, 1, 100, 1, 0, 'claude-sonnet-4-20250514')",
+                params![provider, path, event_ord],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn stale_claude_paths_handles_orphans_special_paths_and_provider_boundaries() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("stale_special.sqlite"));
+        let claude = id(ProviderKind::Claude);
+        let empty_cache = ClaudeUsageCache {
+            version: CLAUDE_CACHE_VERSION,
+            files: BTreeMap::new(),
+        };
+        assert!(
+            store
+                .stale_claude_paths(claude, &empty_cache)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Populate neighboring providers lexicographically before and after "claude"
+        // to prove provider prefix boundaries never leak across providers.
+        for other in ["", "claud", "claude\0", "claude-2", "codex"] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO scan_files(provider, path, offset, meta_json) VALUES(?1, ?2, 1, '{}')",
+                    params![other, format!("/other/{other}.jsonl")],
+                )
+                .unwrap();
+            insert_raw_claude_event(&store, other, "", 0);
+            insert_raw_claude_event(&store, other, &format!("/other-orphan/{other}.jsonl"), 0);
+        }
+
+        // Special, invisible, NUL, empty, and Unicode boundary paths for "claude".
+        let orphan_empty = "";
+        let orphan_nul = "\0";
+        let orphan_nul_pair = "\0\0";
+        let orphan_embedded_nul = "a\0b";
+        let orphan_invisible = " \t\n\u{200B}\u{FEFF}";
+        let orphan_max_unicode = "\u{FFFF}/file_\u{10FFFF}.jsonl";
+        let scan_only_stale = "/p/scan-only-stale.jsonl";
+        let scan_only_kept = "/p/scan-only-kept.jsonl";
+        let both_stale = "/p/both-stale-%_'\"\\.jsonl";
+        let both_kept = "/p/both-kept-кириллица.jsonl";
+        let orphan_kept = "/p/orphan-kept.jsonl";
+
+        for path in [scan_only_stale, scan_only_kept, both_stale, both_kept] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO scan_files(provider, path, offset, meta_json) VALUES('claude', ?1, 10, '{}')",
+                    params![path],
+                )
+                .unwrap();
+        }
+        // Duplicate events per path, including non-zero/negative event_ord on orphans.
+        for ord in [-2, 0, 5, 10] {
+            insert_raw_claude_event(&store, "claude", orphan_empty, ord);
+        }
+        for path in [
+            orphan_nul,
+            orphan_nul_pair,
+            orphan_embedded_nul,
+            orphan_invisible,
+            orphan_max_unicode,
+            both_stale,
+            both_kept,
+            orphan_kept,
+        ] {
+            for ord in 0..3 {
+                insert_raw_claude_event(&store, "claude", path, ord);
+            }
+        }
+
+        let mut cache = ClaudeUsageCache {
+            version: CLAUDE_CACHE_VERSION,
+            files: BTreeMap::from([
+                (scan_only_kept.into(), CachedClaudeSessionFile::default()),
+                (both_kept.into(), CachedClaudeSessionFile::default()),
+                (orphan_kept.into(), CachedClaudeSessionFile::default()),
+            ]),
+        };
+
+        let expected = naive_stale_claude_paths(&store, claude, &cache).unwrap();
+        let actual = store.stale_claude_paths(claude, &cache).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual,
+            vec![
+                orphan_empty.to_owned(),
+                orphan_nul.to_owned(),
+                orphan_nul_pair.to_owned(),
+                orphan_invisible.to_owned(),
+                both_stale.to_owned(),
+                scan_only_stale.to_owned(),
+                orphan_embedded_nul.to_owned(),
+                orphan_max_unicode.to_owned(),
+            ]
+        );
+
+        // Retaining the empty string in cache must exclude it without skipping "\0".
+        cache
+            .files
+            .insert(orphan_empty.into(), CachedClaudeSessionFile::default());
+        let expected = naive_stale_claude_paths(&store, claude, &cache).unwrap();
+        let actual = store.stale_claude_paths(claude, &cache).unwrap();
+        assert_eq!(actual, expected);
+        assert!(!actual.iter().any(|path| path.is_empty()));
+        assert!(actual.iter().any(|path| path == orphan_nul));
+
+        // End-to-end save_claude_cache must delete orphan and stale rows for "claude"
+        // while leaving neighboring providers untouched.
+        store.save_claude_cache(claude, &cache).unwrap();
+        assert!(store.stale_claude_paths(claude, &cache).unwrap().is_empty());
+        let other_events: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage_events WHERE provider != 'claude'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(other_events, 10);
+    }
+
+    #[test]
+    fn stale_claude_paths_matches_naive_sql_across_dense_sparse_and_mixed_layouts() {
+        let dir = tempdir().unwrap();
+        let claude = id(ProviderKind::Claude);
+
+        struct LayoutSpec<'a>(&'a str, &'a [(usize, usize)], bool);
+
+        let layouts = [
+            LayoutSpec("single_dense_file", &[(1, 50)], true),
+            LayoutSpec("exact_cte_burst_boundary_129x10", &[(129, 10)], true),
+            LayoutSpec("multi_cte_burst_300x20", &[(300, 20)], true),
+            LayoutSpec("sparse_1_event_per_file", &[(500, 1)], true),
+            LayoutSpec("short_2_events_per_file", &[(300, 2)], true),
+            LayoutSpec(
+                "mixed_sparse_dense_sparse",
+                &[(150, 1), (140, 20), (150, 1)],
+                true,
+            ),
+            LayoutSpec(
+                "mixed_dense_sparse_dense",
+                &[(140, 20), (150, 1), (140, 20)],
+                true,
+            ),
+            LayoutSpec("orphan_only_no_scan_files", &[(140, 12), (80, 1)], false),
+        ];
+
+        for LayoutSpec(name, groups, populate_scan_files) in layouts {
+            let store = test_store(&dir.path().join(format!("{name}.sqlite")));
+            let mut cache = ClaudeUsageCache {
+                version: CLAUDE_CACHE_VERSION,
+                files: BTreeMap::new(),
+            };
+            {
+                let tx = store.conn.unchecked_transaction().unwrap();
+                {
+                    let mut ins_scan = tx
+                        .prepare(
+                            "INSERT INTO scan_files(provider, path, offset, meta_json)
+                             VALUES('claude', ?1, 100, '{}')",
+                        )
+                        .unwrap();
+                    let mut ins_ev = tx
+                        .prepare(
+                            "INSERT INTO usage_events(
+                                provider, path, event_ord, ts, message_id, request_id,
+                                is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                                output_tokens, requests, estimated_cost_microusd, priced_requests,
+                                cache_savings_microusd, model
+                             ) VALUES('claude', ?1, ?2, '2026-10-01T12:00:00Z', 'm', 'r', 0, 0, 1, 0, 1, 1, 10, 1, 0, 'claude-sonnet-4-20250514')",
+                        )
+                        .unwrap();
+                    let mut idx = 0usize;
+                    for &(num_files, events_per_file) in groups {
+                        for _ in 0..num_files {
+                            let path = if idx == 0 {
+                                String::new()
+                            } else {
+                                format!("/logs/{name}/session-{idx:05}.jsonl")
+                            };
+                            let is_orphan = !populate_scan_files || idx.is_multiple_of(17);
+                            let is_stale = idx.is_multiple_of(11) || is_orphan;
+                            if !is_orphan {
+                                ins_scan.execute(params![&path]).unwrap();
+                            }
+                            for ord in 0..events_per_file {
+                                ins_ev.execute(params![&path, (ord as i64) + 3]).unwrap();
+                            }
+                            if !is_stale {
+                                cache.files.insert(path, CachedClaudeSessionFile::default());
+                            }
+                            idx += 1;
+                        }
+                    }
+                    if populate_scan_files {
+                        ins_scan
+                            .execute(params!["/logs/scan-only-stale.jsonl"])
+                            .unwrap();
+                    }
+                }
+                tx.commit().unwrap();
+            }
+
+            let expected = naive_stale_claude_paths(&store, claude, &cache).unwrap();
+            let actual = store.stale_claude_paths(claude, &cache).unwrap();
+            assert_eq!(actual, expected, "autocommit mismatch for {name}");
+
+            // Calling inside an already-open transaction must reuse it without nesting errors.
+            let tx = store.conn.unchecked_transaction().unwrap();
+            let inside_tx = store.stale_claude_paths(claude, &cache).unwrap();
+            assert_eq!(inside_tx, expected, "active-tx mismatch for {name}");
+            drop(tx);
+        }
+    }
+
+    #[test]
+    fn stale_claude_paths_query_plans_use_existing_pk_without_schema_changes() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("plans.sqlite"));
+
+        let indexes = |table: &str| -> Vec<String> {
+            let mut stmt = store
+                .conn
+                .prepare(&format!("PRAGMA index_list({table})"))
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(indexes("scan_files"), vec!["sqlite_autoindex_scan_files_1"]);
+        assert_eq!(
+            indexes("usage_events"),
+            vec!["sqlite_autoindex_usage_events_1"]
+        );
+
+        let plan_lines = |sql: &str, bind: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            let mut stmt = store
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            stmt.query_map(bind, |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+
+        let scan_plan = plan_lines(ProviderStore::SQL_CLAUDE_SCAN_PATHS, &[&"claude"]);
+        assert!(
+            scan_plan.iter().any(|line| line.contains(
+                "SEARCH scan_files USING COVERING INDEX sqlite_autoindex_scan_files_1 (provider=?)"
+            )),
+            "unexpected scan_files plan: {scan_plan:?}"
+        );
+
+        let first_plan = plan_lines(
+            ProviderStore::SQL_CLAUDE_FIRST_EVENT_CHUNK,
+            &[&"claude", &8i64],
+        );
+        assert!(
+            first_plan
+                .iter()
+                .any(|line| line.contains("SEARCH usage_events USING COVERING INDEX sqlite_autoindex_usage_events_1 (provider=?)")),
+            "unexpected first-chunk plan: {first_plan:?}"
+        );
+
+        let next_plan = plan_lines(
+            ProviderStore::SQL_CLAUDE_NEXT_EVENT_CHUNK,
+            &[&"claude", &"a", &8i64],
+        );
+        assert!(
+            next_plan
+                .iter()
+                .any(|line| line.contains("SEARCH usage_events USING COVERING INDEX sqlite_autoindex_usage_events_1 (provider=? AND path>?)")),
+            "unexpected next-chunk plan: {next_plan:?}"
+        );
+
+        let cte_plan = plan_lines(
+            ProviderStore::SQL_CLAUDE_EVENT_PATHS_CTE_BURST,
+            &[&"claude", &"a", &128i64],
+        );
+        let covering_seeks = cte_plan
+            .iter()
+            .filter(|line| {
+                line.contains(
+                    "SEARCH usage_events USING COVERING INDEX sqlite_autoindex_usage_events_1 (provider=? AND path>?)",
+                )
+            })
+            .count();
+        assert_eq!(
+            covering_seeks, 2,
+            "expected covering index seeks in both setup and recursive step: {cte_plan:?}"
+        );
+        for plan in [&scan_plan, &first_plan, &next_plan, &cte_plan] {
+            assert!(
+                !plan.iter().any(|line| line.contains("TEMP B-TREE")
+                    || line.contains("SCAN usage_events")
+                    || line.contains("SCAN scan_files")),
+                "unexpected table scan or temp B-tree: {plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_stale_claude_paths() {
+        use std::time::Instant;
+
+        let dir = tempdir().unwrap();
+        let claude = id(ProviderKind::Claude);
+
+        struct BenchScenario<'a>(&'a str, &'a [(usize, usize)], usize);
+
+        let scenarios = [
+            BenchScenario("empty", &[], 11),
+            BenchScenario("small_dense_5x20", &[(5, 20)], 11),
+            BenchScenario("small_short_20x1", &[(20, 1)], 11),
+            BenchScenario("100k_dense_500x200", &[(500, 200)], 9),
+            BenchScenario("100k_med_5000x20", &[(5_000, 20)], 7),
+            BenchScenario("100k_short_50000x2", &[(50_000, 2)], 5),
+            BenchScenario("100k_sparse_100000x1", &[(100_000, 1)], 5),
+            BenchScenario(
+                "100k_mixed_50kx1_plus_250x200",
+                &[(50_000, 1), (250, 200)],
+                5,
+            ),
+            BenchScenario(
+                "100k_mixed_250x200_plus_50kx1",
+                &[(250, 200), (50_000, 1)],
+                5,
+            ),
+            BenchScenario("500k_dense_500x1000", &[(500, 1_000)], 7),
+            BenchScenario("500k_dense_2500x200", &[(2_500, 200)], 5),
+            BenchScenario("500k_short_250000x2", &[(250_000, 2)], 3),
+            BenchScenario("500k_sparse_500000x1", &[(500_000, 1)], 3),
+        ];
+
+        for BenchScenario(name, groups, iters) in scenarios {
+            let db_path = dir.path().join(format!("{name}.sqlite"));
+            let store = test_store(&db_path);
+            let mut cache = ClaudeUsageCache {
+                version: CLAUDE_CACHE_VERSION,
+                files: BTreeMap::new(),
+            };
+            {
+                let tx = store.conn.unchecked_transaction().unwrap();
+                {
+                    let mut ins_scan = tx
+                        .prepare(
+                            "INSERT INTO scan_files(provider, path, offset, meta_json)
+                             VALUES('claude', ?1, 1024, '{}')",
+                        )
+                        .unwrap();
+                    let mut ins_ev = tx
+                        .prepare(
+                            "INSERT INTO usage_events(
+                                provider, path, event_ord, ts, message_id, request_id,
+                                is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                                output_tokens, requests, estimated_cost_microusd, priced_requests,
+                                cache_savings_microusd, model
+                             ) VALUES('claude', ?1, ?2, '2026-10-01T12:00:00Z', 'm', 'r', 0, 0, 10, 0, 5, 1, 100, 1, 0, 'claude-sonnet-4-20250514')",
+                        )
+                        .unwrap();
+                    let mut idx = 0usize;
+                    for &(num_files, events_per_file) in groups {
+                        for _ in 0..num_files {
+                            let path = format!(
+                                "C:\\Users\\leo20\\.claude\\projects\\-work-codex-minibar\\session-{idx:06}.jsonl"
+                            );
+                            let is_orphan = idx % 1000 == 7;
+                            let is_stale = idx % 1000 == 13;
+                            if !is_orphan {
+                                ins_scan.execute(params![&path]).unwrap();
+                            }
+                            for ord in 0..events_per_file {
+                                ins_ev.execute(params![&path, ord as i64]).unwrap();
+                            }
+                            if !is_stale && !is_orphan {
+                                cache.files.insert(path, CachedClaudeSessionFile::default());
+                            }
+                            idx += 1;
+                        }
+                    }
+                }
+                tx.commit().unwrap();
+            }
+
+            let expected = naive_stale_claude_paths(&store, claude, &cache).unwrap();
+            let actual = store.stale_claude_paths(claude, &cache).unwrap();
+            assert_eq!(actual, expected, "mismatch in {name}");
+
+            let measure = |f: fn(
+                &ProviderStore,
+                ProviderId,
+                &ClaudeUsageCache,
+            ) -> Result<Vec<String>>|
+             -> f64 {
+                let mut times = Vec::with_capacity(iters);
+                for _ in 0..iters {
+                    let start = Instant::now();
+                    let res = f(&store, claude, &cache).unwrap();
+                    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                    assert_eq!(res.len(), expected.len());
+                    times.push(elapsed);
+                }
+                times.sort_by(|a, b| a.total_cmp(b));
+                times[times.len() / 2]
+            };
+
+            let t_before = measure(naive_stale_claude_paths);
+            let t_after = measure(|s, p, c| s.stale_claude_paths(p, c));
+            eprintln!(
+                "{name:<32} | before: {t_before:8.3}ms | after: {t_after:8.3}ms | speedup: {:5.1}x",
+                t_before / t_after
+            );
+        }
+
+        // End-to-end save_claude_cache benchmark: append 5 events to 1 of 500 sessions (100k events).
+        let e2e_path = dir.path().join("e2e_100k_500x200.sqlite");
+        let e2e_store = test_store(&e2e_path);
+        let base_entry = |ord: usize| CachedClaudeUsageEntry {
+            timestamp: Utc::now(),
+            message_id: Some(format!("msg-{ord:06}")),
+            request_id: Some(format!("req-{ord:06}")),
+            is_sidechain: false,
+            has_speed: false,
+            usage: TokenUsage {
+                input_tokens: 100,
+                output_tokens: 50,
+                requests: 1,
+                priced_requests: 1,
+                estimated_cost_microusd: 500,
+                ..Default::default()
+            },
+            model: Some("claude-sonnet-4-20250514".into()),
+        };
+        let mut e2e_cache = ClaudeUsageCache {
+            version: CLAUDE_CACHE_VERSION,
+            files: BTreeMap::new(),
+        };
+        for file_idx in 0..500usize {
+            let path = format!(
+                "C:\\Users\\leo20\\.claude\\projects\\-work-codex-minibar\\session-{file_idx:06}.jsonl"
+            );
+            let entries = (0..200).map(base_entry).collect();
+            e2e_cache.files.insert(
+                path,
+                CachedClaudeSessionFile {
+                    offset: 20_000,
+                    entries,
+                    persisted: None,
+                    ..Default::default()
+                },
+            );
+        }
+        e2e_store.save_claude_cache(claude, &e2e_cache).unwrap();
+        let mut loaded = e2e_store.load_claude_cache(claude).unwrap();
+        let target_path =
+            "C:\\Users\\leo20\\.claude\\projects\\-work-codex-minibar\\session-000250.jsonl"
+                .to_owned();
+        let mut e2e_times = Vec::new();
+        for round in 0..7usize {
+            let file = loaded.files.get_mut(&target_path).unwrap();
+            let base_len = file.entries.len();
+            for k in 0..5 {
+                file.entries.push(base_entry(base_len + k));
+            }
+            file.offset += 512;
+            let start = Instant::now();
+            e2e_store.save_claude_cache(claude, &loaded).unwrap();
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            // Mark persisted to simulate subsequent incremental ticks after reload.
+            let file = loaded.files.get_mut(&target_path).unwrap();
+            file.persisted = Some((file.offset, file.entries.len()));
+            if round > 0 {
+                e2e_times.push(elapsed);
+            }
+        }
+        e2e_times.sort_by(|a, b| a.total_cmp(b));
+        let e2e_median = e2e_times[e2e_times.len() / 2];
+        let stale_before_e2e = {
+            let mut t = Vec::new();
+            for _ in 0..7 {
+                let s = Instant::now();
+                let _ = naive_stale_claude_paths(&e2e_store, claude, &loaded).unwrap();
+                t.push(s.elapsed().as_secs_f64() * 1000.0);
+            }
+            t.sort_by(|a, b| a.total_cmp(b));
+            t[t.len() / 2]
+        };
+        let stale_after_e2e = {
+            let mut t = Vec::new();
+            for _ in 0..7 {
+                let s = Instant::now();
+                let _ = e2e_store.stale_claude_paths(claude, &loaded).unwrap();
+                t.push(s.elapsed().as_secs_f64() * 1000.0);
+            }
+            t.sort_by(|a, b| a.total_cmp(b));
+            t[t.len() / 2]
+        };
+        eprintln!(
+            "e2e_append_5_of_500x200          | stale before: {stale_before_e2e:8.3}ms | stale after: {stale_after_e2e:8.3}ms ({:5.1}x) | full save_claude_cache after: {e2e_median:8.3}ms",
+            stale_before_e2e / stale_after_e2e
+        );
     }
 
     #[test]
