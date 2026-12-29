@@ -1,8 +1,8 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use super::formatting::credits_display_value;
 use crate::{
-    providers::instances::{ProviderId, ProviderInstance},
+    providers::instances::{AccountGroupKind, ProviderId, ProviderInstance},
     providers::registry::{
         LimitSectionKind, ProviderKind, credits_brick_id, limit_section_brick_id, resets_brick_id,
         usage_brick_id,
@@ -86,6 +86,62 @@ impl PopupView {
     }
 }
 
+const SHARED_GROUP_EMPTY: usize = usize::MAX;
+const GROUP_UPGRADED: usize = usize::MAX - 1;
+const NAMED_GROUP_INLINE_CAP: usize = 8;
+
+const _: () = {
+    let mut index = 0;
+    while index < ProviderKind::ALL.len() {
+        assert!(ProviderKind::ALL[index] as usize == index);
+        index += 1;
+    }
+};
+
+struct NamedGroupSlots<'a> {
+    inline: [((ProviderKind, &'a str), usize); NAMED_GROUP_INLINE_CAP],
+    inline_len: usize,
+    map: Option<HashMap<(ProviderKind, &'a str), usize>>,
+}
+
+impl<'a> NamedGroupSlots<'a> {
+    fn new_with(key: (ProviderKind, &'a str), slot: usize) -> Self {
+        let mut inline = [((ProviderKind::Codex, ""), 0); NAMED_GROUP_INLINE_CAP];
+        inline[0] = (key, slot);
+        Self {
+            inline,
+            inline_len: 1,
+            map: None,
+        }
+    }
+
+    fn slot_mut(&mut self, key: (ProviderKind, &'a str)) -> Option<&mut usize> {
+        if let Some(map) = self.map.as_mut() {
+            map.get_mut(&key)
+        } else {
+            self.inline[..self.inline_len]
+                .iter_mut()
+                .find_map(|(entry_key, slot)| (*entry_key == key).then_some(slot))
+        }
+    }
+
+    fn insert(&mut self, key: (ProviderKind, &'a str), slot: usize) {
+        if let Some(map) = self.map.as_mut() {
+            map.insert(key, slot);
+        } else if self.inline_len < NAMED_GROUP_INLINE_CAP {
+            self.inline[self.inline_len] = (key, slot);
+            self.inline_len += 1;
+        } else {
+            let mut map = HashMap::with_capacity(NAMED_GROUP_INLINE_CAP * 2);
+            for (entry_key, entry_slot) in self.inline.iter().copied() {
+                map.insert(entry_key, entry_slot);
+            }
+            map.insert(key, slot);
+            self.map = Some(map);
+        }
+    }
+}
+
 /// Provider tabs in display order for the enabled instances.
 ///
 /// Accounts in the same group (the driver's default shared group, or a custom
@@ -96,33 +152,72 @@ pub(super) fn provider_tab_views(
     instances: &[ProviderInstance],
     mode: PopupTabMode,
 ) -> Vec<PopupView> {
-    let enabled = instances
-        .iter()
-        .filter(|instance| instance.enabled)
-        .collect::<Vec<_>>();
-    let mut views = Vec::with_capacity(enabled.len());
-    for instance in &enabled {
-        let peers = enabled
-            .iter()
-            .filter(|other| instance.same_group(other))
-            .collect::<Vec<_>>();
-        let view = if peers.len() >= 2 {
-            if instance.group_name().is_some() {
-                PopupView::Accounts(peers[0].provider_id())
-            } else {
-                match mode {
-                    PopupTabMode::GroupedSwitcher => PopupView::Accounts(peers[0].provider_id()),
-                    PopupTabMode::GroupedStacked => PopupView::Group(instance.driver),
-                    PopupTabMode::Separate => PopupView::Provider(instance.provider_id()),
+    if instances.is_empty() {
+        return Vec::new();
+    }
+
+    // Track the first enabled member's slot per group and upgrade it in place
+    // when a second enabled member appears. Instance IDs are unique in
+    // normalized settings, so each group or standalone emits at most one tab.
+    let mut views = Vec::new();
+    let mut shared_slots = [SHARED_GROUP_EMPTY; ProviderKind::ALL.len()];
+    let mut named_slots: Option<NamedGroupSlots<'_>> = None;
+
+    for instance in instances {
+        if !instance.enabled {
+            continue;
+        }
+        match instance.group_kind() {
+            AccountGroupKind::Standalone => {
+                views.push(PopupView::Provider(instance.provider_id()));
+            }
+            AccountGroupKind::Shared => {
+                if mode == PopupTabMode::Separate {
+                    views.push(PopupView::Provider(instance.provider_id()));
+                    continue;
+                }
+                let slot = &mut shared_slots[instance.driver as usize];
+                if *slot == SHARED_GROUP_EMPTY {
+                    *slot = views.len();
+                    views.push(PopupView::Provider(instance.provider_id()));
+                } else if *slot != GROUP_UPGRADED {
+                    let index = *slot;
+                    views[index] = match mode {
+                        PopupTabMode::GroupedSwitcher => match views[index] {
+                            PopupView::Provider(anchor) => PopupView::Accounts(anchor),
+                            other => other,
+                        },
+                        PopupTabMode::GroupedStacked => PopupView::Group(instance.driver),
+                        PopupTabMode::Separate => unreachable!(),
+                    };
+                    *slot = GROUP_UPGRADED;
                 }
             }
-        } else {
-            PopupView::Provider(instance.provider_id())
-        };
-        if !views.contains(&view) {
-            views.push(view);
+            AccountGroupKind::Named(name) => {
+                let key = (instance.driver, name);
+                if let Some(slots) = named_slots.as_mut() {
+                    if let Some(slot) = slots.slot_mut(key) {
+                        if *slot != GROUP_UPGRADED {
+                            let index = *slot;
+                            if let PopupView::Provider(anchor) = views[index] {
+                                views[index] = PopupView::Accounts(anchor);
+                            }
+                            *slot = GROUP_UPGRADED;
+                        }
+                    } else {
+                        let index = views.len();
+                        views.push(PopupView::Provider(instance.provider_id()));
+                        slots.insert(key, index);
+                    }
+                } else {
+                    let index = views.len();
+                    views.push(PopupView::Provider(instance.provider_id()));
+                    named_slots = Some(NamedGroupSlots::new_with(key, index));
+                }
+            }
         }
     }
+
     views
 }
 
