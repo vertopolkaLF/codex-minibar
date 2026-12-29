@@ -738,8 +738,9 @@ fn build_snapshot_providers(
     providers
 }
 
-fn write_response(stream: &mut TcpStream, response: &Response) -> io::Result<()> {
-    serde_json::to_writer(&mut *stream, response)
+fn write_response(stream: &mut impl Write, response: &Response) -> io::Result<()> {
+    let mut stream = io::BufWriter::with_capacity(32 * 1024, stream);
+    serde_json::to_writer(&mut stream, response)
         .map_err(|error| io::Error::other(format!("serialize response: {error}")))?;
     stream.write_all(b"\n")?;
     stream.flush()
@@ -748,6 +749,70 @@ fn write_response(stream: &mut TcpStream, response: &Response) -> io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct ResponseWriter {
+        bytes: Vec<u8>,
+        writes: usize,
+        flushed: bool,
+        fail_flush: bool,
+    }
+
+    impl Write for ResponseWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.bytes.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushed = true;
+            if self.fail_flush {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn response_batches_small_frames_and_streams_large_frames_verbatim() {
+        for response in [
+            Response::Accepted { ok: true },
+            Response::Error {
+                ok: false,
+                error: "line\n\"quoted\"".repeat(8192),
+            },
+        ] {
+            let mut expected = serde_json::to_vec(&response).unwrap();
+            expected.push(b'\n');
+            let mut writer = ResponseWriter::default();
+            write_response(&mut writer, &response).unwrap();
+            assert_eq!(writer.bytes, expected);
+            assert!(writer.flushed);
+            if matches!(response, Response::Accepted { .. }) {
+                assert_eq!(writer.writes, 1);
+            } else {
+                assert!(writer.writes > 1);
+            }
+        }
+    }
+
+    #[test]
+    fn response_propagates_write_and_flush_errors() {
+        let response = Response::Accepted { ok: true };
+        let mut short = &mut [0u8; 11][..];
+        assert_eq!(
+            write_response(&mut short, &response).unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+        let mut writer = ResponseWriter {
+            fail_flush: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            write_response(&mut writer, &response).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
 
     #[test]
     fn endpoint_publication_creates_then_replaces_a_complete_document() {
