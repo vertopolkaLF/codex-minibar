@@ -316,7 +316,90 @@ impl Default for SnapshotCache {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SnapshotSlot {
     Spend,
-    Overview,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct CachedOverviewSnapshots {
+    pub(super) cost: Arc<OverviewSnapshot>,
+    pub(super) tokens: Arc<OverviewSnapshot>,
+}
+
+impl CachedOverviewSnapshots {
+    pub(super) fn from_pair(pair: crate::usage::overview::OverviewSnapshots) -> Self {
+        Self {
+            cost: Arc::new(pair.cost),
+            tokens: Arc::new(pair.tokens),
+        }
+    }
+
+    pub(super) fn get(&self, metric: OverviewMetric) -> Arc<OverviewSnapshot> {
+        match metric {
+            OverviewMetric::Cost => Arc::clone(&self.cost),
+            OverviewMetric::Tokens => Arc::clone(&self.tokens),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct OverviewSnapshotCache {
+    pub(super) key: Option<String>,
+    pub(super) pending: Option<String>,
+    pub(super) value: CachedOverviewSnapshots,
+    pub(super) task: Option<Task<()>>,
+}
+
+impl OverviewSnapshotCache {
+    /// Returns the cached snapshot for `metric` and whether the caller must
+    /// spawn a background load for `key`.
+    pub(super) fn lookup_or_schedule(
+        &mut self,
+        key: &str,
+        metric: OverviewMetric,
+    ) -> (Arc<OverviewSnapshot>, bool) {
+        if self.key.as_deref() == Some(key) {
+            // Returning to an already-committed key supersedes any in-flight
+            // request so its completion cannot overwrite the active view.
+            self.pending = None;
+            self.task = None;
+            return (self.value.get(metric), false);
+        }
+        if self.pending.as_deref() == Some(key) {
+            return (self.value.get(metric), false);
+        }
+        self.pending = Some(key.to_owned());
+        (self.value.get(metric), true)
+    }
+
+    /// Commits a finished background pair if it still matches the latest
+    /// pending key; stale completions are ignored.
+    pub(super) fn commit(
+        &mut self,
+        task_key: &str,
+        pair: crate::usage::overview::OverviewSnapshots,
+    ) -> bool {
+        if self.pending.as_deref() == Some(task_key) {
+            self.value = CachedOverviewSnapshots::from_pair(pair);
+            self.key = Some(task_key.to_owned());
+            self.pending = None;
+            self.task = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn on_hide(&mut self) {
+        if self.key.is_none() {
+            *self = Self::default();
+        } else {
+            self.pending = None;
+            self.task = None;
+        }
+    }
 }
 
 /// Everything the palette is built from. Settings and the VS Code theme are
@@ -386,6 +469,7 @@ pub(crate) struct PopupRoot {
     pub(super) kit_fonts: crate::ui::gui::theme::Fonts,
     pub(super) tab_scroll: f32,
     pub(super) snapshots: HashMap<SnapshotSlot, SnapshotCache>,
+    pub(super) overview_snapshot: OverviewSnapshotCache,
     pub(super) usage_filtered: Option<super::usage::UsageFilterCache>,
     pub(super) usage_chart_cache: Option<super::usage::UsageChartCache>,
     pub(super) usage_plot: Option<Entity<super::usage::UsagePlot>>,
@@ -558,6 +642,7 @@ impl PopupRoot {
             kit_fonts: crate::ui::gui::theme::Fonts::resolve(cx),
             tab_scroll: 0.0,
             snapshots: HashMap::new(),
+            overview_snapshot: OverviewSnapshotCache::default(),
             usage_filtered: None,
             usage_chart_cache: None,
             usage_plot: None,
@@ -1224,7 +1309,8 @@ impl PopupRoot {
     pub(crate) fn prewarm_settled(&self) -> bool {
         self.host.phase != Phase::Prewarm
             || (self.host.prewarm_frames >= PREWARM_FRAMES + PREWARM_EXPOSED_FRAMES
-                && self.snapshots.values().all(|cache| cache.pending.is_none()))
+                && self.snapshots.values().all(|cache| cache.pending.is_none())
+                && !self.overview_snapshot.is_pending())
     }
 
     #[cfg(windows)]
@@ -1310,6 +1396,7 @@ impl PopupRoot {
             cache.pending = None;
             cache.task = None;
         }
+        self.overview_snapshot.on_hide();
         self.usage_filtered = None;
         self.usage_chart_cache = None;
         self.usage_plot = None;
@@ -2217,6 +2304,38 @@ impl PopupRoot {
             }));
         }
         Arc::clone(&cache.value)
+    }
+
+    /// Stale-while-revalidate dual-metric usage aggregation on the background
+    /// executor. Both `Cost` and `Tokens` are projected from a single store
+    /// read so switching metrics reuses the committed pair with zero DB queries.
+    pub(super) fn overview_snapshot(
+        &mut self,
+        key: String,
+        enabled: Vec<ProviderId>,
+        metric: OverviewMetric,
+        query: impl FnOnce(&ProviderLimits, &[ProviderId]) -> crate::usage::overview::OverviewSnapshots
+        + Send
+        + 'static,
+        cx: &mut Context<Self>,
+    ) -> Arc<OverviewSnapshot> {
+        let (current, should_spawn) = self.overview_snapshot.lookup_or_schedule(&key, metric);
+        if should_spawn {
+            let limits = (*self.limits).clone();
+            let task_key = key;
+            self.overview_snapshot.task = Some(cx.spawn(async move |this, cx| {
+                let pair = cx
+                    .background_executor()
+                    .spawn(async move { query(&limits, &enabled) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.overview_snapshot.commit(&task_key, pair) {
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        current
     }
 
     // ----- pages ----------------------------------------------------------------
