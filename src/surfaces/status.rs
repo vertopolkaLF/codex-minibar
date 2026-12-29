@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     providers::{instances::ProviderId, registry as provider_registry},
     quota::{limits::ProviderLimits, widget_data},
+    surfaces::cmdpal::ProviderSummary,
 };
 
 /// The first command-line argument that selects this command.
@@ -94,38 +95,35 @@ pub struct MetricReport {
 
 /// Builds the report from the app's live limits. Runs inside the app.
 pub fn report(limits: &ProviderLimits) -> Report {
-    let payload = crate::surfaces::cmdpal::payload(limits);
-    let providers = payload
-        .providers
+    let summaries = crate::surfaces::cmdpal::provider_summaries(limits);
+    report_from_summaries(limits, summaries)
+}
+
+fn report_from_summaries(
+    limits: &ProviderLimits,
+    summaries: Vec<(ProviderId, ProviderSummary)>,
+) -> Report {
+    let providers = summaries
         .into_iter()
-        .map(|summary| {
-            let provider = ProviderId::lookup(&summary.id);
-            let snapshot = provider.map(|provider| widget_data::snapshot(provider, limits));
-            let metrics = snapshot
-                .as_ref()
-                .map(|snapshot| {
-                    snapshot
-                        .metrics
-                        .iter()
-                        .map(|metric| MetricReport {
-                            id: metric.id.clone(),
-                            label: metric.label.clone(),
-                            used_percent: metric.window.used_percent,
-                            remaining_percent: metric.window.remaining_percent,
-                            resets_at: metric.window.resets_at,
-                            duration_minutes: metric.window.duration_minutes,
-                        })
-                        .collect::<Vec<_>>()
+        .map(|(provider, summary)| {
+            let provider_limits = limits.get(provider);
+            let metrics = widget_data::metric_catalog(provider.kind(), provider_limits)
+                .into_iter()
+                .filter_map(|(id, _)| widget_data::resolve_metric(provider, provider_limits, &id))
+                .map(|metric| MetricReport {
+                    id: metric.id,
+                    label: metric.label,
+                    used_percent: metric.window.used_percent,
+                    remaining_percent: metric.window.remaining_percent(),
+                    resets_at: metric.window.resets_at,
+                    duration_minutes: metric.window.duration_minutes,
                 })
-                .unwrap_or_default();
-            let default_metrics = provider
-                .map(|provider| provider_registry::descriptor(provider.kind()).default_tray_metrics)
-                .unwrap_or_default();
+                .collect::<Vec<_>>();
+            let default_metrics =
+                provider_registry::descriptor(provider.kind()).default_tray_metrics;
             ProviderReport {
                 max_used_percent: max_used_percent(&metrics, default_metrics),
-                sampled_at: snapshot
-                    .as_ref()
-                    .map_or_else(Utc::now, |snapshot| snapshot.sampled_at),
+                sampled_at: provider_limits.sampled_at,
                 id: summary.id,
                 kind: summary.kind,
                 name: summary.name,
@@ -872,5 +870,74 @@ mod tests {
         );
         assert_eq!(max_used_percent(&metrics, &["missing"]), Some(99));
         assert_eq!(max_used_percent(&[], &["codex.session"]), None);
+    }
+
+    #[test]
+    fn report_metrics_and_sampled_at_match_widget_data_snapshot() {
+        use crate::{
+            providers::registry::ProviderKind,
+            quota::limits::{AdditionalLimit, LimitWindow, RateLimits},
+        };
+
+        let sampled_at = DateTime::from_timestamp(1_850_000_000, 0).unwrap();
+        let reset_at = DateTime::from_timestamp(1_850_010_000, 0).unwrap();
+        let provider = ProviderId::primary(ProviderKind::Claude);
+        let limits = ProviderLimits::from_entries([(
+            provider,
+            RateLimits {
+                primary: LimitWindow {
+                    used_percent: Some(42),
+                    resets_at: Some(reset_at),
+                    duration_minutes: Some(300),
+                },
+                secondary: LimitWindow {
+                    used_percent: Some(77),
+                    resets_at: Some(reset_at),
+                    duration_minutes: Some(10_080),
+                },
+                additional_limits: vec![AdditionalLimit {
+                    id: "opus".into(),
+                    title: "Opus".into(),
+                    window: LimitWindow {
+                        used_percent: Some(91),
+                        resets_at: Some(reset_at),
+                        duration_minutes: Some(10_080),
+                    },
+                }],
+                sampled_at,
+                ..RateLimits::default()
+            },
+        )]);
+        let summary = ProviderSummary {
+            id: provider.id().to_owned(),
+            kind: provider.kind().id().to_owned(),
+            name: "Claude".into(),
+            keywords: vec!["Claude".into()],
+            plan: Some("Pro".into()),
+            headline: "5h 58%".into(),
+            quotas: Vec::new(),
+            today: None,
+            icon: None,
+        };
+
+        let report = report_from_summaries(&limits, vec![(provider, summary)]);
+        assert_eq!(report.providers.len(), 1);
+        let entry = &report.providers[0];
+        let snapshot = widget_data::snapshot(provider, &limits);
+        let expected_metrics: Vec<MetricReport> = snapshot
+            .metrics
+            .iter()
+            .map(|metric| MetricReport {
+                id: metric.id.clone(),
+                label: metric.label.clone(),
+                used_percent: metric.window.used_percent,
+                remaining_percent: metric.window.remaining_percent,
+                resets_at: metric.window.resets_at,
+                duration_minutes: metric.window.duration_minutes,
+            })
+            .collect();
+        assert_eq!(entry.sampled_at, snapshot.sampled_at);
+        assert_eq!(entry.metrics, expected_metrics);
+        assert_eq!(entry.max_used_percent, Some(77));
     }
 }
