@@ -7,20 +7,25 @@
 //! unsigned MSIX package.
 
 use std::{
+    collections::HashSet,
+    ffi::{OsStr, OsString},
     fs,
-    path::PathBuf,
-    sync::Mutex,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use chrono::Utc;
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use serde::Serialize;
 
 use crate::{
-    providers::instances::ProviderId,
+    providers::{instances::ProviderId, registry::ProviderKind},
     quota::limits::{ProviderLimits, RateLimits},
-    settings::{Settings, TaskbarResetDisplay, TaskbarWidget},
+    settings::{Settings, TaskbarResetDisplay, TaskbarWidget, TimeFormat},
     surfaces::taskbar::model::{self, Appearance, Row, WidgetView},
 };
 
@@ -34,6 +39,10 @@ const PACKAGE_DOWNLOAD_BASE: &str =
 const PACKAGE_OVERRIDE_ENV: &str = "CODEX_MINIBAR_CMDPAL_MSIX";
 const ICON_PIXELS: u32 = 64;
 const SEPARATOR: &str = " \u{00b7} ";
+/// Upper bound on entries read in a per-request icon directory scan; larger
+/// directories fall back to targeted `Path::exists()` checks.
+const MAX_ICON_DIR_SCAN: usize = 256;
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Settings the extension reads, published by the bridge thread.
 struct Published {
@@ -136,40 +145,100 @@ fn summary_widget(
     widget
 }
 
-/// Bands and summaries for the current limits and published settings.
-pub fn payload(limits: &ProviderLimits) -> Payload {
-    let (widgets, colored_icons, indicators) = PUBLISHED
+struct PublishedSnapshot {
+    widgets: Vec<TaskbarWidget>,
+    colored_icons: bool,
+    indicators: Vec<crate::settings::TrayIndicator>,
+}
+
+fn read_published(include_widgets: bool) -> PublishedSnapshot {
+    PUBLISHED
         .lock()
         .ok()
         .and_then(|published| {
-            published.as_ref().map(|published| {
-                (
-                    published.widgets.clone(),
-                    published.colored_icons,
-                    published.indicators.clone(),
-                )
+            published.as_ref().map(|published| PublishedSnapshot {
+                widgets: if include_widgets {
+                    published.widgets.clone()
+                } else {
+                    Vec::new()
+                },
+                colored_icons: published.colored_icons,
+                indicators: published.indicators.clone(),
             })
         })
-        .unwrap_or_else(|| (Vec::new(), true, Vec::new()));
-    let accent = crate::ui::theme::current_accent_rgb();
-    let appearance = |light| Appearance {
-        light,
+        .unwrap_or(PublishedSnapshot {
+            widgets: Vec::new(),
+            colored_icons: true,
+            indicators: Vec::new(),
+        })
+}
+
+fn icon_for_kind(kind: ProviderKind, colored_icons: bool, light: bool) -> model::Icon {
+    let descriptor = crate::providers::registry::descriptor(kind);
+    let tint = if colored_icons {
+        let (red, green, blue) = descriptor.icon_rgb.pick(!light);
+        [red, green, blue]
+    } else if light {
+        [0, 0, 0]
+    } else {
+        [255, 255, 255]
+    };
+    model::Icon {
+        name: descriptor.icon,
+        badge: None,
+        tint,
+    }
+}
+
+fn band_icon_pair(
+    dark: &WidgetView,
+    colored_icons: bool,
+    icons: &mut IconStore,
+) -> Option<IconPair> {
+    let dark_icon = dark.icon.as_ref()?;
+    let kind = dark
+        .provider
+        .or_else(|| dark.rows.first().map(|row| row.provider))?
+        .kind();
+    let light_icon = icon_for_kind(kind, colored_icons, true);
+    debug_assert_eq!(light_icon.name, dark_icon.name);
+    Some(IconPair {
+        light: icons.icon_file(&light_icon)?,
+        dark: icons.icon_file(dark_icon)?,
+    })
+}
+
+fn provider_icon_pair(
+    kind: ProviderKind,
+    colored_icons: bool,
+    icons: &mut IconStore,
+) -> Option<IconPair> {
+    let light_icon = icon_for_kind(kind, colored_icons, true);
+    let dark_icon = icon_for_kind(kind, colored_icons, false);
+    Some(IconPair {
+        light: icons.icon_file(&light_icon)?,
+        dark: icons.icon_file(&dark_icon)?,
+    })
+}
+
+fn build_bands(
+    widgets: &[TaskbarWidget],
+    enabled: &[ProviderId],
+    limits: &ProviderLimits,
+    colored_icons: bool,
+    accent: model::Rgb,
+    icons: &mut IconStore,
+) -> Vec<Band> {
+    let dark_appearance = Appearance {
+        light: false,
         colored_icons,
         accent,
     };
-    let icons = |view_light: &WidgetView, view_dark: &WidgetView| {
-        Some(IconPair {
-            light: icon_file(view_light.icon.as_ref()?)?,
-            dark: icon_file(view_dark.icon.as_ref()?)?,
-        })
-    };
-    let enabled = crate::providers::instances::published_enabled_providers();
-    let bands = widgets
+    widgets
         .iter()
-        .filter(|widget| model::is_visible(widget, &enabled))
+        .filter(|widget| model::is_visible(widget, enabled))
         .filter_map(|widget| {
-            let light = model::resolve(widget, limits, appearance(true));
-            let dark = model::resolve(widget, limits, appearance(false));
+            let dark = model::resolve(widget, limits, dark_appearance);
             let (title, subtitle) = band_lines(widget, &dark, limits);
             if title.is_empty() && subtitle.is_empty() {
                 return None;
@@ -180,11 +249,29 @@ pub fn payload(limits: &ProviderLimits) -> Payload {
                 name: band_name(widget),
                 title,
                 subtitle,
-                icon: icons(&light, &dark),
+                icon: band_icon_pair(&dark, colored_icons, icons),
             })
         })
-        .collect();
-    let providers = enabled
+        .collect()
+}
+
+fn build_providers(
+    limits: &ProviderLimits,
+    enabled: Vec<ProviderId>,
+    colored_icons: bool,
+    indicators: &[crate::settings::TrayIndicator],
+    accent: model::Rgb,
+    icons: &mut IconStore,
+) -> Vec<(ProviderId, ProviderSummary)> {
+    let dark_appearance = Appearance {
+        light: false,
+        colored_icons,
+        accent,
+    };
+    let now = Utc::now();
+    let today = now.with_timezone(&Local).date_naive();
+    let mut time_format = None;
+    enabled
         .into_iter()
         .filter(|provider| {
             !crate::providers::registry::descriptor(provider.kind())
@@ -192,17 +279,65 @@ pub fn payload(limits: &ProviderLimits) -> Payload {
                 .is_empty()
         })
         .filter_map(|provider| {
-            let widget = summary_widget(provider, &indicators);
-            let light = model::resolve(&widget, limits, appearance(true));
-            let dark = model::resolve(&widget, limits, appearance(false));
-            let icon = icons(&light, &dark);
-            if crate::providers::registry::descriptor(provider.kind()).balance_only {
-                return Some(balance_summary(provider, limits.get(provider), icon));
+            let kind = provider.kind();
+            let icon = provider_icon_pair(kind, colored_icons, icons);
+            if crate::providers::registry::descriptor(kind).balance_only {
+                return Some((
+                    provider,
+                    balance_summary(provider, limits.get(provider), icon),
+                ));
             }
-            summary(provider, &dark, icon)
+            let widget = summary_widget(provider, indicators);
+            let dark = model::resolve(&widget, limits, dark_appearance);
+            let time_format = *time_format.get_or_insert_with(TimeFormat::current);
+            summary(provider, &dark, icon, now, today, time_format)
+                .map(|summary| (provider, summary))
         })
-        .collect();
+        .collect()
+}
+
+/// Bands and summaries for the current limits and published settings.
+pub fn payload(limits: &ProviderLimits) -> Payload {
+    let published = read_published(true);
+    let accent = crate::ui::theme::current_accent_rgb();
+    let enabled = crate::providers::instances::published_enabled_providers();
+    let mut icons = IconStore::new();
+    let bands = build_bands(
+        &published.widgets,
+        &enabled,
+        limits,
+        published.colored_icons,
+        accent,
+        &mut icons,
+    );
+    let providers = build_providers(
+        limits,
+        enabled,
+        published.colored_icons,
+        &published.indicators,
+        accent,
+        &mut icons,
+    )
+    .into_iter()
+    .map(|(_, summary)| summary)
+    .collect();
     Payload { bands, providers }
+}
+
+/// Provider summaries only, without resolving Dock bands. Used by `status::report`.
+pub(crate) fn provider_summaries(limits: &ProviderLimits) -> Vec<(ProviderId, ProviderSummary)> {
+    let published = read_published(false);
+    let accent = crate::ui::theme::current_accent_rgb();
+    let enabled = crate::providers::instances::published_enabled_providers();
+    let mut icons = IconStore::new();
+    build_providers(
+        limits,
+        enabled,
+        published.colored_icons,
+        &published.indicators,
+        accent,
+        &mut icons,
+    )
 }
 
 /// `Minibar · Claude` / `Minibar · Codex, Cursor`.
@@ -322,16 +457,28 @@ fn headline(view: &WidgetView, row: &Row) -> (String, String) {
     (title, caption.join(SEPARATOR))
 }
 
+fn format_reset_clock(reset: DateTime<Utc>, today: NaiveDate, time_format: TimeFormat) -> String {
+    let local = reset.with_timezone(&Local);
+    let time = time_format.format_hm(local);
+    if local.date_naive() == today {
+        time
+    } else {
+        format!("{} {time}", local.format("%a"))
+    }
+}
+
 fn summary(
     provider: ProviderId,
     view: &WidgetView,
     icon: Option<IconPair>,
+    now: DateTime<Utc>,
+    today: NaiveDate,
+    time_format: TimeFormat,
 ) -> Option<ProviderSummary> {
     let section = view
         .card
         .iter()
         .find(|section| section.provider == provider)?;
-    let now = Utc::now();
     let quotas = section
         .rows
         .iter()
@@ -354,7 +501,7 @@ fn summary(
                 },
                 progress: row.progress,
                 reset_in: reset.map(|at| crate::format::countdown(at, now)),
-                reset_at: reset.map(crate::format::reset_clock),
+                reset_at: reset.map(|at| format_reset_clock(at, today, time_format)),
             }
         })
         .collect();
@@ -417,22 +564,115 @@ fn keywords(provider: ProviderId) -> Vec<String> {
     keywords
 }
 
-/// A tinted PNG of the mark, written once per name and tint.
-fn icon_file(icon: &model::Icon) -> Option<String> {
-    let [red, green, blue] = icon.tint;
-    let directory = crate::platform::paths::command_palette_icons().ok()?;
-    let path = directory.join(format!("{}-{red:02x}{green:02x}{blue:02x}.png", icon.name));
-    if !path.exists() {
-        let png = rasterize_icon(icon.name, ICON_PIXELS, icon.tint)?;
-        fs::create_dir_all(&directory).ok()?;
-        // Write beside, then move, so the palette never reads half a file.
-        let partial = path.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&partial, png).ok()?;
-        if fs::rename(&partial, &path).is_err() {
-            let _ = fs::remove_file(&partial);
+/// Per-request icon file resolver: resolves the icon folder and scans small
+/// directories once per request, deduplicates repeated `(name, tint)` lookups
+/// within that request, and keeps no state across requests.
+struct IconStore {
+    directory: Option<PathBuf>,
+    existing_files: Option<HashSet<OsString>>,
+    resolved: Vec<((&'static str, model::Rgb), Option<String>)>,
+    initialized: bool,
+    override_dir: Option<Option<PathBuf>>,
+}
+
+impl IconStore {
+    fn new() -> Self {
+        Self {
+            directory: None,
+            existing_files: None,
+            resolved: Vec::new(),
+            initialized: false,
+            override_dir: None,
         }
     }
-    Some(path.to_string_lossy().into_owned())
+
+    #[cfg(test)]
+    fn with_directory(directory: Option<PathBuf>) -> Self {
+        Self {
+            directory: None,
+            existing_files: None,
+            resolved: Vec::new(),
+            initialized: false,
+            override_dir: Some(directory),
+        }
+    }
+
+    fn ensure_initialized(&mut self) {
+        if self.initialized {
+            return;
+        }
+        self.initialized = true;
+        self.directory = match self.override_dir.take() {
+            Some(directory) => directory,
+            None => crate::platform::paths::command_palette_icons().ok(),
+        };
+        if let Some(directory) = self.directory.as_deref() {
+            self.existing_files = scan_icon_dir(directory);
+        }
+    }
+
+    /// A tinted PNG of the mark, written once per name and tint.
+    fn icon_file(&mut self, icon: &model::Icon) -> Option<String> {
+        let key = (icon.name, icon.tint);
+        if let Some((_, cached)) = self.resolved.iter().find(|(seen, _)| *seen == key) {
+            return cached.clone();
+        }
+        self.ensure_initialized();
+        let result = self.resolve_icon_file(icon);
+        self.resolved.push((key, result.clone()));
+        result
+    }
+
+    fn resolve_icon_file(&mut self, icon: &model::Icon) -> Option<String> {
+        let directory = self.directory.as_deref()?;
+        let [red, green, blue] = icon.tint;
+        let file_name = format!("{}-{red:02x}{green:02x}{blue:02x}.png", icon.name);
+        let path = directory.join(&file_name);
+        let known_existing = self
+            .existing_files
+            .as_ref()
+            .is_some_and(|files| files.contains(OsStr::new(&file_name)));
+        if !known_existing && !path.exists() {
+            let png = rasterize_icon(icon.name, ICON_PIXELS, icon.tint)?;
+            fs::create_dir_all(directory).ok()?;
+            // Write beside, then move, so the palette never reads half a file.
+            let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let partial = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
+            fs::write(&partial, png).ok()?;
+            if fs::rename(&partial, &path).is_err() {
+                let _ = fs::remove_file(&partial);
+            }
+            if let Some(files) = self.existing_files.as_mut() {
+                files.insert(OsString::from(&file_name));
+            }
+        }
+        Some(path.to_string_lossy().into_owned())
+    }
+}
+
+/// Lists regular `.png` files in `directory` up to [`MAX_ICON_DIR_SCAN`]
+/// entries. Returns `None` on any error or when the cap is exceeded so callers
+/// fall back to per-icon `Path::exists()` checks.
+fn scan_icon_dir(directory: &Path) -> Option<HashSet<OsString>> {
+    let entries = fs::read_dir(directory).ok()?;
+    let mut files = HashSet::new();
+    let mut count = 0usize;
+    for entry in entries {
+        count += 1;
+        if count > MAX_ICON_DIR_SCAN {
+            return None;
+        }
+        let Ok(entry) = entry else {
+            return None;
+        };
+        if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let name = entry.file_name();
+            if Path::new(&name).extension() == Some(OsStr::new("png")) {
+                files.insert(name);
+            }
+        }
+    }
+    Some(files)
 }
 
 /// Straight-alpha RGBA PNG of a monochrome mark in `tint`.
@@ -714,5 +954,195 @@ mod tests {
             band_text(&view(rows, false, false)),
             ("18m".into(), "25%".into())
         );
+    }
+
+    #[test]
+    fn derived_icons_match_model_resolve_for_every_provider_and_theme() {
+        let limits = ProviderLimits::default();
+        for kind in ProviderKind::ALL {
+            let provider = ProviderId::primary(kind);
+            let widget = TaskbarWidget::for_provider(provider);
+            for colored_icons in [true, false] {
+                let light_view = model::resolve(
+                    &widget,
+                    &limits,
+                    Appearance {
+                        light: true,
+                        colored_icons,
+                        accent: [12, 34, 56],
+                    },
+                );
+                let dark_view = model::resolve(
+                    &widget,
+                    &limits,
+                    Appearance {
+                        light: false,
+                        colored_icons,
+                        accent: [12, 34, 56],
+                    },
+                );
+                if crate::providers::registry::descriptor(kind)
+                    .default_tray_metrics
+                    .is_empty()
+                {
+                    assert_eq!(light_view.icon, None);
+                    assert_eq!(dark_view.icon, None);
+                    continue;
+                }
+                let expected_light = light_view.icon.as_ref().expect("light icon");
+                let expected_dark = dark_view.icon.as_ref().expect("dark icon");
+                let derived_light = icon_for_kind(kind, colored_icons, true);
+                let derived_dark = icon_for_kind(kind, colored_icons, false);
+                assert_eq!(derived_light.name, expected_light.name);
+                assert_eq!(derived_light.tint, expected_light.tint);
+                assert_eq!(derived_dark.name, expected_dark.name);
+                assert_eq!(derived_dark.tint, expected_dark.tint);
+            }
+        }
+    }
+
+    #[test]
+    fn band_icon_pair_respects_show_icon_and_group_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = ProviderLimits::default();
+        let provider = ProviderId::primary(ProviderKind::Codex);
+        let mut hidden = TaskbarWidget::dock_for_provider(provider);
+        hidden.show_icon = false;
+        let dark = model::resolve(
+            &hidden,
+            &limits,
+            Appearance {
+                light: false,
+                colored_icons: true,
+                accent: [0, 120, 212],
+            },
+        );
+        let mut store = IconStore::with_directory(Some(dir.path().to_path_buf()));
+        assert_eq!(band_icon_pair(&dark, true, &mut store), None);
+
+        // Even when a group has no live members (`dark.provider == None`),
+        // `band_icon_pair` still resolves the light tint from `dark.rows[0]`.
+        let mut grouped = view(vec![row("5h", "46%", None)], true, true);
+        grouped.icon = Some(icon_for_kind(ProviderKind::Codex, false, false));
+        let pair = band_icon_pair(&grouped, false, &mut store).unwrap();
+        assert!(pair.light.ends_with("codex-000000.png"));
+        assert!(pair.dark.ends_with("codex-ffffff.png"));
+        assert!(Path::new(&pair.light).is_file());
+        assert!(Path::new(&pair.dark).is_file());
+    }
+
+    #[test]
+    fn icon_store_restores_deleted_png_on_next_request_and_follows_tints() {
+        let dir = tempfile::tempdir().unwrap();
+        let icon_light = icon_for_kind(ProviderKind::Codex, false, true);
+        let icon_colored = icon_for_kind(ProviderKind::Claude, true, true);
+
+        let mut req1 = IconStore::with_directory(Some(dir.path().to_path_buf()));
+        let first_path = req1.icon_file(&icon_light).unwrap();
+        assert!(Path::new(&first_path).is_file());
+        // Duplicate lookup in the same request returns the exact same path.
+        assert_eq!(
+            req1.icon_file(&icon_light).as_deref(),
+            Some(first_path.as_str())
+        );
+
+        // Delete the PNG between requests: the next request must recreate it.
+        fs::remove_file(&first_path).unwrap();
+        assert!(!Path::new(&first_path).exists());
+
+        let mut req2 = IconStore::with_directory(Some(dir.path().to_path_buf()));
+        let restored_path = req2.icon_file(&icon_light).unwrap();
+        assert_eq!(restored_path, first_path);
+        assert!(Path::new(&restored_path).is_file());
+
+        // Switching tint writes a distinct PNG immediately.
+        let colored_path = req2.icon_file(&icon_colored).unwrap();
+        assert_ne!(colored_path, restored_path);
+        assert!(Path::new(&colored_path).is_file());
+    }
+
+    #[test]
+    fn icon_store_handles_missing_oversized_and_unavailable_directories() {
+        // Missing directory is created on demand.
+        let parent = tempfile::tempdir().unwrap();
+        let nested = parent.path().join("custom").join("icons");
+        let icon = icon_for_kind(ProviderKind::Codex, true, false);
+        let mut store = IconStore::with_directory(Some(nested.clone()));
+        let created = store.icon_file(&icon).unwrap();
+        assert!(Path::new(&created).is_file());
+
+        // Oversized directory exceeds MAX_ICON_DIR_SCAN and falls back safely.
+        let big = tempfile::tempdir().unwrap();
+        for index in 0..=MAX_ICON_DIR_SCAN {
+            fs::write(big.path().join(format!("filler-{index}.txt")), b"x").unwrap();
+        }
+        assert!(scan_icon_dir(big.path()).is_none());
+        let mut fallback_store = IconStore::with_directory(Some(big.path().to_path_buf()));
+        let path = fallback_store.icon_file(&icon).unwrap();
+        assert!(Path::new(&path).is_file());
+
+        // Unavailable directory returns None cleanly.
+        let mut none_store = IconStore::with_directory(None);
+        assert_eq!(none_store.icon_file(&icon), None);
+
+        // Unknown icon name returns None cleanly.
+        let mut unknown_store = IconStore::with_directory(Some(nested));
+        let bogus = model::Icon {
+            name: "nonexistent-provider-mark",
+            badge: None,
+            tint: [1, 2, 3],
+        };
+        assert_eq!(unknown_store.icon_file(&bogus), None);
+    }
+
+    #[test]
+    fn icon_store_handles_parallel_requests_creating_missing_pngs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let dir = path.clone();
+                thread::spawn(move || {
+                    let mut store = IconStore::with_directory(Some(dir));
+                    let light = icon_for_kind(ProviderKind::Codex, false, true);
+                    let dark = icon_for_kind(ProviderKind::Codex, false, false);
+                    let p1 = store.icon_file(&light).unwrap();
+                    let p2 = store.icon_file(&dark).unwrap();
+                    (p1, p2)
+                })
+            })
+            .collect();
+        let mut expected: Option<(String, String)> = None;
+        for handle in handles {
+            let pair = handle.join().unwrap();
+            assert!(Path::new(&pair.0).is_file());
+            assert!(Path::new(&pair.1).is_file());
+            if let Some(prev) = &expected {
+                assert_eq!(&pair, prev);
+            } else {
+                expected = Some(pair);
+            }
+        }
+        // No leftover temp files.
+        let leftovers: Vec<_> = fs::read_dir(&path)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension() == Some(OsStr::new("tmp")))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn format_reset_clock_matches_shared_formatter() {
+        let now = Utc::now();
+        let today = now.with_timezone(&Local).date_naive();
+        let time_format = TimeFormat::current();
+        for offset_hours in [1_i64, 48] {
+            let target = now + chrono::Duration::hours(offset_hours);
+            assert_eq!(
+                format_reset_clock(target, today, time_format),
+                crate::format::reset_clock(target)
+            );
+        }
     }
 }
