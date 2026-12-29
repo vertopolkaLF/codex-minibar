@@ -208,7 +208,9 @@ impl fmt::Debug for PoolKey {
 }
 
 impl PoolKey {
-    fn new(url: &Url, proxy: Option<Proxy>) -> Self {
+    // codex-minibar patch: share PoolKey::new with stream creation so returned
+    // streams use the exact same key (including proxy and proxy auth) as lookup.
+    pub(crate) fn new(url: &Url, proxy: Option<Proxy>) -> Self {
         let port = url.port_or_known_default();
         PoolKey {
             scheme: url.scheme().to_string(),
@@ -218,6 +220,7 @@ impl PoolKey {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_parts(scheme: &str, hostname: &str, port: u16) -> Self {
         PoolKey {
             scheme: scheme.to_string(),
@@ -247,6 +250,11 @@ impl PoolReturner {
     /// A PoolReturner that does nothing
     pub(crate) fn none() -> Self {
         Self { inner: None }
+    }
+
+    // codex-minibar patch: skip socket reset when a stream is unpoolable.
+    pub(crate) fn is_poolable(&self) -> bool {
+        self.inner.is_some()
     }
 
     pub(crate) fn return_to_pool(&self, stream: Stream) {
@@ -424,6 +432,62 @@ mod tests {
         );
 
         pool.add(&pool_key, NoopStream::stream(PoolReturner::none()));
+        assert_eq!(pool.len(), 3);
+    }
+
+    #[test]
+    fn pool_key_isolates_destination_proxy_and_auth_without_leaking_secrets() {
+        let pool = ConnectionPool::new_with_limits(16, 2);
+        let https_a = Url::parse("https://alpha.test/path").unwrap();
+        let https_a_default_port = Url::parse("https://alpha.test:443/other").unwrap();
+        let https_a_alt_port = Url::parse("https://alpha.test:8443/path").unwrap();
+        let http_a = Url::parse("http://alpha.test:443/path").unwrap();
+        let https_b = Url::parse("https://beta.test/path").unwrap();
+
+        let proxy_a = Proxy::new("http://127.0.0.1:8080").unwrap();
+        let proxy_b = Proxy::new("http://127.0.0.1:8081").unwrap();
+        let proxy_auth_1 = Proxy::new("http://alice:supersecret1@127.0.0.1:8080").unwrap();
+        let proxy_auth_2 = Proxy::new("http://alice:supersecret2@127.0.0.1:8080").unwrap();
+
+        // Explicit default port normalizes to the same key as implicit default port.
+        assert_eq!(
+            PoolKey::new(&https_a, Some(proxy_auth_1.clone())),
+            PoolKey::new(&https_a_default_port, Some(proxy_auth_1.clone()))
+        );
+
+        // Debug formatting must never expose proxy credentials.
+        let debug = format!("{:?}", PoolKey::new(&https_a, Some(proxy_auth_1.clone())));
+        assert!(!debug.contains("alice"));
+        assert!(!debug.contains("supersecret1"));
+
+        let distinct_keys = [
+            PoolKey::new(&https_a, None),
+            PoolKey::new(&https_a, Some(proxy_a.clone())),
+            PoolKey::new(&https_a, Some(proxy_b.clone())),
+            PoolKey::new(&https_a, Some(proxy_auth_1.clone())),
+            PoolKey::new(&https_a, Some(proxy_auth_2.clone())),
+            PoolKey::new(&https_a_alt_port, Some(proxy_auth_1.clone())),
+            PoolKey::new(&http_a, Some(proxy_auth_1.clone())),
+            PoolKey::new(&https_b, Some(proxy_auth_1.clone())),
+        ];
+        for key in &distinct_keys {
+            pool.add(key, NoopStream::stream(PoolReturner::none()));
+        }
+        assert_eq!(pool.len(), distinct_keys.len());
+
+        // Each lookup removes only its exact matching key.
+        assert!(pool
+            .try_get_connection(&https_a_default_port, Some(proxy_auth_1.clone()))
+            .is_some());
+        assert!(pool
+            .try_get_connection(&https_a, Some(proxy_auth_1))
+            .is_none());
+        assert!(pool
+            .try_get_connection(&https_a, Some(proxy_auth_2))
+            .is_some());
+        assert!(pool.try_get_connection(&https_a, None).is_some());
+        assert!(pool.try_get_connection(&https_a, Some(proxy_a)).is_some());
+        assert!(pool.try_get_connection(&https_a, Some(proxy_b)).is_some());
         assert_eq!(pool.len(), 3);
     }
 
