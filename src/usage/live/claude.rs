@@ -24,6 +24,10 @@ impl Reader {
         {
             let mut paths = BTreeSet::new();
             for root in claude_projects_roots(source.home.as_deref()) {
+                #[cfg(windows)]
+                if !notify::plain_metadata(&root).is_some_and(|meta| meta.is_dir()) {
+                    continue;
+                }
                 if let Ok(path) = root.canonicalize()
                     && roots.insert(path.clone())
                 {
@@ -35,7 +39,7 @@ impl Reader {
             }
             for path in paths {
                 #[cfg(windows)]
-                let Ok(meta) = path.symlink_metadata() else {
+                let Some(meta) = notify::plain_metadata(&path) else {
                     continue;
                 };
                 #[cfg(not(windows))]

@@ -16,6 +16,13 @@ use windows_sys::Win32::{
 
 type DirectoryId = (u32, u32, u32);
 
+// Check the projects directory before canonicalization and cached leaves before
+// opening them. A scan must not walk through a newly substituted link.
+pub(super) fn plain_metadata(path: &Path) -> Option<fs::Metadata> {
+    let meta = path.symlink_metadata().ok()?;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0).then_some(meta)
+}
+
 pub(super) struct Watch {
     change: Change,
     id: DirectoryId,
@@ -29,13 +36,13 @@ impl Reader {
         let previous = self.watches.remove(root);
         // A subtree notification does not cover renaming the root itself.
         let Some((dir, id)) = directory(root) else {
-            discover(root, now, paths);
+            collect(root, now, paths);
             return;
         };
         let change = match previous {
             Some(mut watch) if watch.id == id => {
                 let Some(changed) = watch.change.poll() else {
-                    discover(root, now, paths);
+                    collect(root, now, paths);
                     return;
                 };
                 if !changed && watch.scanned.elapsed() < REDISCOVER && now >= watch.last_tick {
@@ -51,7 +58,7 @@ impl Reader {
                     self.files.retain(|path, _| !path.starts_with(root));
                 }
                 let Some(change) = Change::open(root, &dir) else {
-                    discover(root, now, paths);
+                    collect(root, now, paths);
                     return;
                 };
                 change
@@ -65,7 +72,15 @@ impl Reader {
             last_tick: now,
             paths: BTreeSet::new(),
         };
-        if collect(root, now, &mut watch.paths) {
+        // The path can be replaced between opening the notification handle
+        // and enumerating the tree. Never cache that walk under the old ID.
+        let complete = collect(root, now, &mut watch.paths);
+        if directory(root).is_none_or(|(_, current)| current != id) {
+            self.files.retain(|path, _| !path.starts_with(root));
+            if plain_metadata(root).is_some_and(|meta| meta.is_dir()) {
+                collect(root, now, paths);
+            }
+        } else if complete {
             paths.extend(watch.paths.iter().cloned());
             self.watches.insert(root.to_owned(), watch);
         } else {
@@ -90,7 +105,10 @@ fn collect(dir: &Path, now: SystemTime, paths: &mut BTreeSet<PathBuf>) -> bool {
             complete = false;
             continue;
         };
-        complete &= meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            complete = false;
+            continue;
+        }
         if meta.is_dir() {
             complete &= collect(&entry.path(), now, paths);
         } else if meta.is_file()
@@ -181,6 +199,9 @@ impl Change {
     }
 
     fn poll(&mut self) -> Option<bool> {
+        // A different pool worker may have armed the notification. Give it
+        // a chance to deliver pending I/O even on a single logical CPU.
+        std::thread::yield_now();
         // SAFETY: the handle is exclusively owned and rearmed only after a signal.
         unsafe {
             match WaitForSingleObject(self.0, 0) {
@@ -219,6 +240,10 @@ mod tests {
             .append(true)
             .open(path)
             .unwrap();
+        write_start(&mut file, id);
+    }
+
+    fn write_start(file: &mut File, id: &str) {
         writeln!(
             file,
             r#"{{"type":"user","sessionId":"{id}","timestamp":"{}"}}"#,
@@ -227,49 +252,76 @@ mod tests {
         .unwrap();
     }
 
+    // Delivery is asynchronous, particularly when the worker that armed the
+    // watch is off CPU. Bound retries well below both a UI tick and REDISCOVER.
+    fn expect_ids(reader: &mut Reader, sources: &[Source], expected: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let ids = scan(reader, sources, SystemTime::now())
+                .into_values()
+                .flatten()
+                .map(|s| s.id)
+                .collect::<Vec<_>>();
+            if ids == expected || Instant::now() >= deadline {
+                assert_eq!(ids, expected);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn another_worker_discovers_a_new_log_while_its_writer_is_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("projects");
+        fs::create_dir(&root).unwrap();
+        let sources = [source(tmp.path())];
+        let mut reader = Reader::default();
+        expect_ids(&mut reader, &sources, &[]);
+        let mut writer = File::create(root.join("s.jsonl")).unwrap();
+        write_start(&mut writer, "open");
+        std::thread::scope(|scope| {
+            scope.spawn(|| expect_ids(&mut reader, &sources, &["open"]));
+        });
+        write_start(&mut writer, "updated");
+        expect_ids(&mut reader, &sources, &["updated"]);
+    }
+
     #[test]
     fn discovers_nested_moves_resumes_and_replaced_roots() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("projects");
         let sources = [source(tmp.path())];
-        let provider = sources[0].provider;
         let mut reader = Reader::default();
-        let mut ids = || {
-            scan(&mut reader, &sources, SystemTime::now())
-                .remove(&provider)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|s| s.id)
-                .collect::<Vec<_>>()
-        };
-        assert!(ids().is_empty());
+        let mut expect = |ids: &[&str]| expect_ids(&mut reader, &sources, ids);
+        expect(&[]);
         fs::create_dir(&root).unwrap();
-        assert!(ids().is_empty());
+        expect(&[]);
         let nested = root.join("repo/s/subagents");
         fs::create_dir_all(&nested).unwrap();
         let agent = nested.join("agent-a.jsonl");
         start(&agent, "s");
-        assert_eq!(ids(), ["s/a"]);
+        expect(&["s/a"]);
         let staged = tmp.path().join("staged");
         fs::create_dir(&staged).unwrap();
         start(&staged.join("moved.jsonl"), "moved");
         fs::rename(staged, root.join("other")).unwrap();
-        assert_eq!(ids(), ["moved", "s/a"]);
+        expect(&["moved", "s/a"]);
         fs::remove_file(agent).unwrap();
         let old = root.join("old.jsonl");
         File::create(&old)
             .unwrap()
             .set_modified(SystemTime::now() - IDLE)
             .unwrap();
-        assert_eq!(ids(), ["moved"]);
+        expect(&["moved"]);
         start(&old, "resumed");
-        assert_eq!(ids(), ["resumed", "moved"]);
+        expect(&["resumed", "moved"]);
         fs::rename(&root, tmp.path().join("archived")).unwrap();
         fs::create_dir(&root).unwrap();
         start(&root.join("other.jsonl"), "new");
-        assert_eq!(ids(), ["new"]);
+        expect(&["new"]);
         fs::remove_dir_all(&root).unwrap();
-        assert!(ids().is_empty());
+        expect(&[]);
         assert!(reader.watches.is_empty());
     }
 
@@ -351,10 +403,11 @@ mod tests {
             return;
         }
         start(&root.join("inside.jsonl"), "inside");
-        let rows = scan(&mut reader, &sources, SystemTime::now());
-        let rows = &rows[&sources[0].provider];
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].id, "inside");
+        expect_ids(&mut reader, &sources, &["inside"]);
         assert!(reader.watches.is_empty());
+        fs::remove_dir(root.join("linked")).unwrap();
+        fs::rename(&root, tmp.path().join("old")).unwrap();
+        std::os::windows::fs::symlink_dir(&external, &root).unwrap();
+        expect_ids(&mut reader, &sources, &[]);
     }
 }
