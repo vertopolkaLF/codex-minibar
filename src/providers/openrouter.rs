@@ -113,8 +113,17 @@ fn read_key_with_agent(
     api_key: &str,
     sampled_at: DateTime<Utc>,
 ) -> Result<KeyReadOutcome> {
+    read_key_from_url_with_agent(agent, API_URL, api_key, sampled_at)
+}
+
+fn read_key_from_url_with_agent(
+    agent: &ureq::Agent,
+    url: &str,
+    api_key: &str,
+    sampled_at: DateTime<Utc>,
+) -> Result<KeyReadOutcome> {
     match agent
-        .get(API_URL)
+        .get(url)
         .set("Authorization", &format!("Bearer {api_key}"))
         .set("Accept", "application/json")
         .call()
@@ -126,16 +135,17 @@ fn read_key_with_agent(
             Ok(KeyReadOutcome::Live(parse_key_response(&body, sampled_at)?))
         }
         Err(ureq::Error::Status(status, response)) => {
-            let body = response.into_string().unwrap_or_default();
-            if status == 401 && body_indicates_expired_api_key(&body) {
-                return Ok(KeyReadOutcome::Expired);
-            }
-            if status == 429 {
+            if status == 401 {
+                let body = response.into_string().unwrap_or_default();
+                if body_indicates_expired_api_key(&body) {
+                    return Ok(KeyReadOutcome::Expired);
+                }
+            } else if status == 429 {
                 return Err(crate::platform::net::rate_limit_error(
                     "OpenRouter API-key usage request was rate limited (HTTP 429).",
                 ));
             }
-            bail!("request OpenRouter API-key usage: {API_URL}: status code {status}");
+            bail!("request OpenRouter API-key usage: {url}: status code {status}");
         }
         Err(error) => Err(error).context("request OpenRouter API-key usage"),
     }
@@ -1872,6 +1882,124 @@ mod tests {
             let (_, end, minutes) = period_bounds(sample.parse().unwrap(), "monthly").unwrap();
             assert_eq!(end, reset.parse::<DateTime<Utc>>().unwrap());
             assert_eq!(minutes, days * 24 * 60);
+        }
+    }
+
+    fn spawn_mock_key_server(
+        status_line: &'static str,
+        headers: &'static str,
+        body: Option<&'static str>,
+        hold_body: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> (String, std::thread::JoinHandle<Result<()>>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/v1/key", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || -> Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            write!(stream, "{status_line}\r\n{headers}\r\n\r\n")?;
+            stream.flush()?;
+            if let Some(release) = hold_body {
+                release
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| anyhow!("client blocked waiting for unread non-401 error body"))?;
+            }
+            if let Some(body) = body {
+                let _ = stream.write_all(body.as_bytes());
+            }
+            Ok(())
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn read_key_reads_body_for_success_and_401_outcomes() {
+        let agent = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .timeout(Duration::from_secs(5))
+            .build();
+
+        let live_body = r#"{"data":{"name":"Build key","usage":12.5,"limit":50}}"#;
+        let (url, server) = spawn_mock_key_server(
+            "HTTP/1.1 200 OK",
+            "Content-Type: application/json\r\nConnection: close",
+            Some(live_body),
+            None,
+        );
+        match read_key_from_url_with_agent(&agent, &url, "sk-or-test", sampled_at()).unwrap() {
+            KeyReadOutcome::Live(parsed) => {
+                assert_eq!(parsed.account_name.as_deref(), Some("Build key"));
+                assert_eq!(parsed.spending.used_microusd, 12_500_000);
+                assert_eq!(parsed.spending.limit_microusd, Some(50_000_000));
+            }
+            KeyReadOutcome::Expired => panic!("expected live key outcome"),
+        }
+        server.join().unwrap().unwrap();
+
+        let expired_body = r#"{"error":{"message":"API key expired.","code":401}}"#;
+        let (url, server) = spawn_mock_key_server(
+            "HTTP/1.1 401 Unauthorized",
+            "Content-Type: application/json\r\nConnection: close",
+            Some(expired_body),
+            None,
+        );
+        assert!(matches!(
+            read_key_from_url_with_agent(&agent, &url, "sk-or-test", sampled_at()).unwrap(),
+            KeyReadOutcome::Expired
+        ));
+        server.join().unwrap().unwrap();
+
+        let denied_body = r#"{"error":{"message":"User not found.","code":401}}"#;
+        let (url, server) = spawn_mock_key_server(
+            "HTTP/1.1 401 Unauthorized",
+            "Content-Type: application/json\r\nConnection: close",
+            Some(denied_body),
+            None,
+        );
+        let err = read_key_from_url_with_agent(&agent, &url, "sk-or-test", sampled_at())
+            .expect_err("non-expired 401 must return an error");
+        assert!(!crate::platform::net::is_rate_limited_error(&err));
+        assert!(err.to_string().contains("status code 401"));
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn read_key_does_not_read_error_body_for_non_401_statuses() {
+        let agent = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .timeout(Duration::from_secs(10))
+            .build();
+
+        for (status_line, expect_rate_limited, expected_fragment) in [
+            ("HTTP/1.1 429 Too Many Requests", true, "HTTP 429"),
+            ("HTTP/1.1 503 Service Unavailable", false, "status code 503"),
+        ] {
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (url, server) = spawn_mock_key_server(
+                status_line,
+                "Content-Length: 64\r\nConnection: close",
+                None,
+                Some(release_rx),
+            );
+            let err = read_key_from_url_with_agent(&agent, &url, "sk-or-test", sampled_at())
+                .expect_err("non-401 HTTP error must fail");
+            let _ = release_tx.send(());
+            server.join().unwrap().unwrap();
+
+            assert_eq!(
+                crate::platform::net::is_rate_limited_error(&err),
+                expect_rate_limited
+            );
+            assert!(err.to_string().contains(expected_fragment), "{err:#}");
         }
     }
 }
