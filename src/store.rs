@@ -1762,19 +1762,23 @@ impl ProviderStore {
     /// skip the unchanged-logs shortcut, which would never fill them in.
     pub(crate) fn claude_rollup_missing(&self, provider: ProviderId) -> Result<bool> {
         Ok(self.conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM scan_files s
-                WHERE s.provider = ?1 AND NOT EXISTS (
-                    SELECT 1 FROM usage_source_cwd c
-                    WHERE c.provider = s.provider AND c.path = s.path
-                )
-             ) OR (
-                EXISTS(SELECT 1 FROM usage_events WHERE provider = ?1)
-                AND NOT EXISTS(SELECT 1 FROM usage_project_daily WHERE provider = ?1)
-             ) OR (
-                EXISTS(SELECT 1 FROM usage_events WHERE provider = ?1 AND ts >= ?2)
-                AND NOT EXISTS(SELECT 1 FROM usage_hourly WHERE provider = ?1)
-             )",
+            // SQLite evaluates both operands of `AND`/`OR` in a `SELECT` list,
+            // so `CASE` is required to short-circuit the `usage_events` probes
+            // once `usage_project_daily` and `usage_hourly` already have rows.
+            "SELECT CASE
+                WHEN EXISTS(
+                    SELECT 1 FROM scan_files s
+                    WHERE s.provider = ?1 AND NOT EXISTS (
+                        SELECT 1 FROM usage_source_cwd c
+                        WHERE c.provider = s.provider AND c.path = s.path
+                    )
+                ) THEN 1
+                WHEN NOT EXISTS(SELECT 1 FROM usage_project_daily WHERE provider = ?1)
+                THEN EXISTS(SELECT 1 FROM usage_events WHERE provider = ?1)
+                WHEN NOT EXISTS(SELECT 1 FROM usage_hourly WHERE provider = ?1)
+                THEN EXISTS(SELECT 1 FROM usage_events WHERE provider = ?1 AND ts >= ?2)
+                ELSE 0
+             END",
             params![
                 provider.id(),
                 crate::platform::local_time::hourly_window_start(Local::now())
@@ -3190,6 +3194,257 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn claude_rollup_missing_matches_all_state_combinations() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("test.sqlite"));
+        let claude = id(ProviderKind::Claude);
+        let today = Local::now().date_naive();
+        let recent_ts = Utc::now().to_rfc3339();
+        let old_ts = (crate::platform::local_time::hourly_window_start(Local::now())
+            .with_timezone(&Utc)
+            - Duration::days(7))
+        .to_rfc3339();
+        let hour = truncate_hour(Local::now());
+        let usage = TokenUsage {
+            input_tokens: 7,
+            output_tokens: 3,
+            requests: 1,
+            ..Default::default()
+        };
+
+        // Empty database has no missing rollups.
+        assert!(!store.claude_rollup_missing(claude).unwrap());
+
+        for mask in 0u8..32 {
+            let missing_cwd = (mask & 1) != 0;
+            let has_old_event = (mask & 2) != 0;
+            let has_recent_event = (mask & 4) != 0;
+            let has_project = (mask & 8) != 0;
+            let has_hourly = (mask & 16) != 0;
+
+            for table in [
+                "scan_files",
+                "usage_source_cwd",
+                "usage_events",
+                "usage_project_daily",
+                "usage_hourly",
+            ] {
+                store
+                    .conn
+                    .execute(&format!("DELETE FROM {table}"), [])
+                    .unwrap();
+            }
+
+            // Always seed a scanned file that already has a stored cwd so we
+            // also cover the mixed present/missing cwd case.
+            store
+                .conn
+                .execute(
+                    "INSERT INTO scan_files(provider, path, offset, meta_json)
+                     VALUES(?1, '/work/recorded.jsonl', 10, '{}')",
+                    params![claude.id()],
+                )
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO usage_source_cwd(provider, path, session, cwd)
+                     VALUES(?1, '/work/recorded.jsonl', 's1', '/work/app')",
+                    params![claude.id()],
+                )
+                .unwrap();
+
+            if missing_cwd {
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO scan_files(provider, path, offset, meta_json)
+                         VALUES(?1, '/work/missing_cwd.jsonl', 10, '{}')",
+                        params![claude.id()],
+                    )
+                    .unwrap();
+            }
+            if has_old_event {
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO usage_events(
+                            provider, path, event_ord, ts, message_id, request_id,
+                            is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                            output_tokens, requests, estimated_cost_microusd, priced_requests,
+                            cache_savings_microusd, model
+                         ) VALUES(?1, '/work/recorded.jsonl', 0, ?2, 'm0', 'r0', 0, 0, 10, 0, 2, 1, 0, 0, 0, NULL)",
+                        params![claude.id(), old_ts],
+                    )
+                    .unwrap();
+            }
+            if has_recent_event {
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO usage_events(
+                            provider, path, event_ord, ts, message_id, request_id,
+                            is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                            output_tokens, requests, estimated_cost_microusd, priced_requests,
+                            cache_savings_microusd, model
+                         ) VALUES(?1, '/work/recorded.jsonl', 1, ?2, 'm1', 'r1', 0, 0, 10, 0, 2, 1, 0, 0, 0, NULL)",
+                        params![claude.id(), recent_ts],
+                    )
+                    .unwrap();
+            }
+            if has_project {
+                store
+                    .replace_usage_project_daily(
+                        claude,
+                        &[("/work/app".into(), today, usage.clone())],
+                    )
+                    .unwrap();
+            }
+            if has_hourly {
+                store
+                    .replace_usage_hourly(claude, &[(hour, usage.clone())])
+                    .unwrap();
+            }
+
+            let has_any_event = has_old_event || has_recent_event;
+            let expected =
+                missing_cwd || (has_any_event && !has_project) || (has_recent_event && !has_hourly);
+            assert_eq!(
+                store.claude_rollup_missing(claude).unwrap(),
+                expected,
+                "mismatch for missing_cwd={missing_cwd}, has_old_event={has_old_event}, \
+                 has_recent_event={has_recent_event}, has_project={has_project}, \
+                 has_hourly={has_hourly}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_rollup_missing_isolates_providers() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("test.sqlite"));
+        let primary = id(ProviderKind::Claude);
+        let secondary = ProviderId::new(ProviderKind::Claude, "claude-work");
+        let codex = id(ProviderKind::Codex);
+        let today = Local::now().date_naive();
+        let hour = truncate_hour(Local::now());
+        let recent_ts = Utc::now().to_rfc3339();
+        let shared_path = "/work/shared.jsonl";
+        let usage = TokenUsage {
+            input_tokens: 7,
+            output_tokens: 3,
+            requests: 1,
+            ..Default::default()
+        };
+
+        // Other providers having cwd, project, and hourly rows must not
+        // satisfy missing rollups for `primary`.
+        store
+            .conn
+            .execute(
+                "INSERT INTO usage_source_cwd(provider, path, session, cwd)
+                 VALUES(?1, ?2, 's', '/work/app'), (?3, ?2, 's', '/work/app')",
+                params![secondary.id(), shared_path, codex.id()],
+            )
+            .unwrap();
+        store
+            .replace_usage_project_daily(secondary, &[("/work/app".into(), today, usage.clone())])
+            .unwrap();
+        store
+            .replace_usage_project_daily(codex, &[("/work/app".into(), today, usage.clone())])
+            .unwrap();
+        store
+            .replace_usage_hourly(secondary, &[(hour, usage.clone())])
+            .unwrap();
+        store
+            .replace_usage_hourly(codex, &[(hour, usage.clone())])
+            .unwrap();
+
+        // Missing cwd on primary despite secondary/codex having the same path.
+        store
+            .conn
+            .execute(
+                "INSERT INTO scan_files(provider, path, offset, meta_json)
+                 VALUES(?1, ?2, 10, '{}')",
+                params![primary.id(), shared_path],
+            )
+            .unwrap();
+        assert!(store.claude_rollup_missing(primary).unwrap());
+        assert!(!store.claude_rollup_missing(secondary).unwrap());
+        assert!(!store.claude_rollup_missing(codex).unwrap());
+
+        // Recording primary's cwd clears it; adding a recent event makes
+        // primary missing (both project and hourly) despite other providers.
+        store
+            .conn
+            .execute(
+                "INSERT INTO usage_source_cwd(provider, path, session, cwd)
+                 VALUES(?1, ?2, 's', '/work/app')",
+                params![primary.id(), shared_path],
+            )
+            .unwrap();
+        assert!(!store.claude_rollup_missing(primary).unwrap());
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO usage_events(
+                    provider, path, event_ord, ts, message_id, request_id,
+                    is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                    output_tokens, requests, estimated_cost_microusd, priced_requests,
+                    cache_savings_microusd, model
+                 ) VALUES(?1, ?2, 0, ?3, 'm1', 'r1', 0, 0, 10, 0, 2, 1, 0, 0, 0, NULL)",
+                params![primary.id(), shared_path, recent_ts],
+            )
+            .unwrap();
+        assert!(store.claude_rollup_missing(primary).unwrap());
+
+        // Project rollup alone is not enough while recent event has no hourly.
+        store
+            .replace_usage_project_daily(primary, &[("/work/app".into(), today, usage.clone())])
+            .unwrap();
+        assert!(store.claude_rollup_missing(primary).unwrap());
+
+        // Adding primary's hourly clears it.
+        store
+            .replace_usage_hourly(primary, &[(hour, usage.clone())])
+            .unwrap();
+        assert!(!store.claude_rollup_missing(primary).unwrap());
+
+        // Dirty state on secondary (missing cwd + unrolled recent event) must
+        // not leak into primary.
+        store
+            .conn
+            .execute(
+                "DELETE FROM usage_hourly WHERE provider = ?1",
+                [secondary.id()],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO scan_files(provider, path, offset, meta_json)
+                 VALUES(?1, '/work/other_missing_cwd.jsonl', 10, '{}')",
+                params![secondary.id()],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO usage_events(
+                    provider, path, event_ord, ts, message_id, request_id,
+                    is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                    output_tokens, requests, estimated_cost_microusd, priced_requests,
+                    cache_savings_microusd, model
+                 ) VALUES(?1, '/work/other_missing_cwd.jsonl', 0, ?2, 'm2', 'r2', 0, 0, 10, 0, 2, 1, 0, 0, 0, NULL)",
+                params![secondary.id(), recent_ts],
+            )
+            .unwrap();
+        assert!(store.claude_rollup_missing(secondary).unwrap());
+        assert!(!store.claude_rollup_missing(primary).unwrap());
     }
 
     #[test]
