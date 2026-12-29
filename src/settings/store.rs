@@ -179,6 +179,13 @@ struct Patch {
 
 impl Patch {
     fn between(before: &Settings, after: &Settings) -> Result<Self> {
+        if before == after {
+            return Ok(Self {
+                changes: Vec::new(),
+                instances: None,
+                visibility: None,
+            });
+        }
         let instances = (before.instances != after.instances)
             .then(|| (before.instances.clone(), after.instances.clone()));
         let visibility = (before.popup_visibility != after.popup_visibility).then(|| {
@@ -187,17 +194,16 @@ impl Patch {
                 after.popup_visibility.clone(),
             )
         });
-        let merges_by_id = |key: &str| matches!(key, "instances" | "popup_visibility");
-        let (before, after) = (document(before)?, document(after)?);
+        let (before, after) = (scalar_document(before)?, scalar_document(after)?);
         let mut changes = after
             .iter()
-            .filter(|(key, value)| !merges_by_id(key) && before.get(*key) != Some(*value))
+            .filter(|(key, value)| before.get(*key) != Some(*value))
             .map(|(key, value)| (key.clone(), Some(value.clone())))
             .collect::<Vec<_>>();
         changes.extend(
             before
                 .keys()
-                .filter(|key| !merges_by_id(key) && !after.contains_key(*key))
+                .filter(|key| !after.contains_key(*key))
                 .map(|key| (key.clone(), None)),
         );
         Ok(Self {
@@ -212,16 +218,34 @@ impl Patch {
     }
 
     fn apply(self, settings: &mut Settings) -> Result<()> {
-        let mut document = document(settings)?;
-        for (key, value) in self.changes {
-            match value {
-                Some(value) => document.insert(key, value),
-                None => document.remove(&key),
-            };
+        if !self.changes.is_empty() {
+            let instances = std::mem::take(&mut settings.instances);
+            let visibility = std::mem::take(&mut settings.popup_visibility);
+            let unknown = std::mem::take(&mut settings.unknown_entries);
+            let next = document(settings).and_then(|mut document| {
+                for (key, value) in self.changes {
+                    match value {
+                        Some(value) => document.insert(key, value),
+                        None => document.remove(&key),
+                    };
+                }
+                Ok(toml::Value::Table(document).try_into::<Settings>()?)
+            });
+            match next {
+                Ok(mut next) => {
+                    next.instances = instances;
+                    next.popup_visibility = visibility;
+                    next.unknown_entries = unknown;
+                    *settings = next;
+                }
+                Err(error) => {
+                    settings.instances = instances;
+                    settings.popup_visibility = visibility;
+                    settings.unknown_entries = unknown;
+                    return Err(error);
+                }
+            }
         }
-        let unknown = std::mem::take(&mut settings.unknown_entries);
-        *settings = toml::Value::Table(document).try_into()?;
-        settings.unknown_entries = unknown;
         if let Some((before, after)) = self.instances {
             let committed = std::mem::take(&mut settings.instances);
             settings.instances = merge_instances(&before, &after, committed);
@@ -353,6 +377,16 @@ fn merge_instance(
     toml::Value::Table(merged)
         .try_into()
         .unwrap_or_else(|_| edited.clone())
+}
+
+fn scalar_document(settings: &Settings) -> Result<toml::map::Map<String, toml::Value>> {
+    let mut stripped = settings.clone();
+    stripped.instances.clear();
+    stripped.popup_visibility = PopupVisibility::default();
+    let mut table = document(&stripped)?;
+    table.remove("instances");
+    table.remove("popup_visibility");
+    Ok(table)
 }
 
 fn document(settings: &Settings) -> Result<toml::map::Map<String, toml::Value>> {
@@ -686,5 +720,271 @@ mod tests {
             })
         });
         assert_eq!(wait(outcome).unwrap(), 1);
+    }
+
+    fn full_document_patch_between(before: &Settings, after: &Settings) -> Result<Patch> {
+        let instances = (before.instances != after.instances)
+            .then(|| (before.instances.clone(), after.instances.clone()));
+        let visibility = (before.popup_visibility != after.popup_visibility).then(|| {
+            (
+                before.popup_visibility.clone(),
+                after.popup_visibility.clone(),
+            )
+        });
+        let merges_by_id = |key: &str| matches!(key, "instances" | "popup_visibility");
+        let (before, after) = (document(before)?, document(after)?);
+        let mut changes = after
+            .iter()
+            .filter(|(key, value)| !merges_by_id(key) && before.get(*key) != Some(*value))
+            .map(|(key, value)| (key.clone(), Some(value.clone())))
+            .collect::<Vec<_>>();
+        changes.extend(
+            before
+                .keys()
+                .filter(|key| !merges_by_id(key) && !after.contains_key(*key))
+                .map(|key| (key.clone(), None)),
+        );
+        Ok(Patch {
+            changes,
+            instances,
+            visibility,
+        })
+    }
+
+    fn full_document_patch_apply(patch: Patch, settings: &mut Settings) -> Result<()> {
+        let mut document = document(settings)?;
+        for (key, value) in patch.changes {
+            match value {
+                Some(value) => document.insert(key, value),
+                None => document.remove(&key),
+            };
+        }
+        let unknown = std::mem::take(&mut settings.unknown_entries);
+        *settings = toml::Value::Table(document).try_into()?;
+        settings.unknown_entries = unknown;
+        if let Some((before, after)) = patch.instances {
+            let committed = std::mem::take(&mut settings.instances);
+            settings.instances = merge_instances(&before, &after, committed);
+        }
+        if let Some((before, after)) = patch.visibility {
+            merge_visibility(&mut settings.popup_visibility, &before, &after);
+        }
+        Ok(())
+    }
+
+    fn large_settings() -> Settings {
+        let mut settings = Settings {
+            font_family: Some("Segoe UI Variable".into()),
+            popup_height_dip: Some(520),
+            popup_vscode_theme: Some("One Dark Pro".into()),
+            ..Settings::default()
+        };
+        let kinds = crate::providers::registry::ProviderKind::ALL;
+        let mut extra = 0usize;
+        while settings.instances.len() < 30 {
+            let mut instance =
+                ProviderInstance::new(kinds[extra % kinds.len()], format!("Account {extra}"));
+            instance.enabled = true;
+            instance.badge = format!("A{extra}");
+            if extra.is_multiple_of(3) {
+                instance.account_group = "Work".into();
+            }
+            instance.binary_path = Some(std::path::PathBuf::from(format!(
+                "C:\\Tools\\provider-{extra}\\cli.exe"
+            )));
+            settings.add_instance(instance);
+            extra += 1;
+        }
+        let mut idx = 0usize;
+        while settings.popup_visibility.bricks.len() < 162 {
+            settings.popup_visibility.set_brick(
+                format!("codex.discovered.{idx}"),
+                idx.is_multiple_of(2),
+                true,
+            );
+            idx += 1;
+        }
+        let bricks: Vec<String> = settings
+            .popup_visibility
+            .bricks
+            .keys()
+            .take(6)
+            .cloned()
+            .collect();
+        for (i, instance) in settings.instances.iter().enumerate() {
+            for brick in &bricks {
+                settings.popup_visibility.set_instance_brick(
+                    instance.id.clone(),
+                    brick.clone(),
+                    i.is_multiple_of(2),
+                    true,
+                );
+            }
+        }
+        for kind in kinds.iter().take(6) {
+            for brick in bricks.iter().take(4) {
+                settings.popup_visibility.set_group_brick(
+                    format!("group:{}:Work", kind.id()),
+                    brick.clone(),
+                    true,
+                    false,
+                );
+            }
+        }
+        settings
+            .group_show_on_home
+            .insert("group:codex:Work".into(), false);
+        settings
+            .group_combine_in_usage
+            .insert("group:codex:Work".into(), true);
+        settings.normalize_all();
+        settings
+    }
+
+    fn assert_matches_full_document(before: &Settings, after: &Settings, committed: &Settings) {
+        let orig = full_document_patch_between(before, after).unwrap();
+        let fast = Patch::between(before, after).unwrap();
+        assert_eq!(fast.is_empty(), orig.is_empty());
+
+        let mut expected = committed.clone();
+        full_document_patch_apply(orig, &mut expected).unwrap();
+        let mut actual = committed.clone();
+        fast.apply(&mut actual).unwrap();
+
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual.unknown_entries.describe(),
+            expected.unknown_entries.describe()
+        );
+    }
+
+    #[test]
+    fn patch_matches_full_document_semantics() {
+        let mut small = Settings {
+            font_family: Some("Inter".into()),
+            popup_height_dip: Some(480),
+            ..Settings::default()
+        };
+        small.group_show_on_home.insert("group:codex".into(), false);
+        small.normalize_all();
+
+        for base in [small, large_settings()] {
+            // Unchanged / no-op.
+            assert!(Patch::between(&base, &base).unwrap().is_empty());
+            assert_matches_full_document(&base, &base, &base);
+
+            // Scalar edit alongside concurrent scalar, instance and visibility commits.
+            let mut scalar = base.clone();
+            scalar.popup_two_columns = !scalar.popup_two_columns;
+            scalar.theme = crate::settings::AppTheme::Dark;
+            let mut concurrent = base.clone();
+            concurrent.show_usage_pace = !concurrent.show_usage_pace;
+            concurrent.add_instance(imported("concurrent"));
+            concurrent
+                .popup_visibility
+                .set_brick("codex.concurrent", true, false);
+            assert_matches_full_document(&base, &scalar, &concurrent);
+
+            // Removals: Option Some -> None and skip_serializing_if maps cleared.
+            let mut removed = base.clone();
+            removed.font_family = None;
+            removed.popup_height_dip = None;
+            removed.popup_vscode_theme = None;
+            removed.group_show_on_home.clear();
+            removed.group_combine_in_usage.clear();
+            assert_matches_full_document(&base, &removed, &concurrent);
+
+            // Instance rename, add and remove with concurrent credential bump and import.
+            let mut inst_edit = base.clone();
+            inst_edit.instances[0].name = "Renamed".into();
+            inst_edit.instances.remove(1);
+            inst_edit.add_instance(imported("window-added"));
+            let mut inst_committed = base.clone();
+            inst_committed.instances[0].credentials_revision += 1;
+            inst_committed.instances[0].badge = "cred".into();
+            inst_committed.add_instance(imported("late-import"));
+            assert_matches_full_document(&base, &inst_edit, &inst_committed);
+
+            // Visibility edits and removals alongside concurrent visibility commits.
+            let mut vis_edit = base.clone();
+            let first_brick = vis_edit
+                .popup_visibility
+                .bricks
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            vis_edit
+                .popup_visibility
+                .set_brick(first_brick.clone(), false, false);
+            vis_edit
+                .popup_visibility
+                .set_instance_brick("codex", first_brick.clone(), false, true);
+            vis_edit.popup_visibility.set_group_brick(
+                "group:codex:Work",
+                first_brick.clone(),
+                false,
+                false,
+            );
+            assert_matches_full_document(&base, &vis_edit, &concurrent);
+
+            let mut vis_cleared = vis_edit.clone();
+            vis_cleared.popup_visibility.instances.remove("codex");
+            vis_cleared.popup_visibility.bricks.remove(&first_brick);
+            assert_matches_full_document(&vis_edit, &vis_cleared, &vis_edit);
+
+            // Combined scalar + instance + visibility edit.
+            let mut combined = scalar.clone();
+            combined.font_family = None;
+            combined.instances[0].name = "Combined".into();
+            combined
+                .popup_visibility
+                .set_brick("codex.combined", true, false);
+            assert_matches_full_document(&base, &combined, &concurrent);
+        }
+    }
+
+    #[test]
+    fn patch_keeps_unknown_entries_across_scalar_and_empty_scalar_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let newer = format!(
+            "version = {}\nstart_at_login = false\ngame_mode = \"future\"\n\n\
+             [[instances]]\nid = \"codex\"\ndriver = \"codex\"\nname = \"Codex\"\nenabled = true\n\n\
+             [[instances]]\nid = \"future\"\ndriver = \"future_provider\"\nname = \"Future\"\nenabled = true\n",
+            crate::settings::SETTINGS_VERSION
+        );
+        std::fs::write(&path, newer).unwrap();
+        let loaded = Settings::load_or_create(&path).unwrap();
+        assert_eq!(
+            loaded.unknown_entries.describe(),
+            ["game_mode", "instances[]"]
+        );
+
+        let mut scalar = loaded.clone();
+        scalar.popup_two_columns = !scalar.popup_two_columns;
+        let mut applied_scalar = loaded.clone();
+        Patch::between(&loaded, &scalar)
+            .unwrap()
+            .apply(&mut applied_scalar)
+            .unwrap();
+        assert_eq!(applied_scalar.popup_two_columns, scalar.popup_two_columns);
+        assert_eq!(
+            applied_scalar.unknown_entries.describe(),
+            ["game_mode", "instances[]"]
+        );
+
+        let mut inst = loaded.clone();
+        inst.instances[0].name = "Renamed".into();
+        let mut applied_inst = loaded.clone();
+        Patch::between(&loaded, &inst)
+            .unwrap()
+            .apply(&mut applied_inst)
+            .unwrap();
+        assert_eq!(applied_inst.instances[0].name, "Renamed");
+        assert_eq!(
+            applied_inst.unknown_entries.describe(),
+            ["game_mode", "instances[]"]
+        );
     }
 }
