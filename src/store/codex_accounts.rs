@@ -837,6 +837,19 @@ impl ProviderStore {
         Ok(())
     }
 
+    fn account_statistics_sql() -> String {
+        // Pre-aggregate codex_events by date along codex_events_date(account, date)
+        // so SQLite streams the index without an inner temp B-tree and the outer
+        // UNION ALL + GROUP BY only merges per-day rows with codex_legacy_daily.
+        const ALIASED_SUMS: &str = "SUM(input_tokens) AS input_tokens, SUM(cached_input_tokens) AS cached_input_tokens, SUM(output_tokens) AS output_tokens, SUM(requests) AS requests, SUM(estimated_cost_microusd) AS estimated_cost_microusd, SUM(priced_requests) AS priced_requests, SUM(cache_savings_microusd) AS cache_savings_microusd";
+        format!(
+            "SELECT date,{SUMS} FROM (
+            SELECT date,{ALIASED_SUMS} FROM codex_events WHERE account=(SELECT id FROM codex_names WHERE name=?1) AND date>=?2 AND date<=?3 AND covered=0 GROUP BY date
+            UNION ALL SELECT date,{VALUES} FROM codex_legacy_daily WHERE account=?1 AND date>=?2 AND date<=?3
+            ) GROUP BY date ORDER BY date"
+        )
+    }
+
     pub(crate) fn account_statistics_for(
         &self,
         account: &str,
@@ -844,10 +857,7 @@ impl ProviderStore {
     ) -> Result<UsageStatistics> {
         let today = Local::now().date_naive();
         let start = today - Duration::days(i64::from(days.clamp(1, RETENTION_DAYS) - 1));
-        let mut query=self.conn.prepare(&format!("SELECT date,{SUMS} FROM (
-            SELECT date,{VALUES} FROM codex_events WHERE account=(SELECT id FROM codex_names WHERE name=?1) AND date>=?2 AND date<=?3 AND covered=0
-            UNION ALL SELECT date,{VALUES} FROM codex_legacy_daily WHERE account=?1 AND date>=?2 AND date<=?3
-            ) GROUP BY date ORDER BY date"))?;
+        let mut query = self.conn.prepare(&Self::account_statistics_sql())?;
         let rows = query
             .query_map(
                 params![account, start.to_string(), today.to_string()],
@@ -1395,6 +1405,315 @@ mod tests {
                 .unwrap()
                 .history,
             old
+        );
+    }
+
+    #[test]
+    fn account_statistics_for_merges_events_and_legacy_across_filters_and_days() {
+        let db = store();
+        let today = Local::now().date_naive();
+        let day_minus_2 = today - Duration::days(2);
+        let day_minus_5 = today - Duration::days(5);
+        let day_minus_6 = today - Duration::days(6);
+        let day_minus_7 = today - Duration::days(7);
+
+        let usage = |base: u64| TokenUsage {
+            input_tokens: base * 10,
+            cached_input_tokens: base * 4,
+            output_tokens: base * 3,
+            requests: base,
+            estimated_cost_microusd: base * 100,
+            priced_requests: base,
+            cache_savings_microusd: base * 7,
+        };
+        let insert_event =
+            |account: &str, date: NaiveDate, sig: i64, u: &TokenUsage, covered: bool| {
+                let acct = intern(&db.conn, account).unwrap();
+                let session = intern(&db.conn, "sess-1").unwrap();
+                let model = intern(&db.conn, "gpt-5.4").unwrap();
+                db.conn
+                    .execute(
+                        "INSERT INTO codex_events(
+                            session,ts,sig,account,date,model,
+                            input_tokens,cached_input_tokens,output_tokens,requests,
+                            estimated_cost_microusd,priced_requests,cache_savings_microusd,covered)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                        params![
+                            session,
+                            1_700_000_000_000_i64 + sig,
+                            sig,
+                            acct,
+                            date.to_string(),
+                            model,
+                            u.input_tokens as i64,
+                            u.cached_input_tokens as i64,
+                            u.output_tokens as i64,
+                            u.requests as i64,
+                            u.estimated_cost_microusd as i64,
+                            u.priced_requests as i64,
+                            u.cache_savings_microusd as i64,
+                            i64::from(covered),
+                        ],
+                    )
+                    .unwrap();
+            };
+        let insert_legacy = |account: &str, date: NaiveDate, u: &TokenUsage| {
+            db.conn
+                .execute(
+                    &format!(
+                        "INSERT INTO codex_legacy_daily(account,date,{VALUES})
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)"
+                    ),
+                    params![
+                        account,
+                        date.to_string(),
+                        u.input_tokens as i64,
+                        u.cached_input_tokens as i64,
+                        u.output_tokens as i64,
+                        u.requests as i64,
+                        u.estimated_cost_microusd as i64,
+                        u.priced_requests as i64,
+                        u.cache_savings_microusd as i64,
+                    ],
+                )
+                .unwrap();
+        };
+
+        // Target account: overlapping today (2 live events + 1 covered + 1 legacy),
+        // event-only day_minus_2 (3 events), legacy-only day_minus_5, boundary day_minus_6,
+        // and out-of-7d-window day_minus_7.
+        let t_ev1 = usage(2);
+        let t_ev2 = usage(3);
+        let t_leg = usage(5);
+        insert_event("acct-a", today, 1, &t_ev1, false);
+        insert_event("acct-a", today, 2, &t_ev2, false);
+        insert_event("acct-a", today, 3, &usage(99), true);
+        insert_legacy("acct-a", today, &t_leg);
+
+        let d2_ev1 = usage(4);
+        let d2_ev2 = usage(6);
+        let d2_ev3 = usage(1);
+        insert_event("acct-a", day_minus_2, 4, &d2_ev1, false);
+        insert_event("acct-a", day_minus_2, 5, &d2_ev2, false);
+        insert_event("acct-a", day_minus_2, 6, &d2_ev3, false);
+
+        let d5_leg = usage(8);
+        insert_legacy("acct-a", day_minus_5, &d5_leg);
+
+        let d6_ev = usage(9);
+        insert_event("acct-a", day_minus_6, 7, &d6_ev, false);
+
+        let d7_ev = usage(12);
+        let d7_leg = usage(13);
+        insert_event("acct-a", day_minus_7, 8, &d7_ev, false);
+        insert_legacy("acct-a", day_minus_7, &d7_leg);
+
+        // Other account, all-covered account, and legacy-only account absent from codex_names.
+        insert_event("acct-b", today, 9, &usage(50), false);
+        insert_legacy("acct-b", today, &usage(60));
+        insert_event("all-covered", today, 10, &usage(70), true);
+        let legacy_only = usage(11);
+        insert_legacy("legacy-only-not-interned", today, &legacy_only);
+
+        let mut expected_today = t_ev1.clone();
+        expected_today.add(&t_ev2);
+        expected_today.add(&t_leg);
+        let mut expected_d2 = d2_ev1.clone();
+        expected_d2.add(&d2_ev2);
+        expected_d2.add(&d2_ev3);
+        let mut expected_7d_history = expected_today.clone();
+        expected_7d_history.add(&expected_d2);
+        expected_7d_history.add(&d5_leg);
+        expected_7d_history.add(&d6_ev);
+
+        let stats_7d = db.account_statistics_for("acct-a", 7).unwrap();
+        assert_eq!(stats_7d.account_id.as_deref(), Some("acct-a"));
+        assert_eq!(stats_7d.today, expected_today);
+        assert_eq!(stats_7d.history, expected_7d_history);
+        assert_eq!(
+            stats_7d.daily,
+            vec![
+                DailyTokenUsage {
+                    date: day_minus_6,
+                    usage: d6_ev.clone(),
+                },
+                DailyTokenUsage {
+                    date: day_minus_5,
+                    usage: d5_leg.clone(),
+                },
+                DailyTokenUsage {
+                    date: day_minus_2,
+                    usage: expected_d2.clone(),
+                },
+                DailyTokenUsage {
+                    date: today,
+                    usage: expected_today.clone(),
+                },
+            ]
+        );
+
+        let stats_1d = db.account_statistics_for("acct-a", 1).unwrap();
+        assert_eq!(stats_1d.today, expected_today);
+        assert_eq!(stats_1d.history, expected_today);
+        assert_eq!(stats_1d.daily.len(), 1);
+
+        let mut expected_30d_history = expected_7d_history.clone();
+        expected_30d_history.add(&d7_ev);
+        expected_30d_history.add(&d7_leg);
+        let stats_30d = db.account_statistics_for("acct-a", 30).unwrap();
+        assert_eq!(stats_30d.history, expected_30d_history);
+        assert_eq!(stats_30d.daily.len(), 5);
+
+        let covered_only = db.account_statistics_for("all-covered", 30).unwrap();
+        assert!(covered_only.daily.is_empty());
+        assert_eq!(covered_only.history, TokenUsage::default());
+
+        let legacy_stats = db
+            .account_statistics_for("legacy-only-not-interned", 30)
+            .unwrap();
+        assert_eq!(legacy_stats.today, legacy_only);
+        assert_eq!(legacy_stats.history, legacy_only);
+
+        let missing = db.account_statistics_for("missing-account", 30).unwrap();
+        assert!(missing.daily.is_empty());
+        assert_eq!(missing.history, TokenUsage::default());
+        assert_eq!(missing.account_id.as_deref(), Some("missing-account"));
+    }
+
+    #[test]
+    fn account_statistics_for_preserves_null_overflow_and_error_semantics() {
+        let today = Local::now().date_naive();
+        let today_str = today.to_string();
+
+        // NULL in required legacy column on a legacy-only day stays an error.
+        let db = store();
+        db.conn
+            .execute(
+                &format!(
+                    "INSERT INTO codex_legacy_daily(account,date,{VALUES})
+                     VALUES('acct-null',?1,NULL,0,0,1,0,0,0)"
+                ),
+                [&today_str],
+            )
+            .unwrap();
+        assert!(db.account_statistics_for("acct-null", 7).is_err());
+
+        // NULL in cache_savings_microusd keeps the unwrap_or(0) fallback.
+        let db = store();
+        db.conn
+            .execute(
+                &format!(
+                    "INSERT INTO codex_legacy_daily(account,date,{VALUES})
+                     VALUES('acct-savings-null',?1,15,5,3,1,40,1,NULL)"
+                ),
+                [&today_str],
+            )
+            .unwrap();
+        let stats = db.account_statistics_for("acct-savings-null", 7).unwrap();
+        assert_eq!(stats.today.input_tokens, 15);
+        assert_eq!(stats.today.cache_savings_microusd, 0);
+
+        // NULL in legacy column on a day that also has a live event yields the event sum.
+        let db = store();
+        let acct = intern(&db.conn, "acct-mixed-null").unwrap();
+        let session = intern(&db.conn, "sess-1").unwrap();
+        let model = intern(&db.conn, "gpt-5.4").unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO codex_events(
+                    session,ts,sig,account,date,model,
+                    input_tokens,cached_input_tokens,output_tokens,requests,
+                    estimated_cost_microusd,priced_requests,cache_savings_microusd,covered)
+                 VALUES(?1,1000,1,?2,?3,?4,25,10,5,1,50,1,3,0)",
+                params![session, acct, &today_str, model],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                &format!(
+                    "INSERT INTO codex_legacy_daily(account,date,{VALUES})
+                     VALUES('acct-mixed-null',?1,NULL,2,0,1,0,0,0)"
+                ),
+                [&today_str],
+            )
+            .unwrap();
+        let stats = db.account_statistics_for("acct-mixed-null", 7).unwrap();
+        assert_eq!(stats.today.input_tokens, 25);
+        assert_eq!(stats.today.cached_input_tokens, 12);
+        assert_eq!(stats.today.requests, 2);
+
+        // i64 overflow within codex_events returns an error.
+        let db = store();
+        let acct = intern(&db.conn, "acct-inner-overflow").unwrap();
+        let session = intern(&db.conn, "sess-1").unwrap();
+        let model = intern(&db.conn, "gpt-5.4").unwrap();
+        for sig in [1_i64, 2] {
+            db.conn
+                .execute(
+                    "INSERT INTO codex_events(
+                        session,ts,sig,account,date,model,
+                        input_tokens,cached_input_tokens,output_tokens,requests,
+                        estimated_cost_microusd,priced_requests,cache_savings_microusd,covered)
+                     VALUES(?1,1000,?2,?3,?4,?5,?6,0,0,1,0,0,0,0)",
+                    params![session, sig, acct, &today_str, model, i64::MAX],
+                )
+                .unwrap();
+        }
+        assert!(db.account_statistics_for("acct-inner-overflow", 7).is_err());
+
+        // i64 overflow across codex_events + codex_legacy_daily still returns an error.
+        let db = store();
+        let acct = intern(&db.conn, "acct-outer-overflow").unwrap();
+        let session = intern(&db.conn, "sess-1").unwrap();
+        let model = intern(&db.conn, "gpt-5.4").unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO codex_events(
+                    session,ts,sig,account,date,model,
+                    input_tokens,cached_input_tokens,output_tokens,requests,
+                    estimated_cost_microusd,priced_requests,cache_savings_microusd,covered)
+                 VALUES(?1,1000,1,?2,?3,?4,?5,0,0,1,0,0,0,0)",
+                params![session, acct, &today_str, model, i64::MAX - 5],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                &format!(
+                    "INSERT INTO codex_legacy_daily(account,date,{VALUES})
+                     VALUES('acct-outer-overflow',?1,10,0,0,1,0,0,0)"
+                ),
+                [&today_str],
+            )
+            .unwrap();
+        assert!(db.account_statistics_for("acct-outer-overflow", 7).is_err());
+    }
+
+    #[test]
+    fn account_statistics_for_uses_date_index_without_inner_temp_btree() {
+        let db = store();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            ProviderStore::account_statistics_sql()
+        );
+        let mut stmt = db.conn.prepare(&sql).unwrap();
+        let plans = stmt
+            .query_map(params!["acct-a", "2026-01-01", "2026-12-31"], |row| {
+                Ok((row.get::<_, i64>(1)?, row.get::<_, String>(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plans
+                .iter()
+                .any(|(_, detail)| detail.contains("USING INDEX codex_events_date")),
+            "expected codex_events_date index scan, got: {plans:?}"
+        );
+        assert!(
+            !plans
+                .iter()
+                .any(|(parent, detail)| *parent != 0 && detail.contains("TEMP B-TREE")),
+            "expected streaming GROUP BY date without inner temp B-tree, got: {plans:?}"
         );
     }
 
