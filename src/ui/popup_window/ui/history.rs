@@ -17,9 +17,11 @@ use crate::{
 };
 use chrono::{DateTime, Local};
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, PathBuilder,
-    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, point, px,
+    AnyElement, Bounds, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Path,
+    PathBuilder, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
+    div, point, px,
 };
+use std::{cell::RefCell, rc::Rc};
 
 fn date(at: i64) -> String {
     DateTime::from_timestamp(at, 0)
@@ -80,7 +82,7 @@ fn timestamp(at: i64, format: TimeFormat) -> String {
     format!("{}  {}", date(at), clock(at, format))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sample {
     at: i64,
     used: u8,
@@ -89,6 +91,7 @@ struct Sample {
     gap: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Timeline {
     samples: Vec<Sample>,
     start: i64,
@@ -271,42 +274,226 @@ fn detail(at: i64, sample: Option<Sample>, show_used: bool, format: TimeFormat) 
     text
 }
 
-fn paint_timeline(
-    timeline: &Timeline,
+/// Bounded cache of immutable static plot geometry (no colors), keyed per
+/// visible history card and dropped whenever the popup hides.
+const MAX_CACHED_PLOTS: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlotGeometryKey {
+    timeline: Timeline,
     ticks: usize,
-    bounds: gpui::Bounds<gpui::Pixels>,
+    show_used: bool,
+    origin_x: u32,
+    origin_y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl PlotGeometryKey {
+    fn new(timeline: Timeline, ticks: usize, show_used: bool, bounds: Bounds<Pixels>) -> Self {
+        Self {
+            timeline,
+            ticks,
+            show_used,
+            origin_x: f32::from(bounds.origin.x).to_bits(),
+            origin_y: f32::from(bounds.origin.y).to_bits(),
+            width: f32::from(bounds.size.width).to_bits(),
+            height: f32::from(bounds.size.height).to_bits(),
+        }
+    }
+
+    fn matches(
+        &self,
+        timeline: &Timeline,
+        ticks: usize,
+        show_used: bool,
+        bounds: Bounds<Pixels>,
+    ) -> bool {
+        self.ticks == ticks
+            && self.show_used == show_used
+            && self.origin_x == f32::from(bounds.origin.x).to_bits()
+            && self.origin_y == f32::from(bounds.origin.y).to_bits()
+            && self.width == f32::from(bounds.size.width).to_bits()
+            && self.height == f32::from(bounds.size.height).to_bits()
+            && self.timeline == *timeline
+    }
+}
+
+enum PlotSegment {
+    Singleton(Point<Pixels>),
+    AreaLine {
+        area: Option<Path>,
+        line: Option<Path>,
+    },
+}
+
+struct ResetMarker {
+    center: Point<Pixels>,
+    jump: Option<Path>,
+}
+
+struct PlotGeometry {
+    guides: Option<Path>,
+    segments: Vec<PlotSegment>,
+    resets: Vec<ResetMarker>,
+    end_dot: Option<Point<Pixels>>,
+}
+
+impl PlotGeometry {
+    fn build(timeline: &Timeline, ticks: usize, bounds: Bounds<Pixels>, show_used: bool) -> Self {
+        let pos = |at, value: u8| {
+            point(
+                bounds.origin.x + px(PAD) + (bounds.size.width - px(2. * PAD)) * timeline.x(at),
+                bounds.origin.y
+                    + px(8.)
+                    + (bounds.size.height - px(16.)) * (1. - f32::from(value) / 100.),
+            )
+        };
+        let value = |s: &Sample| displayed(s.used, show_used);
+        let mut guides = PathBuilder::stroke(px(1.));
+        for y in [0, 50, 100] {
+            let right = pos(timeline.end, y);
+            guides.move_to(point(bounds.origin.x + px(PAD), right.y));
+            guides.line_to(right);
+        }
+        for i in 1..ticks.saturating_sub(1) {
+            let at = timeline.at(i as f32 / (ticks - 1) as f32);
+            guides.move_to(pos(at, 0));
+            guides.line_to(pos(at, 100));
+        }
+        let guides = guides.build().ok();
+
+        let visible = timeline.visible_samples();
+        let mut segments = Vec::new();
+        let mut remaining = visible.as_slice();
+        while let Some(first) = remaining.first() {
+            let len = remaining.iter().skip(1).take_while(|s| !s.gap).count() + 1;
+            let (segment, rest) = remaining.split_at(len);
+            remaining = rest;
+            let last = &segment[len - 1];
+            if len == 1 {
+                segments.push(PlotSegment::Singleton(pos(first.at, value(first))));
+                continue;
+            }
+            let mut area = PathBuilder::fill();
+            let mut line = PathBuilder::stroke(px(1.7));
+            for path in [&mut area, &mut line] {
+                path.move_to(pos(first.at, value(first)));
+                for pair in segment.windows(2) {
+                    path.line_to(pos(pair[1].at, value(&pair[0])));
+                    if pair[0].used != pair[1].used {
+                        path.line_to(pos(pair[1].at, value(&pair[1])));
+                    }
+                }
+            }
+            area.line_to(pos(last.at, 0));
+            area.line_to(pos(first.at, 0));
+            area.close();
+            segments.push(PlotSegment::AreaLine {
+                area: area.build().ok(),
+                line: line.build().ok(),
+            });
+        }
+
+        let mut resets = Vec::new();
+        for s in &visible {
+            if let Some(before) = s.before_reset {
+                let center = pos(s.at, value(s));
+                // Even after an offline gap, show the jump at the first observed
+                // reset. Keep the gap itself empty rather than inventing readings.
+                let jump = if s.gap || s.at == timeline.start {
+                    let mut jump = PathBuilder::stroke(px(1.7));
+                    jump.move_to(pos(s.at, displayed(before, show_used)));
+                    jump.line_to(center);
+                    jump.build().ok()
+                } else {
+                    None
+                };
+                resets.push(ResetMarker { center, jump });
+            }
+        }
+
+        let end_dot = timeline
+            .samples
+            .last()
+            .filter(|s| s.at == timeline.end)
+            .map(|last| pos(last.at, value(last)));
+
+        Self {
+            guides,
+            segments,
+            resets,
+            end_dot,
+        }
+    }
+}
+
+struct CachedPlot {
+    key: PlotGeometryKey,
+    geometry: PlotGeometry,
+}
+
+type PlotSlot = Rc<RefCell<Option<CachedPlot>>>;
+
+#[derive(Default)]
+pub(in super::super) struct HistoryPlotCache {
+    slots: Vec<(u64, PlotSlot)>,
+}
+
+impl HistoryPlotCache {
+    pub(in super::super) fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    fn slot(&mut self, card_key: u64) -> PlotSlot {
+        if let Some(pos) = self.slots.iter().position(|(key, _)| *key == card_key) {
+            let entry = self.slots.remove(pos);
+            let slot = Rc::clone(&entry.1);
+            self.slots.push(entry);
+            return slot;
+        }
+        if self.slots.len() >= MAX_CACHED_PLOTS {
+            self.slots.remove(0);
+        }
+        let slot = Rc::new(RefCell::new(None));
+        self.slots.push((card_key, Rc::clone(&slot)));
+        slot
+    }
+}
+
+fn get_or_build_geometry(
+    slot: &mut Option<CachedPlot>,
+    timeline: Timeline,
+    ticks: usize,
+    bounds: Bounds<Pixels>,
+    show_used: bool,
+) -> (&PlotGeometry, bool) {
+    if slot
+        .as_ref()
+        .is_some_and(|cached| cached.key.matches(&timeline, ticks, show_used, bounds))
+    {
+        return (&slot.as_ref().unwrap().geometry, true);
+    }
+    let geometry = PlotGeometry::build(&timeline, ticks, bounds, show_used);
+    let key = PlotGeometryKey::new(timeline, ticks, show_used, bounds);
+    (&slot.insert(CachedPlot { key, geometry }).geometry, false)
+}
+
+fn paint_timeline(
+    timeline: Timeline,
+    ticks: usize,
+    bounds: Bounds<Pixels>,
     hover: Option<(i64, Option<Sample>)>,
     show_used: bool,
     p: &super::theme::Palette,
+    cache: &PlotSlot,
     window: &mut Window,
 ) {
-    let pos = |at, value: u8| {
-        point(
-            bounds.origin.x + px(PAD) + (bounds.size.width - px(2. * PAD)) * timeline.x(at),
-            bounds.origin.y
-                + px(8.)
-                + (bounds.size.height - px(16.)) * (1. - f32::from(value) / 100.),
-        )
-    };
-    let value = |s: &Sample| displayed(s.used, show_used);
-    let mut guides = PathBuilder::stroke(px(1.));
-    for y in [0, 50, 100] {
-        let right = pos(timeline.end, y);
-        guides.move_to(point(bounds.origin.x + px(PAD), right.y));
-        guides.line_to(right);
-    }
-    for i in 1..ticks.saturating_sub(1) {
-        let at = timeline.at(i as f32 / (ticks - 1) as f32);
-        guides.move_to(pos(at, 0));
-        guides.line_to(pos(at, 100));
-    }
-    if let Ok(path) = guides.build() {
-        window.paint_path(path, p.divider);
-    }
-    let dot = |window: &mut Window, center: gpui::Point<gpui::Pixels>, r: f32, color| {
+    let (start, end) = (timeline.start, timeline.end);
+    let dot = |window: &mut Window, center: Point<Pixels>, r: f32, color| {
         window.paint_quad(
             gpui::fill(
-                gpui::Bounds::new(
+                Bounds::new(
                     point(center.x - px(r), center.y - px(r)),
                     gpui::size(px(2. * r), px(2. * r)),
                 ),
@@ -315,74 +502,64 @@ fn paint_timeline(
             .corner_radii(px(r)),
         );
     };
-    let visible = timeline.visible_samples();
-    let mut remaining = visible.as_slice();
-    while let Some(first) = remaining.first() {
-        let len = remaining.iter().skip(1).take_while(|s| !s.gap).count() + 1;
-        let (segment, rest) = remaining.split_at(len);
-        remaining = rest;
-        let last = &segment[len - 1];
-        if len == 1 {
-            dot(window, pos(first.at, value(first)), 2.5, p.accent);
-            continue;
-        }
-        let mut area = PathBuilder::fill();
-        let mut line = PathBuilder::stroke(px(1.7));
-        for path in [&mut area, &mut line] {
-            path.move_to(pos(first.at, value(first)));
-            for pair in segment.windows(2) {
-                path.line_to(pos(pair[1].at, value(&pair[0])));
-                if pair[0].used != pair[1].used {
-                    path.line_to(pos(pair[1].at, value(&pair[1])));
+    let mut slot = cache.borrow_mut();
+    let (geometry, _) = get_or_build_geometry(&mut slot, timeline, ticks, bounds, show_used);
+    if let Some(path) = &geometry.guides {
+        window.paint_path(path.clone(), p.divider);
+    }
+    for segment in &geometry.segments {
+        match segment {
+            PlotSegment::Singleton(center) => dot(window, *center, 2.5, p.accent),
+            PlotSegment::AreaLine { area, line } => {
+                if let Some(path) = area {
+                    window.paint_path(
+                        path.clone(),
+                        gpui::linear_gradient(
+                            180.,
+                            gpui::linear_color_stop(p.accent.opacity(0.22), 0.),
+                            gpui::linear_color_stop(p.accent.opacity(0.015), 1.),
+                        ),
+                    );
+                }
+                if let Some(path) = line {
+                    window.paint_path(path.clone(), p.accent);
                 }
             }
         }
-        area.line_to(pos(last.at, 0));
-        area.line_to(pos(first.at, 0));
-        area.close();
-        if let Ok(path) = area.build() {
-            window.paint_path(
-                path,
-                gpui::linear_gradient(
-                    180.,
-                    gpui::linear_color_stop(p.accent.opacity(0.22), 0.),
-                    gpui::linear_color_stop(p.accent.opacity(0.015), 1.),
-                ),
-            );
-        }
-        if let Ok(path) = line.build() {
-            window.paint_path(path, p.accent);
-        }
     }
-    for s in &visible {
-        if let Some(before) = s.before_reset {
-            let center = pos(s.at, value(s));
-            // Even after an offline gap, show the jump at the first observed
-            // reset. Keep the gap itself empty rather than inventing readings.
-            if s.gap || s.at == timeline.start {
-                let mut jump = PathBuilder::stroke(px(1.7));
-                jump.move_to(pos(s.at, displayed(before, show_used)));
-                jump.line_to(center);
-                if let Ok(path) = jump.build() {
-                    window.paint_path(path, p.accent);
-                }
-            }
-            dot(window, center, 3.5, p.accent);
-            dot(window, center, 1.9, p.card_background);
+    for reset in &geometry.resets {
+        if let Some(path) = &reset.jump {
+            window.paint_path(path.clone(), p.accent);
         }
+        dot(window, reset.center, 3.5, p.accent);
+        dot(window, reset.center, 1.9, p.card_background);
     }
-    if let Some(last) = timeline.samples.last().filter(|s| s.at == timeline.end) {
-        dot(window, pos(last.at, value(last)), 3., p.accent);
+    if let Some(center) = geometry.end_dot {
+        dot(window, center, 3., p.accent);
     }
+    drop(slot);
     if let Some((at, sample)) = hover {
+        let x = if start == end {
+            1.
+        } else {
+            (at - start) as f32 / (end - start) as f32
+        };
+        let pos = |value: u8| {
+            point(
+                bounds.origin.x + px(PAD) + (bounds.size.width - px(2. * PAD)) * x,
+                bounds.origin.y
+                    + px(8.)
+                    + (bounds.size.height - px(16.)) * (1. - f32::from(value) / 100.),
+            )
+        };
         let mut rule = PathBuilder::stroke(px(1.));
-        rule.move_to(pos(at, 0));
-        rule.line_to(pos(at, 100));
+        rule.move_to(pos(0));
+        rule.line_to(pos(100));
         if let Ok(path) = rule.build() {
             window.paint_path(path, p.text_secondary);
         }
         if let Some(s) = sample {
-            let center = pos(at, value(&s));
+            let center = pos(displayed(s.used, show_used));
             dot(window, center, 4., p.text_primary);
             dot(window, center, 2.5, p.accent);
         }
@@ -473,11 +650,19 @@ impl PopupRoot {
                 .any(|s| (view.start..=view.end).contains(&s.at));
         let anchor = top_center.clone();
         let palette = p.clone();
+        let plot_cache = self.history_plots.slot(card_key);
         let plot = canvas(
             move |bounds, _, _| paint_hit.set(Some(bounds)),
             move |bounds, _, window, _| {
                 paint_timeline(
-                    &timeline, tick_count, bounds, hover, show_used, &palette, window,
+                    timeline,
+                    tick_count,
+                    bounds,
+                    hover,
+                    show_used,
+                    &palette,
+                    &plot_cache,
+                    window,
                 )
             },
         )
@@ -1056,5 +1241,119 @@ mod tests {
             resolve_selected_index(ProviderKind::Codex, &entries[..1], Some("missing")),
             0
         );
+    }
+
+    fn geometry_signature(geometry: &PlotGeometry) -> String {
+        let mut out = format!("g:{:?}|e:{:?}", geometry.guides, geometry.end_dot);
+        for segment in &geometry.segments {
+            match segment {
+                PlotSegment::Singleton(center) => out.push_str(&format!("|s:{center:?}")),
+                PlotSegment::AreaLine { area, line } => {
+                    out.push_str(&format!("|a:{area:?}|l:{line:?}"));
+                }
+            }
+        }
+        for reset in &geometry.resets {
+            out.push_str(&format!("|r:{:?}:{:?}", reset.center, reset.jump));
+        }
+        out
+    }
+
+    #[test]
+    fn geometry_cache_preserves_exact_paths_and_invalidates_every_input() {
+        let cycles_a = [
+            Cycle {
+                reset: 1100,
+                last: 1000,
+                points: vec![(100, 15), (600, 99)],
+            },
+            Cycle {
+                reset: 8000,
+                last: 7000,
+                points: vec![(4000, 0), (5000, 35)],
+            },
+            Cycle {
+                reset: 9500,
+                last: 9000,
+                points: vec![(7200, 0), (8100, 60)],
+            },
+        ];
+        let mut cycles_b = cycles_a.clone();
+        cycles_b[1].points[1].1 = 42;
+        let mut cycles_ts = cycles_a.clone();
+        cycles_ts[2].points[0].0 = 7205;
+
+        let base = Timeline::new(&cycles_a).unwrap();
+        let b0 = Bounds::new(
+            point(px(12.), px(48.)),
+            gpui::size(px(280.), px(PLOT_HEIGHT)),
+        );
+        let b_moved = Bounds::new(
+            point(px(12.), px(52.)),
+            gpui::size(px(280.), px(PLOT_HEIGHT)),
+        );
+        let b_resized = Bounds::new(
+            point(px(12.), px(48.)),
+            gpui::size(px(240.), px(PLOT_HEIGHT)),
+        );
+
+        let mut cache = HistoryPlotCache::default();
+        let slot = cache.slot(1);
+        let check = |timeline: &Timeline,
+                     ticks: usize,
+                     bounds: Bounds<Pixels>,
+                     show_used: bool,
+                     expected_hit: bool| {
+            let expected =
+                geometry_signature(&PlotGeometry::build(timeline, ticks, bounds, show_used));
+            let mut guard = slot.borrow_mut();
+            let (cached, hit) =
+                get_or_build_geometry(&mut guard, timeline.clone(), ticks, bounds, show_used);
+            assert_eq!(hit, expected_hit);
+            assert_eq!(geometry_signature(cached), expected);
+        };
+
+        // Initial build misses; repeated hover/theme/fade repaints hit with identical paths.
+        check(&base, 4, b0, false, false);
+        check(&base, 4, b0, false, true);
+
+        // Zoom and pan invalidate and produce exact geometry, including reset jump at view start.
+        let mut zoomed = base.clone();
+        zoomed.start = 4000;
+        zoomed.end = 7500;
+        check(&zoomed, 4, b0, false, false);
+        check(&zoomed, 4, b0, false, true);
+
+        let mut panned = zoomed.clone();
+        panned.start = 2000;
+        panned.end = 4500;
+        check(&panned, 4, b0, false, false);
+
+        // Changing series value or timestamp invalidates via exact Timeline equality.
+        check(&Timeline::new(&cycles_b).unwrap(), 4, b0, false, false);
+        check(&Timeline::new(&cycles_ts).unwrap(), 4, b0, false, false);
+
+        // show_used, ticks, motion (origin shift), and resize invalidate.
+        check(&base, 4, b0, false, false);
+        check(&base, 4, b0, true, false);
+        check(&base, 3, b0, true, false);
+        check(&base, 3, b_moved, true, false);
+        check(&base, 3, b_resized, true, false);
+        check(&base, 3, b_resized, true, true);
+
+        // Multiple visible charts do not thrash each other, cache stays bounded, hide clears.
+        let other = cache.slot(2);
+        {
+            let mut guard = other.borrow_mut();
+            assert!(!get_or_build_geometry(&mut guard, base.clone(), 4, b0, false).1);
+            assert!(get_or_build_geometry(&mut guard, base.clone(), 4, b0, false).1);
+        }
+        assert!(get_or_build_geometry(&mut slot.borrow_mut(), base.clone(), 3, b_resized, true).1);
+        for key in 0..(MAX_CACHED_PLOTS as u64 + 5) {
+            cache.slot(100 + key);
+        }
+        assert_eq!(cache.slots.len(), MAX_CACHED_PLOTS);
+        cache.clear();
+        assert!(cache.slots.is_empty());
     }
 }
