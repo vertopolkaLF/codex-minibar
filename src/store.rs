@@ -464,7 +464,7 @@ impl ProviderStore {
         persisted.usage = UsageStatistics::default();
         let payload = serde_json::to_string(&persisted).context("serialize rate limits")?;
         let fetched_at = limits.sampled_at.to_rfc3339();
-        self.conn.execute(
+        let changed = self.conn.execute(
             "INSERT INTO limits(provider, fetched_at, payload_json, stale)
              VALUES(?1, ?2, ?3, 0)
              ON CONFLICT(provider) DO UPDATE SET
@@ -473,6 +473,15 @@ impl ProviderStore {
                 stale=0",
             params![provider.id(), fetched_at, payload],
         )?;
+        // Account only for this limits write. Earlier writes and trigger effects
+        // must still invalidate counts, as must data_version and schema_version.
+        if changed == 1
+            && self.conn.is_autocommit()
+            && let Some(stamp) = &mut self.session_path_cache.borrow_mut().stamp
+            && stamp.total_changes.checked_add(1) == Some(self.conn.total_changes())
+        {
+            stamp.total_changes += 1;
+        }
         Ok(())
     }
 
@@ -4678,6 +4687,119 @@ mod tests {
             store.session_path_cache.borrow().entries.len(),
             SESSION_PATH_CACHE_CAPACITY
         );
+    }
+
+    #[test]
+    fn save_limits_keeps_cached_session_counts_on_insert_and_update() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("test.sqlite"));
+        let claude = id(ProviderKind::Claude).id();
+        let codex = id(ProviderKind::Codex);
+        insert_raw_claude_event(&store, claude, "a", 0);
+        assert_eq!(
+            store
+                .count_event_session_paths(claude, "2026", "2027")
+                .unwrap(),
+            1
+        );
+
+        for name in ["first", "updated"] {
+            let limits = RateLimits {
+                account_name: Some(name.into()),
+                ..Default::default()
+            };
+            store.save_limits(codex, &limits).unwrap();
+            assert_eq!(store.load_limits(codex).unwrap(), Some(limits));
+            let count = store
+                .count_event_session_paths_with(claude, "2026", "2027", || {
+                    panic!("limits-only write caused a session count query")
+                })
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+    }
+
+    #[test]
+    fn save_limits_does_not_mask_local_or_external_event_changes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.sqlite");
+        let store = test_store(&path);
+        let claude = id(ProviderKind::Claude).id();
+        let count = || {
+            store
+                .count_event_session_paths(claude, "2026", "2027")
+                .unwrap()
+        };
+        let save = || {
+            store
+                .save_limits(id(ProviderKind::Codex), &RateLimits::default())
+                .unwrap()
+        };
+        assert_eq!(count(), 0);
+        insert_raw_claude_event(&store, claude, "a", 0);
+        save();
+        assert_eq!(count(), 1);
+
+        let writer = Connection::open(&path).unwrap();
+        writer.execute("DELETE FROM usage_events", []).unwrap();
+        save();
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn save_limits_does_not_mask_trigger_writes() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("test.sqlite"));
+        let claude = id(ProviderKind::Claude).id();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER after_insert AFTER INSERT ON limits BEGIN
+                 DELETE FROM usage_events;
+             END;
+             CREATE TRIGGER ignore_update BEFORE UPDATE ON limits BEGIN
+                 DELETE FROM usage_events;
+                 SELECT RAISE(IGNORE);
+             END;",
+            )
+            .unwrap();
+        let count = || {
+            store
+                .count_event_session_paths(claude, "2026", "2027")
+                .unwrap()
+        };
+        // INSERT changes two rows. The ignored UPDATE changes only the event row.
+        for _ in 0..2 {
+            insert_raw_claude_event(&store, claude, "a", 0);
+            assert_eq!(count(), 1);
+            store
+                .save_limits(id(ProviderKind::Codex), &RateLimits::default())
+                .unwrap();
+            assert_eq!(count(), 0);
+        }
+    }
+
+    #[test]
+    fn save_limits_leaves_cache_stamp_untouched_in_transaction() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("test.sqlite"));
+        let claude = id(ProviderKind::Claude).id();
+        let codex = id(ProviderKind::Codex);
+        let count = || {
+            store
+                .count_event_session_paths(claude, "2026", "2027")
+                .unwrap()
+        };
+        assert_eq!(count(), 0);
+        let before = store.session_path_cache.borrow().stamp;
+        let tx = store.conn.unchecked_transaction().unwrap();
+        store.save_limits(codex, &RateLimits::default()).unwrap();
+        assert_eq!(store.session_path_cache.borrow().stamp, before);
+        insert_raw_claude_event(&store, claude, "a", 0);
+        assert_eq!(count(), 1);
+        tx.rollback().unwrap();
+        assert!(store.load_limits(codex).unwrap().is_none());
+        assert_eq!(count(), 0);
     }
 
     #[test]
