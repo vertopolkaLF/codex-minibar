@@ -359,11 +359,20 @@ fn connect_socket(unit: &Unit, hostname: &str, use_pooled: bool) -> Result<(Stre
         // due to idle timeout while it was sitting in the pool.
         // Loop until we find one that is still good or run out of connections.
         while let Some(stream) = pool.try_get_connection(&unit.url, proxy.clone()) {
-            let server_closed = stream.server_closed()?;
-            if !server_closed {
-                return Ok((stream, true));
+            match stream.server_closed() {
+                Ok(false) => return Ok((stream, true)),
+                Ok(true) => {
+                    debug!("dropping stream from pool; closed by server: {:?}", stream);
+                }
+                // codex-minibar patch: treat dead idle socket errors from peek as closed.
+                Err(err) if is_stale_pooled_stream_error(&err) => {
+                    debug!(
+                        "dropping stream from pool; stale socket error ({}): {:?}",
+                        err, stream
+                    );
+                }
+                Err(err) => return Err(err.into()),
             }
-            debug!("dropping stream from pool; closed by server: {:?}", stream);
         }
     }
     let stream = match unit.url.scheme() {
@@ -373,6 +382,20 @@ fn connect_socket(unit: &Unit, hostname: &str, use_pooled: bool) -> Result<(Stre
         scheme => Err(ErrorKind::UnknownScheme.msg(format!("unknown scheme {}", scheme))),
     };
     Ok((stream?, false))
+}
+
+// codex-minibar patch: discard idle pooled sockets whose non-blocking peek fails
+// with a closed/reset/aborted transport error before any request bytes are sent.
+fn is_stale_pooled_stream_error(err: &io::Error) -> bool {
+    match err.kind() {
+        io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::NotConnected
+        | io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::TimedOut => true,
+        _ => false,
+    }
 }
 
 fn can_propagate_authorization_on_redirect(
@@ -779,5 +802,490 @@ mod proxy_request_target_tests {
             request_line("https://example.com/a?b=c", false),
             "POST /a?b=c HTTP/1.1\r\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod stale_pooled_connection_tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::thread;
+    use std::time::Duration;
+
+    fn direct_agent(max_idle_per_host: usize, timeout: Duration) -> Agent {
+        crate::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .max_idle_connections(100)
+            .max_idle_connections_per_host(max_idle_per_host)
+            .timeout(timeout)
+            .build()
+    }
+
+    fn read_full_http_request(stream: &mut TcpStream) -> io::Result<String> {
+        let mut buf = Vec::with_capacity(512);
+        let mut chunk = [0u8; 512];
+        loop {
+            let n = stream.read(&mut chunk)?;
+            if n == 0 {
+                return Ok(String::from_utf8_lossy(&buf).into_owned());
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers_end = pos + 4;
+                let headers = String::from_utf8_lossy(&buf[..headers_end]).to_ascii_lowercase();
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < headers_end + content_len {
+                    let m = stream.read(&mut chunk)?;
+                    if m == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..m]);
+                }
+                return Ok(String::from_utf8_lossy(&buf).into_owned());
+            }
+        }
+    }
+
+    fn write_ok_response(stream: &mut TcpStream, body: &str) -> io::Result<()> {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes())?;
+        stream.flush()
+    }
+
+    #[test]
+    fn stale_pooled_error_classification() {
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::TimedOut,
+        ] {
+            assert!(
+                is_stale_pooled_stream_error(&io::Error::new(kind, "stale")),
+                "expected {:?} to be treated as stale pooled stream error",
+                kind
+            );
+        }
+
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::Other,
+        ] {
+            assert!(
+                !is_stale_pooled_stream_error(&io::Error::new(kind, "not stale")),
+                "expected {:?} not to be treated as stale pooled stream error",
+                kind
+            );
+        }
+    }
+
+    fn run_idle_drop_case(rst: bool, second_method: &str) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let accepts_c = Arc::clone(&accepts);
+        let deliveries_c = Arc::clone(&deliveries);
+        let (close_tx, close_rx) = mpsc::channel::<()>();
+        let (closed_tx, closed_rx) = mpsc::channel::<()>();
+        let (req2_tx, req2_rx) = mpsc::channel::<String>();
+
+        let server = thread::spawn(move || {
+            // Connection 1: serve request 1, then close (RST via unread bytes or clean FIN).
+            let (mut s1, _) = listener.accept().unwrap();
+            accepts_c.fetch_add(1, Ordering::Relaxed);
+            s1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            if rst {
+                // Reading only 1 byte leaves unread request bytes in the kernel recv buffer,
+                // so dropping `s1` after the client pools it emits a TCP RST (RFC 1122).
+                let mut one = [0u8; 1];
+                s1.read_exact(&mut one).unwrap();
+            } else {
+                let req1 = read_full_http_request(&mut s1).unwrap();
+                assert!(!req1.is_empty());
+            }
+            deliveries_c.fetch_add(1, Ordering::Relaxed);
+            write_ok_response(&mut s1, "first").unwrap();
+            close_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(s1);
+            closed_tx.send(()).unwrap();
+
+            // Connection 2: must receive request 2 cleanly on a fresh socket.
+            let (mut s2, _) = listener.accept().unwrap();
+            accepts_c.fetch_add(1, Ordering::Relaxed);
+            s2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let req2 = read_full_http_request(&mut s2).unwrap();
+            deliveries_c.fetch_add(1, Ordering::Relaxed);
+            req2_tx.send(req2).unwrap();
+            write_ok_response(&mut s2, "second").unwrap();
+        });
+
+        let agent = direct_agent(1, Duration::from_secs(2));
+        let url = format!("http://{}/quota", addr);
+
+        // Warm the pool with a padded GET request so unread bytes are guaranteed for RST.
+        let r1 = agent
+            .get(&url)
+            .set("X-Pad", &"a".repeat(256))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert_eq!(r1, "first");
+        assert_eq!(agent.state.pool.len(), 1);
+
+        close_tx.send(()).unwrap();
+        closed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(Duration::from_millis(20));
+
+        let r2 = if second_method == "POST" {
+            agent
+                .post(&url)
+                .send_string(r#"{"once":true}"#)
+                .unwrap()
+                .into_string()
+                .unwrap()
+        } else {
+            agent.get(&url).call().unwrap().into_string().unwrap()
+        };
+        assert_eq!(r2, "second");
+
+        let req2 = req2_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        if second_method == "POST" {
+            assert!(req2.starts_with("POST /quota HTTP/1.1\r\n"));
+            assert!(req2.ends_with(r#"{"once":true}"#));
+        } else {
+            assert!(req2.starts_with("GET /quota HTTP/1.1\r\n"));
+        }
+
+        server.join().unwrap();
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
+        assert_eq!(deliveries.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn discards_idle_rst_socket_for_get_and_post_without_double_post() {
+        // First confirm the unread-buffer close mechanism actually triggers
+        // ConnectionReset from Stream::server_closed() (not a clean FIN).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (close_tx, close_rx) = mpsc::channel::<()>();
+        let (closed_tx, closed_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            s1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut one = [0u8; 1];
+            s1.read_exact(&mut one).unwrap();
+            write_ok_response(&mut s1, "first").unwrap();
+            close_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(s1);
+            closed_tx.send(()).unwrap();
+        });
+        let agent = direct_agent(1, Duration::from_secs(2));
+        let url_str = format!("http://{}/probe", addr);
+        let url = Url::parse(&url_str).unwrap();
+        let r1 = agent
+            .get(&url_str)
+            .set("X-Pad", &"a".repeat(256))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert_eq!(r1, "first");
+        assert_eq!(agent.state.pool.len(), 1);
+        close_tx.send(()).unwrap();
+        closed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let stream = agent.state.pool.try_get_connection(&url, None).unwrap();
+        let mut saw_reset = false;
+        for _ in 0..20 {
+            match stream.server_closed() {
+                Err(err) if is_stale_pooled_stream_error(&err) => {
+                    saw_reset = true;
+                    break;
+                }
+                Ok(false) => thread::sleep(Duration::from_millis(10)),
+                other => panic!(
+                    "expected stale socket error from server_closed(), got {:?}",
+                    other
+                ),
+            }
+        }
+        server.join().unwrap();
+        assert!(
+            saw_reset,
+            "expected server_closed() to report a stale socket error after RST"
+        );
+
+        run_idle_drop_case(true, "GET");
+        run_idle_drop_case(true, "POST");
+    }
+
+    #[test]
+    fn discards_idle_clean_fin_socket_for_get_and_post() {
+        run_idle_drop_case(false, "GET");
+        run_idle_drop_case(false, "POST");
+    }
+
+    #[test]
+    fn does_not_retry_post_after_racy_post_send_rst() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepts_c = Arc::clone(&accepts);
+        let deliveries_c = Arc::clone(&deliveries);
+        let stop_c = Arc::clone(&stop);
+
+        let server = thread::spawn(move || {
+            while !stop_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let conn_idx = accepts_c.fetch_add(1, Ordering::Relaxed);
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        if conn_idx == 0 {
+                            // Request 1 completes cleanly and leaves the socket healthy in pool.
+                            let req1 = read_full_http_request(&mut stream).unwrap();
+                            assert!(!req1.is_empty());
+                            deliveries_c.fetch_add(1, Ordering::Relaxed);
+                            write_ok_response(&mut stream, "first").unwrap();
+
+                            // Request 2 arrives on the reused socket; read 1 byte and drop with
+                            // unread data to emit a post-send TCP RST.
+                            let mut one = [0u8; 1];
+                            if stream.read_exact(&mut one).is_ok() {
+                                deliveries_c.fetch_add(1, Ordering::Relaxed);
+                            }
+                            drop(stream);
+                        } else {
+                            // Should never be reached for a non-idempotent POST.
+                            let _ = read_full_http_request(&mut stream);
+                            deliveries_c.fetch_add(1, Ordering::Relaxed);
+                            let _ = write_ok_response(&mut stream, "unexpected-retry");
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let agent = direct_agent(1, Duration::from_secs(2));
+        let url = format!("http://{}/submit", addr);
+
+        let r1 = agent.get(&url).call().unwrap().into_string().unwrap();
+        assert_eq!(r1, "first");
+        assert_eq!(agent.state.pool.len(), 1);
+
+        let r2 = agent
+            .post(&url)
+            .set("X-Pad", &"b".repeat(256))
+            .send_string(r#"{"charge":100}"#);
+        assert!(r2.is_err(), "POST must not be retried after sending");
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        assert_eq!(deliveries.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn reuses_healthy_keepalive_connection_for_get_and_post() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let accepts_c = Arc::clone(&accepts);
+        let deliveries_c = Arc::clone(&deliveries);
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            accepts_c.fetch_add(1, Ordering::Relaxed);
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            for _ in 0..4 {
+                let req = read_full_http_request(&mut stream).unwrap();
+                assert!(!req.is_empty());
+                deliveries_c.fetch_add(1, Ordering::Relaxed);
+                write_ok_response(&mut stream, "ok").unwrap();
+            }
+        });
+
+        let agent = direct_agent(1, Duration::from_secs(2));
+        let url = format!("http://{}/reuse", addr);
+
+        for i in 0..4 {
+            let body = if i % 2 == 0 {
+                agent.get(&url).call().unwrap().into_string().unwrap()
+            } else {
+                agent
+                    .post(&url)
+                    .send_string("{}")
+                    .unwrap()
+                    .into_string()
+                    .unwrap()
+            };
+            assert_eq!(body, "ok");
+        }
+        assert_eq!(agent.state.pool.len(), 1);
+        drop(agent);
+
+        server.join().unwrap();
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        assert_eq!(deliveries.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn does_not_retry_post_on_slow_or_dropped_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepts_c = Arc::clone(&accepts);
+        let deliveries_c = Arc::clone(&deliveries);
+        let stop_c = Arc::clone(&stop);
+
+        let server = thread::spawn(move || {
+            while !stop_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        accepts_c.fetch_add(1, Ordering::Relaxed);
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let _ = read_full_http_request(&mut stream);
+                        deliveries_c.fetch_add(1, Ordering::Relaxed);
+                        thread::sleep(Duration::from_millis(350));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let agent = direct_agent(1, Duration::from_millis(120));
+        let url = format!("http://{}/slow", addr);
+        let res = agent.post(&url).send_string("payload");
+        assert!(res.is_err(), "slow server must time out");
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        assert_eq!(deliveries.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn discards_multiple_idle_rst_sockets_from_pool() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let accepts_c = Arc::clone(&accepts);
+        let deliveries_c = Arc::clone(&deliveries);
+        let (close_tx, close_rx) = mpsc::channel::<()>();
+        let (closed_tx, closed_rx) = mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            // Accept two concurrent connections so both land in the pool.
+            let mut idle = Vec::new();
+            let mut replies = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                accepts_c.fetch_add(1, Ordering::Relaxed);
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut one = [0u8; 1];
+                s.read_exact(&mut one).unwrap();
+                deliveries_c.fetch_add(1, Ordering::Relaxed);
+                replies.push(s);
+            }
+            for mut s in replies {
+                write_ok_response(&mut s, "warm").unwrap();
+                idle.push(s);
+            }
+            close_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(idle);
+            closed_tx.send(()).unwrap();
+
+            // Connection 3: fresh connection for POST after both pooled sockets were reset.
+            let (mut s3, _) = listener.accept().unwrap();
+            accepts_c.fetch_add(1, Ordering::Relaxed);
+            s3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let req = read_full_http_request(&mut s3).unwrap();
+            assert!(req.starts_with("POST /multi HTTP/1.1\r\n"));
+            deliveries_c.fetch_add(1, Ordering::Relaxed);
+            write_ok_response(&mut s3, "fresh").unwrap();
+        });
+
+        let agent = direct_agent(2, Duration::from_secs(2));
+        let url = format!("http://{}/multi", addr);
+        let a1 = agent.clone();
+        let u1 = url.clone();
+        let h1 = thread::spawn(move || {
+            a1.get(&u1)
+                .set("X-Pad", &"x".repeat(256))
+                .call()
+                .unwrap()
+                .into_string()
+                .unwrap()
+        });
+        let a2 = agent.clone();
+        let u2 = url.clone();
+        let h2 = thread::spawn(move || {
+            a2.get(&u2)
+                .set("X-Pad", &"y".repeat(256))
+                .call()
+                .unwrap()
+                .into_string()
+                .unwrap()
+        });
+        assert_eq!(h1.join().unwrap(), "warm");
+        assert_eq!(h2.join().unwrap(), "warm");
+        assert_eq!(agent.state.pool.len(), 2);
+
+        close_tx.send(()).unwrap();
+        closed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(Duration::from_millis(20));
+
+        let resp = agent
+            .post(&url)
+            .send_string(r#"{"batch":true}"#)
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert_eq!(resp, "fresh");
+
+        server.join().unwrap();
+        assert_eq!(accepts.load(Ordering::Relaxed), 3);
+        assert_eq!(deliveries.load(Ordering::Relaxed), 3);
     }
 }
