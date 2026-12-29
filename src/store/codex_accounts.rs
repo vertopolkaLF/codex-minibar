@@ -1246,9 +1246,7 @@ mod tests {
         assert_eq!(day(&db, "third"), 0);
     }
     fn store() -> ProviderStore {
-        let store = ProviderStore {
-            conn: Connection::open_in_memory().unwrap(),
-        };
+        let store = ProviderStore::from_conn(Connection::open_in_memory().unwrap());
         store.migrate().unwrap();
         store
     }
@@ -1400,9 +1398,7 @@ mod tests {
     fn concurrent_initialization_copies_the_legacy_snapshot_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("concurrent.sqlite");
-        let db = ProviderStore {
-            conn: Connection::open(&path).unwrap(),
-        };
+        let db = ProviderStore::from_conn(Connection::open(&path).unwrap());
         db.migrate().unwrap();
         let day = Local::now().date_naive();
         db.replace_usage_daily(
@@ -1419,9 +1415,7 @@ mod tests {
                 let path = path.clone();
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
-                    let db = ProviderStore {
-                        conn: Connection::open(path).unwrap(),
-                    };
+                    let db = ProviderStore::from_conn(Connection::open(path).unwrap());
                     barrier.wait();
                     db.initialize_codex_attribution_at(
                         identity_for(&format!("account-{i}"), 1),
@@ -1725,18 +1719,14 @@ mod tests {
     fn migration_override_is_one_time_and_persists_across_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.sqlite");
-        let db = ProviderStore {
-            conn: Connection::open(&path).unwrap(),
-        };
+        let db = ProviderStore::from_conn(Connection::open(&path).unwrap());
         db.migrate().unwrap();
         db.set_meta("codex.history_owner", "previous-account")
             .unwrap();
         let initial = db.initialize_codex_attribution().unwrap();
         assert_eq!(initial.historical_owner, "previous-account");
         drop(db);
-        let db = ProviderStore {
-            conn: Connection::open(&path).unwrap(),
-        };
+        let db = ProviderStore::from_conn(Connection::open(&path).unwrap());
         db.migrate().unwrap();
         db.set_meta("codex.history_owner", "wrong-account").unwrap();
         let restored = db.initialize_codex_attribution().unwrap();

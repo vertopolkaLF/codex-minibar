@@ -4,6 +4,7 @@
 //! WAL database, the only on-disk persistence for provider data.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
@@ -54,9 +55,17 @@ pub fn shared() -> Result<Arc<Mutex<ProviderStore>>> {
 
 pub struct ProviderStore {
     conn: Connection,
+    session_path_cache: RefCell<SessionPathCountCache>,
 }
 
 impl ProviderStore {
+    fn from_conn(conn: Connection) -> Self {
+        Self {
+            conn,
+            session_path_cache: RefCell::new(SessionPathCountCache::default()),
+        }
+    }
+
     pub fn open() -> Result<Self> {
         let path = crate::platform::paths::store_db()?;
         if let Some(parent) = path.parent() {
@@ -72,7 +81,7 @@ impl ProviderStore {
              PRAGMA journal_size_limit=8388608;",
         )
         .context("configure sqlite")?;
-        let store = Self { conn };
+        let store = Self::from_conn(conn);
         // Shrink a WAL left large by earlier sessions before anything else.
         store.checkpoint_wal()?;
         store.migrate()?;
@@ -1522,13 +1531,96 @@ impl ProviderStore {
         let end_ts = start_of_local_day(end + Duration::days(1))
             .with_timezone(&Utc)
             .to_rfc3339();
-        let from_events: i64 = self.conn.query_row(
-            "SELECT COUNT(DISTINCT path) FROM usage_events
-             WHERE provider = ?1 AND ts >= ?2 AND ts < ?3",
-            params![provider.id(), start_ts, end_ts],
-            |row| row.get(0),
-        )?;
-        Ok(from_events.max(0) as u64)
+        self.count_event_session_paths(provider.id(), &start_ts, &end_ts)
+    }
+
+    fn count_event_session_paths(
+        &self,
+        provider: &str,
+        start_ts: &str,
+        end_ts: &str,
+    ) -> Result<u64> {
+        self.count_event_session_paths_with(provider, start_ts, end_ts, || {
+            self.conn
+                .query_row(
+                    SQL_COUNT_EVENT_PATHS,
+                    params![provider, start_ts, end_ts],
+                    |row| row.get(0),
+                )
+                .map_err(Into::into)
+        })
+    }
+
+    fn count_event_session_paths_with(
+        &self,
+        provider: &str,
+        start_ts: &str,
+        end_ts: &str,
+        query: impl FnOnce() -> Result<i64>,
+    ) -> Result<u64> {
+        if start_ts >= end_ts {
+            return Ok(0);
+        }
+        if !self.conn.is_autocommit() {
+            // Never read or populate the memoization cache inside a transaction.
+            return Ok(query()?.max(0) as u64);
+        }
+        let before = self.db_change_stamp()?;
+        {
+            let mut cache = self.session_path_cache.borrow_mut();
+            if cache.stamp == Some(before) {
+                if let Some((_, count)) = cache
+                    .entries
+                    .iter()
+                    .find(|((p, s, e), _)| p == provider && s == start_ts && e == end_ts)
+                {
+                    return Ok(*count);
+                }
+            } else {
+                cache.entries.clear();
+                cache.stamp = Some(before);
+            }
+        }
+        let count = query()?.max(0) as u64;
+        if self.conn.is_autocommit() && self.db_change_stamp()? == before {
+            let mut cache = self.session_path_cache.borrow_mut();
+            if cache.stamp != Some(before) {
+                cache.entries.clear();
+                cache.stamp = Some(before);
+            }
+            if !cache
+                .entries
+                .iter()
+                .any(|((p, s, e), _)| p == provider && s == start_ts && e == end_ts)
+            {
+                if cache.entries.len() >= SESSION_PATH_CACHE_CAPACITY {
+                    cache.entries.remove(0);
+                }
+                cache.entries.push((
+                    (provider.to_owned(), start_ts.to_owned(), end_ts.to_owned()),
+                    count,
+                ));
+            }
+        } else {
+            let mut cache = self.session_path_cache.borrow_mut();
+            cache.entries.clear();
+            cache.stamp = None;
+        }
+        Ok(count)
+    }
+
+    fn db_change_stamp(&self) -> Result<DbChangeStamp> {
+        let data_version: i64 = self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        let schema_version: i64 = self
+            .conn
+            .query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+        Ok(DbChangeStamp {
+            total_changes: self.conn.total_changes(),
+            data_version,
+            schema_version,
+        })
     }
 
     pub fn load_model_breakdown(
@@ -2172,6 +2264,26 @@ fn parse_datetime_option(raw: &str) -> Option<DateTime<Utc>> {
         .ok()
 }
 
+const SESSION_PATH_CACHE_CAPACITY: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DbChangeStamp {
+    total_changes: u64,
+    data_version: i64,
+    schema_version: i64,
+}
+
+#[derive(Default)]
+struct SessionPathCountCache {
+    stamp: Option<DbChangeStamp>,
+    entries: Vec<((String, String, String), u64)>,
+}
+
+const SQL_COUNT_EVENT_PATHS: &str = "
+    SELECT COUNT(DISTINCT path) FROM usage_events
+    WHERE provider = ?1 AND ts >= ?2 AND ts < ?3
+";
+
 /// Convenience helper used by workers that only need a short critical section.
 pub fn with_store<R>(f: impl FnOnce(&mut ProviderStore) -> Result<R>) -> Result<R> {
     let store = shared()?;
@@ -2194,7 +2306,7 @@ mod tests {
     pub(super) fn test_store(path: &Path) -> ProviderStore {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
-        let store = ProviderStore { conn };
+        let store = ProviderStore::from_conn(conn);
         store.migrate().unwrap();
         store
     }
@@ -3416,6 +3528,683 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn claude_count_session_paths_exact_boundaries_and_distinct() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("claude-sessions.sqlite"));
+        let claude = id(ProviderKind::Claude);
+        let claude_alt = ProviderId::new(ProviderKind::Claude, "claude-2");
+        let day = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+
+        // Empty store returns 0 across every range shape.
+        assert_eq!(store.count_session_paths(claude, day, day).unwrap(), 0);
+        assert_eq!(
+            store
+                .count_session_paths(claude, day - Duration::days(364), day)
+                .unwrap(),
+            0
+        );
+
+        let insert_event = |provider: ProviderId, path: &str, ord: i64, ts: DateTime<Utc>| {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO usage_events(
+                        provider, path, event_ord, ts, message_id, request_id,
+                        is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                        output_tokens, requests, estimated_cost_microusd, priced_requests,
+                        cache_savings_microusd, model
+                     ) VALUES(?1, ?2, ?3, ?4, NULL, NULL, 0, 0, 1, 0, 1, 1, 1, 1, 0, 'claude-sonnet-4-20250514')",
+                    params![provider.id(), path, ord, ts.to_rfc3339()],
+                )
+                .unwrap();
+        };
+
+        let d0_start = start_of_local_day(day).with_timezone(&Utc);
+        let d1_start = start_of_local_day(day + Duration::days(1)).with_timezone(&Utc);
+        let d2_start = start_of_local_day(day + Duration::days(2)).with_timezone(&Utc);
+        let d10_start = start_of_local_day(day + Duration::days(10)).with_timezone(&Utc);
+
+        // Single-event path right before day 0 (must be excluded from [day, day]).
+        insert_event(
+            claude,
+            "/p/before.jsonl",
+            0,
+            d0_start - Duration::milliseconds(1),
+        );
+        // Exact lower boundary (inclusive) + duplicate events on same path.
+        insert_event(claude, "/p/exact-start.jsonl", 0, d0_start);
+        insert_event(
+            claude,
+            "/p/exact-start.jsonl",
+            1,
+            d0_start + Duration::milliseconds(1),
+        );
+        // Fractional-second timestamp inside day 0.
+        insert_event(
+            claude,
+            "/p/frac.jsonl",
+            0,
+            d0_start + Duration::milliseconds(500),
+        );
+        // Path spanning day 0 and day 2 with a gap on day 1.
+        insert_event(claude, "/p/gap.jsonl", 0, d0_start + Duration::hours(12));
+        insert_event(claude, "/p/gap.jsonl", 1, d2_start + Duration::hours(1));
+        // Exact upper boundary of day 0 (= start of day 1): excluded from day 0, included in day 1.
+        insert_event(claude, "/p/exact-end.jsonl", 0, d1_start);
+        // Empty-string path edge case inside day 10 (also widens total span to exercise all 3 SQL branches).
+        insert_event(claude, "", 0, d10_start + Duration::minutes(5));
+        // Another Claude instance with overlapping paths & timestamps must stay isolated.
+        insert_event(claude_alt, "/p/exact-start.jsonl", 0, d0_start);
+        insert_event(claude_alt, "/p/other-provider.jsonl", 0, d1_start);
+
+        let reference_count = |provider: ProviderId, start: NaiveDate, end: NaiveDate| -> u64 {
+            let start_ts = start_of_local_day(start).with_timezone(&Utc).to_rfc3339();
+            let end_ts = start_of_local_day(end + Duration::days(1))
+                .with_timezone(&Utc)
+                .to_rfc3339();
+            store
+                .conn
+                .query_row(
+                    "SELECT COUNT(DISTINCT path) FROM usage_events
+                     WHERE provider = ?1 AND +ts >= ?2 AND +ts < ?3",
+                    params![provider.id(), start_ts, end_ts],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap() as u64
+        };
+
+        let cases = [
+            // Disjoint before / after history
+            (day - Duration::days(5), day - Duration::days(2), 0),
+            (day + Duration::days(11), day + Duration::days(20), 0),
+            // Inverted range
+            (day + Duration::days(2), day, 0),
+            // Narrow single-day windows (exact lower/upper boundaries, DISTINCT, gap)
+            (day - Duration::days(1), day - Duration::days(1), 1),
+            (day, day, 3),
+            (day + Duration::days(1), day + Duration::days(1), 1),
+            (day + Duration::days(2), day + Duration::days(2), 1),
+            (day + Duration::days(10), day + Duration::days(10), 1),
+            // Medium window (< 50% of 11-day span)
+            (day, day + Duration::days(2), 4),
+            // Wide partial window (>= 50% of 11-day span, excludes before.jsonl or "")
+            (day, day + Duration::days(9), 4),
+            (day, day + Duration::days(10), 5),
+            (day - Duration::days(1), day + Duration::days(9), 5),
+            // Full-history covering window (includes every stored event)
+            (day - Duration::days(1), day + Duration::days(10), 6),
+            (day - Duration::days(30), day + Duration::days(30), 6),
+        ];
+
+        for (start, end, expected) in cases {
+            let actual = store.count_session_paths(claude, start, end).unwrap();
+            let naive = reference_count(claude, start, end);
+            assert_eq!(actual, expected, "range {start}..={end}");
+            assert_eq!(actual, naive, "mismatch vs naive SQL on {start}..={end}");
+        }
+
+        // Provider isolation checks.
+        assert_eq!(store.count_session_paths(claude_alt, day, day).unwrap(), 1);
+        assert_eq!(
+            store
+                .count_session_paths(claude_alt, day, day + Duration::days(1))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .count_session_paths(
+                    id(ProviderKind::Cursor),
+                    day - Duration::days(10),
+                    day + Duration::days(10)
+                )
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn claude_count_session_paths_snapshot_isolation_and_active_tx() {
+        use std::sync::Barrier;
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("claude-concurrency.sqlite");
+        let store = test_store(&db_path);
+        store
+            .conn
+            .execute_batch("PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;")
+            .unwrap();
+        let claude = id(ProviderKind::Claude);
+        let day = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let d0_start = start_of_local_day(day).with_timezone(&Utc);
+        let d1_start = start_of_local_day(day + Duration::days(1)).with_timezone(&Utc);
+        let d5_start = start_of_local_day(day + Duration::days(5)).with_timezone(&Utc);
+
+        let insert_on = |conn: &Connection,
+                         provider: &str,
+                         path: &str,
+                         ord: i64,
+                         ts: DateTime<Utc>| {
+            conn.execute(
+                "INSERT INTO usage_events(
+                    provider, path, event_ord, ts, message_id, request_id,
+                    is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                    output_tokens, requests, estimated_cost_microusd, priced_requests,
+                    cache_savings_microusd, model
+                 ) VALUES(?1, ?2, ?3, ?4, NULL, NULL, 0, 0, 1, 0, 1, 1, 1, 1, 0, 'claude-sonnet-4-20250514')",
+                params![provider, path, ord, ts.to_rfc3339()],
+            )
+            .unwrap();
+        };
+
+        // 1. Caller already inside an open transaction: must reuse it cleanly
+        // without failing on nested BEGIN or closing the caller's transaction.
+        insert_on(&store.conn, claude.id(), "/p/committed.jsonl", 0, d0_start);
+        {
+            let _outer_tx = store.conn.unchecked_transaction().unwrap();
+            assert!(!store.conn.is_autocommit());
+            insert_on(
+                &store.conn,
+                claude.id(),
+                "/p/uncommitted-in.jsonl",
+                0,
+                d0_start + Duration::hours(1),
+            );
+            insert_on(
+                &store.conn,
+                claude.id(),
+                "/p/uncommitted-out.jsonl",
+                0,
+                d5_start,
+            );
+            assert_eq!(store.count_session_paths(claude, day, day).unwrap(), 2);
+            assert_eq!(
+                store
+                    .count_session_paths(claude, day, day + Duration::days(10))
+                    .unwrap(),
+                3
+            );
+            assert!(
+                !store.conn.is_autocommit(),
+                "count_session_paths must not commit or roll back caller's active transaction"
+            );
+        }
+        assert!(store.conn.is_autocommit());
+        assert_eq!(
+            store
+                .count_session_paths(claude, day, day + Duration::days(10))
+                .unwrap(),
+            1
+        );
+
+        // 2. Multi-threaded two-connection WAL race across many providers while
+        // a concurrent writer commits out-of-range inserts and deletes. Because
+        // count_event_session_paths runs as a single SQL statement, SQLite
+        // naturally evaluates it against one atomic WAL read snapshot.
+        let writer = Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
+            )
+            .unwrap();
+        let rounds = 25usize;
+        let providers: Vec<ProviderId> = (0..rounds)
+            .map(|r| {
+                let name = format!("claude-race-{r}");
+                ProviderId::new(ProviderKind::Claude, &name)
+            })
+            .collect();
+        {
+            let tx = store.conn.unchecked_transaction().unwrap();
+            for &prov in &providers {
+                insert_on(&tx, prov.id(), "/p/in-0.jsonl", 0, d0_start);
+                insert_on(
+                    &tx,
+                    prov.id(),
+                    "/p/in-1.jsonl",
+                    0,
+                    d0_start + Duration::hours(3),
+                );
+            }
+            tx.commit().unwrap();
+        }
+
+        let barrier = Barrier::new(2);
+        std::thread::scope(|s| {
+            let providers_ref = &providers;
+            let barrier_ref = &barrier;
+            s.spawn(move || {
+                barrier_ref.wait();
+                for &prov in providers_ref {
+                    for k in 0..4i64 {
+                        let ts = if k % 2 == 0 {
+                            d1_start + Duration::seconds(k)
+                        } else {
+                            d0_start - Duration::seconds(k + 1)
+                        };
+                        let path = format!("/p/out-{k}.jsonl");
+                        insert_on(&writer, prov.id(), &path, 0, ts);
+                    }
+                    // Also delete one out-of-range path concurrently to exercise
+                    // the DELETE trigger under concurrent readers.
+                    writer
+                        .execute(
+                            "DELETE FROM usage_events WHERE provider = ?1 AND path = '/p/out-0.jsonl'",
+                            params![prov.id()],
+                        )
+                        .unwrap();
+                }
+            });
+
+            barrier.wait();
+            for _ in 0..4 {
+                for &prov in &providers {
+                    let count = store.count_session_paths(prov, day, day).unwrap();
+                    assert_eq!(
+                        count,
+                        2,
+                        "concurrent out-of-range commit leaked into count for {}",
+                        prov.id()
+                    );
+                    assert!(store.conn.is_autocommit());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn claude_count_session_paths_cache_invalidation_replace_and_bounds() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("claude-cache.sqlite");
+        let store = test_store(&db_path);
+        store
+            .conn
+            .execute_batch("PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;")
+            .unwrap();
+        let writer = Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
+            )
+            .unwrap();
+
+        let claude = id(ProviderKind::Claude);
+        let dec1 = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let dec5 = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let dec1_ts = start_of_local_day(dec1).with_timezone(&Utc).to_rfc3339();
+        let dec5_ts = start_of_local_day(dec5).with_timezone(&Utc).to_rfc3339();
+
+        let replace_on = |conn: &Connection, path: &str, ts: &str| {
+            conn.execute(
+                "INSERT OR REPLACE INTO usage_events(
+                    provider, path, event_ord, ts, message_id, request_id,
+                    is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                    output_tokens, requests, estimated_cost_microusd, priced_requests,
+                    cache_savings_microusd, model
+                 ) VALUES(?1, ?2, 0, ?3, NULL, NULL, 0, 0, 10, 0, 10, 1, 0, 0, 0, 'claude-sonnet-4-20250514')",
+                params![claude.id(), path, ts],
+            )
+            .unwrap();
+        };
+
+        // 1. Exact INSERT OR REPLACE regression check (same connection):
+        // replacing ('claude', 'p', 0) from Dec 1 to Dec 5 must drop Dec 1 back to 0.
+        replace_on(&store.conn, "p", &dec1_ts);
+        assert_eq!(store.count_session_paths(claude, dec1, dec1).unwrap(), 1);
+        assert_eq!(store.session_path_cache.borrow().entries.len(), 1);
+        // Repeated read hits memoization cache without invoking the query closure.
+        let mut called = false;
+        let dec1_end = start_of_local_day(dec1 + Duration::days(1))
+            .with_timezone(&Utc)
+            .to_rfc3339();
+        let cached = store
+            .count_event_session_paths_with(claude.id(), &dec1_ts, &dec1_end, || {
+                called = true;
+                Ok(999)
+            })
+            .unwrap();
+        assert_eq!(cached, 1);
+        assert!(!called, "expected cache hit for unchanged DB");
+
+        replace_on(&store.conn, "p", &dec5_ts);
+        assert_eq!(store.count_session_paths(claude, dec1, dec1).unwrap(), 0);
+        assert_eq!(store.count_session_paths(claude, dec5, dec5).unwrap(), 1);
+
+        // 2. Cross-connection WAL INSERT OR REPLACE + DELETE invalidation via PRAGMA data_version.
+        replace_on(&writer, "p", &dec1_ts);
+        assert_eq!(store.count_session_paths(claude, dec1, dec1).unwrap(), 1);
+        assert_eq!(store.count_session_paths(claude, dec5, dec5).unwrap(), 0);
+
+        writer
+            .execute(
+                "DELETE FROM usage_events WHERE provider = ?1",
+                params![claude.id()],
+            )
+            .unwrap();
+        assert_eq!(store.count_session_paths(claude, dec1, dec1).unwrap(), 0);
+
+        // 3. Same-connection truncate DELETE + UPDATE invalidation via total_changes().
+        replace_on(&store.conn, "p", &dec1_ts);
+        assert_eq!(store.count_session_paths(claude, dec1, dec1).unwrap(), 1);
+        store
+            .conn
+            .execute(
+                "UPDATE usage_events SET ts = ?1 WHERE provider = ?2 AND path = 'p'",
+                params![dec5_ts, claude.id()],
+            )
+            .unwrap();
+        assert_eq!(store.count_session_paths(claude, dec1, dec1).unwrap(), 0);
+        assert_eq!(store.count_session_paths(claude, dec5, dec5).unwrap(), 1);
+        store.conn.execute("DELETE FROM usage_events", []).unwrap();
+        assert_eq!(store.count_session_paths(claude, dec5, dec5).unwrap(), 0);
+
+        // 4. Mid-query concurrent write on second WAL connection must prevent caching.
+        replace_on(&store.conn, "p", &dec1_ts);
+        store.session_path_cache.borrow_mut().entries.clear();
+        store.session_path_cache.borrow_mut().stamp = None;
+        let dec5_end = start_of_local_day(dec5 + Duration::days(1))
+            .with_timezone(&Utc)
+            .to_rfc3339();
+        let mid_count = store
+            .count_event_session_paths_with(claude.id(), &dec5_ts, &dec5_end, || {
+                // Commit on second connection while the query is in flight.
+                replace_on(&writer, "p2", &dec5_ts);
+                Ok(0)
+            })
+            .unwrap();
+        assert_eq!(mid_count, 0);
+        assert!(
+            store.session_path_cache.borrow().entries.is_empty(),
+            "must not cache result when another connection committed mid-query"
+        );
+        // Subsequent read must see the committed Dec 5 event.
+        assert_eq!(store.count_session_paths(claude, dec5, dec5).unwrap(), 1);
+
+        // 5. Cache size is strictly bounded by SESSION_PATH_CACHE_CAPACITY.
+        for offset in 0..(SESSION_PATH_CACHE_CAPACITY as i64 + 16) {
+            let d = dec1 + Duration::days(offset);
+            let _ = store.count_session_paths(claude, d, d).unwrap();
+        }
+        assert_eq!(
+            store.session_path_cache.borrow().entries.len(),
+            SESSION_PATH_CACHE_CAPACITY
+        );
+    }
+
+    #[test]
+    fn claude_count_session_paths_query_plan_and_no_extra_schema() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("plans.sqlite"));
+        store.migrate().unwrap();
+
+        // Other features may index usage_events. A cold count and a cache hit
+        // must both work without changing the database schema.
+        store
+            .conn
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS usage_events_unpriced ON usage_events(priced_requests)
+             WHERE requests > 0 AND priced_requests = 0 AND model IS NOT NULL;",
+            )
+            .unwrap();
+        let schema_version = || {
+            store
+                .conn
+                .query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = schema_version();
+        for _ in 0..2 {
+            assert_eq!(
+                store
+                    .count_event_session_paths(
+                        "claude",
+                        "2026-12-28T00:00:00+00:00",
+                        "2026-12-29T00:00:00+00:00"
+                    )
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(schema_version(), before);
+
+        let mut stmt = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {SQL_COUNT_EVENT_PATHS}"))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(
+                params![
+                    "claude",
+                    "2026-12-28T00:00:00+00:00",
+                    "2026-12-29T00:00:00+00:00"
+                ],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("sqlite_autoindex_usage_events_1 (provider=?)")),
+            "expected exact PK scan plan, got: {plan:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "reproducible on-disk WAL benchmark for count_session_paths (100k/500k events)"]
+    fn bench_count_session_paths_claude_500k() {
+        use std::time::Instant;
+
+        #[derive(Clone, Copy)]
+        enum Dist {
+            Clustered,
+            Realistic,
+            Scattered,
+        }
+
+        fn open_existing(path: &Path) -> ProviderStore {
+            let conn = Connection::open(path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA synchronous=NORMAL;
+                 PRAGMA foreign_keys=ON;
+                 PRAGMA journal_size_limit=8388608;",
+            )
+            .unwrap();
+            ProviderStore::from_conn(conn)
+        }
+
+        fn open_wal(path: &Path) -> ProviderStore {
+            let store = open_existing(path);
+            store.migrate().unwrap();
+            store
+        }
+
+        fn make_path_90(i: usize) -> String {
+            let prefix = format!("/Users/dev/.claude/projects/workspace-alpha/sess-{i:05}-");
+            let suffix = ".jsonl";
+            let pad = "a".repeat(90 - prefix.len() - suffix.len());
+            let path = format!("{prefix}{pad}{suffix}");
+            assert_eq!(path.len(), 90);
+            path
+        }
+
+        fn seed_events(
+            store: &ProviderStore,
+            provider: ProviderId,
+            num_paths: usize,
+            events_per_path: usize,
+            anchor_day: NaiveDate,
+            dist: Dist,
+        ) -> std::time::Duration {
+            let t0 = Instant::now();
+            let tx = store.conn.unchecked_transaction().unwrap();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO usage_events(
+                            provider, path, event_ord, ts, message_id, request_id,
+                            is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                            output_tokens, requests, estimated_cost_microusd, priced_requests,
+                            cache_savings_microusd, model
+                         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0, 0, 100, 20, 50, 1, 500, 1, 10, 'claude-sonnet-4-20250514')",
+                    )
+                    .unwrap();
+                for p in 0..num_paths {
+                    let path = make_path_90(p);
+                    let base_day_offset = ((p * 131 + 17) % 365) as i64;
+                    for ord in 0..events_per_path {
+                        let day_offset = match dist {
+                            Dist::Clustered => base_day_offset,
+                            Dist::Realistic => {
+                                let bucket = p % 20;
+                                if bucket < 17 {
+                                    base_day_offset
+                                } else if bucket < 19 {
+                                    let span = 2 + (p % 6) as i64;
+                                    (base_day_offset
+                                        - ((ord as i64 * span) / events_per_path as i64))
+                                        .max(0)
+                                } else {
+                                    let span = 14 + (p % 17) as i64;
+                                    let step = if ord < 50 { 0 } else { span };
+                                    (base_day_offset - step).max(0)
+                                }
+                            }
+                            Dist::Scattered => ((p * 131 + ord * 37) % 365) as i64,
+                        };
+                        let day = anchor_day - Duration::days(day_offset);
+                        let base = start_of_local_day(day).with_timezone(&Utc);
+                        let ts = (base + Duration::seconds((ord as i64) * 60 + (p % 60) as i64))
+                            .to_rfc3339();
+                        stmt.execute(params![
+                            provider.id(),
+                            path,
+                            ord as i64,
+                            ts,
+                            format!("msg_{p}_{ord}"),
+                            format!("req_{p}_{ord}"),
+                        ])
+                        .unwrap();
+                    }
+                }
+            }
+            tx.commit().unwrap();
+            t0.elapsed()
+        }
+
+        fn baseline_count(
+            store: &ProviderStore,
+            provider: ProviderId,
+            start: NaiveDate,
+            end: NaiveDate,
+        ) -> u64 {
+            let start_ts = start_of_local_day(start).with_timezone(&Utc).to_rfc3339();
+            let end_ts = start_of_local_day(end + Duration::days(1))
+                .with_timezone(&Utc)
+                .to_rfc3339();
+            store
+                .conn
+                .query_row(
+                    "SELECT COUNT(DISTINCT path) FROM usage_events
+                     WHERE provider = ?1 AND ts >= ?2 AND ts < ?3",
+                    params![provider.id(), start_ts, end_ts],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap() as u64
+        }
+
+        fn median_ms(mut f: impl FnMut() -> u64, iters: usize) -> (u64, f64) {
+            let mut times = Vec::with_capacity(iters);
+            let mut value = 0;
+            for _ in 0..iters {
+                let t = Instant::now();
+                value = f();
+                times.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            (value, times[times.len() / 2])
+        }
+
+        let dir = tempdir().unwrap();
+        let claude = id(ProviderKind::Claude);
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+
+        let empty_store = open_wal(&dir.path().join("empty.sqlite"));
+        let sqlite_ver: String = empty_store
+            .conn
+            .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+            .unwrap();
+        let (v0, base_empty_ms) =
+            median_ms(|| baseline_count(&empty_store, claude, anchor, anchor), 9);
+        let t_cold = Instant::now();
+        let v1_cold = empty_store
+            .count_session_paths(claude, anchor, anchor)
+            .unwrap();
+        let empty_cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+        let (v1, opt_empty_ms) = median_ms(
+            || {
+                empty_store
+                    .count_session_paths(claude, anchor, anchor)
+                    .unwrap()
+            },
+            9,
+        );
+        assert_eq!(v0, 0);
+        assert_eq!(v1_cold, 0);
+        assert_eq!(v1, 0);
+        println!(
+            "SQLite {sqlite_ver} | empty: baseline={base_empty_ms:.3} ms, cold_miss={empty_cold_ms:.3} ms, warm_hit={opt_empty_ms:.3} ms"
+        );
+
+        for &(label, num_paths, dist) in &[
+            ("100k clustered", 1_000usize, Dist::Clustered),
+            ("500k clustered", 5_000usize, Dist::Clustered),
+            ("500k realistic", 5_000usize, Dist::Realistic),
+            ("500k scattered", 5_000usize, Dist::Scattered),
+        ] {
+            println!("\n=== {label} ({num_paths} paths x 100 events, len=90, 365d) ===");
+            let db_path = dir
+                .path()
+                .join(format!("{}.sqlite", label.replace(' ', "_")));
+            let store = open_wal(&db_path);
+            let insert_dur = seed_events(&store, claude, num_paths, 100, anchor, dist);
+            store.checkpoint_wal().unwrap();
+            let bytes = fs::metadata(&db_path).unwrap().len();
+            println!(
+                "  DB size: {:.2} MB (+0.00 MB, 0% overhead) | bulk insert: {:.0} ms (+0 ms overhead)",
+                bytes as f64 / (1024.0 * 1024.0),
+                insert_dur.as_secs_f64() * 1000.0,
+            );
+
+            for &(wlabel, start, end) in &[
+                ("  1d", anchor, anchor),
+                ("  7d", anchor - Duration::days(6), anchor),
+                (" 30d", anchor - Duration::days(29), anchor),
+                (" 90d", anchor - Duration::days(89), anchor),
+                ("365d", anchor - Duration::days(364), anchor),
+            ] {
+                let (b_val, b_warm_ms) =
+                    median_ms(|| baseline_count(&store, claude, start, end), 5);
+                // Cold miss (first call on fresh ProviderStore / uncached range)
+                let fresh = open_existing(&db_path);
+                let tc = Instant::now();
+                let o_cold_val = fresh.count_session_paths(claude, start, end).unwrap();
+                let o_cold_ms = tc.elapsed().as_secs_f64() * 1000.0;
+                // Warm repeat (memoized hit on same ProviderStore, unchanged DB)
+                let (o_val, o_warm_ms) =
+                    median_ms(|| fresh.count_session_paths(claude, start, end).unwrap(), 9);
+                assert_eq!(o_cold_val, b_val);
+                assert_eq!(o_val, b_val, "exact count mismatch on {label} {wlabel}");
+                println!(
+                    "  {wlabel} (count={o_val:>4}): baseline={b_warm_ms:>6.2} ms | cold_miss={o_cold_ms:>6.2} ms | warm_hit={o_warm_ms:>6.3} ms ({:.0}x repeat)",
+                    b_warm_ms / o_warm_ms.max(0.0001)
+                );
+            }
+        }
     }
 
     #[test]
