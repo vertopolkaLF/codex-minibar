@@ -392,6 +392,7 @@ pub(crate) struct PopupRoot {
     pub(super) charts: HashMap<String, super::activity::ChartState>,
     pub(super) history_zoom: super::history::HistoryZoom,
     pub(super) history_series: HashMap<(ProviderId, PopupSurface), String>,
+    pub(super) history_plots: super::history::HistoryPlotCache,
     pub(super) tip: Option<TipRequest>,
     language: crate::i18n::Language,
     pub(super) pages: HashMap<PopupView, PageMetrics>,
@@ -564,6 +565,7 @@ impl PopupRoot {
             charts: HashMap::new(),
             history_zoom: Default::default(),
             history_series: HashMap::new(),
+            history_plots: Default::default(),
             tip: None,
             language: crate::i18n::current_language(),
             pages: HashMap::new(),
@@ -623,6 +625,7 @@ impl PopupRoot {
         self.history_zoom.retain(same_account);
         self.history_series
             .retain(|(provider, _), _| same_account(*provider));
+        self.history_plots.retain(same_account);
         if self
             .reset_confirm
             .as_ref()
@@ -1286,6 +1289,7 @@ impl PopupRoot {
         self.host.offset = 0.0;
         self.keys.on_hidden();
         self.history_zoom.end_drag();
+        self.history_plots.clear();
         self.reset_confirm = None;
         self.reset_status.clear();
         self.kit.menus.close_silently();
