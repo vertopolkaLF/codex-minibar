@@ -733,13 +733,17 @@ impl ProviderStore {
             tx.execute("DELETE FROM codex_event_links WHERE source=?1", [source_id])?;
         }
 
-        {
-            let mut query = tx.prepare("SELECT source,offset FROM codex_legacy_cursors")?;
-            let cursors = query
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
-                })?
-                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        if !events.is_empty() {
+            let cursors = if events.iter().any(|e| e.timestamp <= state.initialized_at) {
+                let mut query = tx.prepare("SELECT source,offset FROM codex_legacy_cursors")?;
+                query
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<BTreeMap<_, _>>>()?
+            } else {
+                BTreeMap::new()
+            };
             let mut insert = tx.prepare("INSERT INTO codex_events(
                     account,session,ts,sig,date,model,input_tokens,cached_input_tokens,
                     output_tokens,requests,estimated_cost_microusd,priced_requests,cache_savings_microusd,covered)
@@ -2345,6 +2349,141 @@ mod tests {
         assert_eq!(
             decode_auth(br#"{"tokens":{"account_id":"  account-a  ","id_token":"malformed"},"future":true}"#, stamp),
             Observation::Account(Identity { id: "account-a".into(), stamp: 100_000_000_000, session: None })
+        );
+    }
+
+    #[test]
+    fn empty_rebuild_cleans_obsolete_events_and_advances_state_without_cursors() {
+        let db = store();
+        let s = state();
+        let obs = s.observed.clone();
+        let mut a = event(115, 10);
+        a.source = "sessions/day/a.jsonl".into();
+        let mut archived = event(116, 20);
+        archived.source = "archived_sessions/day/b.jsonl".into();
+        archived.session = "archived-session".into();
+        let mut keep = event(117, 30);
+        keep.source = "sessions/day/keep.jsonl".into();
+        keep.session = "keep-session".into();
+        db.save_account_events(&[a, archived, keep], &s, &obs, &obs, at(120))
+            .unwrap();
+        let s = db.codex_attribution().unwrap().unwrap();
+        // Proves empty replay skips preparing/reading codex_legacy_cursors.
+        db.conn
+            .execute_batch("DROP TABLE codex_legacy_cursors;")
+            .unwrap();
+        let next = identity_for("next", 2);
+        db.save_account_scan(
+            &[],
+            &["sessions/day/a.jsonl".into(), "sessions/day/b.jsonl".into()],
+            &s,
+            &obs,
+            &next,
+            at(130),
+        )
+        .unwrap();
+        let rows = db
+            .account_daily_for("new", at(0).date_naive(), at(200).date_naive())
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2.input_tokens, 30);
+        assert_eq!(
+            db.conn
+                .query_row("SELECT COUNT(*) FROM codex_events", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let updated = db.codex_attribution().unwrap().unwrap();
+        assert_eq!(updated.observed, next);
+        assert_eq!(updated.observed_at, at(130));
+        assert!(updated.ready);
+    }
+
+    #[test]
+    fn modern_scan_skips_legacy_cursors_and_preserves_ownership() {
+        let db = store();
+        let s = state();
+        let obs = s.observed.clone();
+        // Proves modern-only scans (all ts > initialized_at) skip codex_legacy_cursors.
+        db.conn
+            .execute_batch("DROP TABLE codex_legacy_cursors;")
+            .unwrap();
+        let mut modern = event(115, 12);
+        modern.source = "sessions/day/modern.jsonl".into();
+        modern.offset = 50;
+        db.save_account_scan(&[modern], &[], &s, &obs, &obs, at(120))
+            .unwrap();
+        let rows = db
+            .account_daily_for("new", at(0).date_naive(), at(200).date_naive())
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2.input_tokens, 12);
+        assert!(
+            !db.conn
+                .query_row("SELECT covered FROM codex_events", [], |r| r
+                    .get::<_, bool>(0))
+                .unwrap()
+        );
+        let updated = db.codex_attribution().unwrap().unwrap();
+        assert_eq!(updated.observed_at, at(120));
+        assert_eq!(updated.spans.len(), 1);
+    }
+
+    #[test]
+    fn mixed_scan_applies_legacy_coverage_aliases_and_modern_ownership() {
+        let db = store();
+        let s = state();
+        let obs = s.observed.clone();
+        db.conn
+            .execute_batch(
+                "INSERT INTO codex_legacy_cursors VALUES
+                    ('sessions/day/direct.jsonl', 200),
+                    ('sessions/day/moved.jsonl', 200);",
+            )
+            .unwrap();
+        let mut hist_covered = event(90, 100);
+        hist_covered.source = "sessions/day/direct.jsonl".into();
+        hist_covered.offset = 200;
+        let mut hist_alias_boundary = event(100, 40);
+        hist_alias_boundary.source = "archived_sessions/day/moved.jsonl".into();
+        hist_alias_boundary.session = "moved-session".into();
+        hist_alias_boundary.offset = 200;
+        let mut hist_tail = event(95, 15);
+        hist_tail.source = "sessions/day/direct.jsonl".into();
+        hist_tail.offset = 250;
+        let mut modern = event(115, 7);
+        modern.source = "sessions/day/direct.jsonl".into();
+        modern.offset = 100;
+        db.save_account_scan(
+            &[hist_covered, hist_alias_boundary, hist_tail, modern],
+            &[],
+            &s,
+            &obs,
+            &obs,
+            at(120),
+        )
+        .unwrap();
+        assert_eq!(
+            db.conn
+                .query_row("SELECT SUM(covered) FROM codex_events", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.account_daily_for("old", at(0).date_naive(), at(200).date_naive())
+                .unwrap()[0]
+                .2
+                .input_tokens,
+            15
+        );
+        assert_eq!(
+            db.account_daily_for("new", at(0).date_naive(), at(200).date_naive())
+                .unwrap()[0]
+                .2
+                .input_tokens,
+            7
         );
     }
 
