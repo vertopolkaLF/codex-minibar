@@ -9,7 +9,7 @@ use std::{
         mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Local, Utc};
@@ -287,6 +287,70 @@ fn take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
     slot.lock().ok().and_then(|mut slot| slot.take())
 }
 
+/// Cap on already-queued worker events drained before one `flush()` and
+/// returning to `tick()` for UI/settings responsiveness.
+const MAX_EVENT_BATCH: usize = 64;
+/// Hard wall-clock budget for draining one burst of worker events so a
+/// continuous stream never starves `tick()` (tray/hotkey/settings/exit)
+/// within a 16 ms active UI frame.
+const MAX_EVENT_BATCH_DURATION: Duration = Duration::from_millis(4);
+
+/// Events that represent distinct control or status transitions whose visible
+/// state (popup-level error, activation status text, or external feed status)
+/// should publish immediately rather than being coalesced with subsequent
+/// events in the same batch.
+fn ends_event_batch(event: &AppEvent) -> bool {
+    matches!(
+        event,
+        AppEvent::UsageClearFinished(_, _)
+            | AppEvent::ForcedResetsUpdated(_)
+            | AppEvent::ProviderStatusUpdated(_)
+            | AppEvent::Provider(ProviderEvent {
+                event: WorkerEvent::ActivationSucceeded(_) | WorkerEvent::ActivationFailed(_, _),
+                ..
+            })
+    )
+}
+
+fn undiscovered_provider_bricks(
+    visibility: &crate::settings::PopupVisibility,
+    provider: ProviderKind,
+    limits: &RateLimits,
+) -> Vec<String> {
+    crate::providers::registry::discovered_additional_brick_labels(provider, limits)
+        .into_iter()
+        .map(|(brick_id, _)| brick_id)
+        .filter(|brick_id| !visibility.bricks.contains_key(brick_id))
+        .collect()
+}
+
+fn has_undiscovered_bricks(
+    visibility: &crate::settings::PopupVisibility,
+    limits: &ProviderLimits,
+) -> bool {
+    limits.iter().any(|(provider, snapshot)| {
+        crate::providers::registry::discovered_additional_brick_labels(provider.kind(), snapshot)
+            .into_iter()
+            .any(|(brick_id, _)| !visibility.bricks.contains_key(&brick_id))
+    })
+}
+
+fn apply_discovered_bricks(
+    visibility: &mut crate::settings::PopupVisibility,
+    pending_bricks: &[String],
+    limits: &ProviderLimits,
+) -> bool {
+    let mut changed = false;
+    for brick_id in pending_bricks {
+        if !visibility.bricks.contains_key(brick_id) {
+            visibility.set_brick(brick_id.clone(), true, true);
+            changed = true;
+        }
+    }
+    changed |= visibility.absorb_discovered_bricks(limits);
+    changed
+}
+
 /// What one flush repaints for the snapshots that changed.
 #[derive(Debug, PartialEq, Eq)]
 struct FanOut {
@@ -328,6 +392,12 @@ struct Bridge {
     /// The last wait delivered an event, so the next one does not wait.
     made_progress: bool,
     settings_rx: Option<Receiver<Settings>>,
+    /// A settings commit observed while draining a worker burst, staged for
+    /// `drain_settings()` in the immediately following `tick()`.
+    pending_settings: Option<Settings>,
+    /// Newly discovered additional-limit brick ids staged during a worker
+    /// event batch and committed once in `sync_limits()` during `flush()`.
+    pending_discovered_bricks: Vec<String>,
     usage_actions_rx: Option<Receiver<UsageAction>>,
     streamdeck_rx: Receiver<crate::surfaces::streamdeck::Command>,
     auto_reset: AutoReset,
@@ -366,6 +436,8 @@ impl Bridge {
             events: state.take_worker_events(),
             made_progress: false,
             settings_rx: take(&state.settings_rx),
+            pending_settings: None,
+            pending_discovered_bricks: Vec::new(),
             usage_actions_rx: take(&state.usage_actions_rx),
             auto_reset: AutoReset::new(),
             limit_notifications: HashMap::new(),
@@ -397,8 +469,7 @@ impl Bridge {
                 self.exit();
             }
             self.flush();
-            if let Some(event) = self.next_event() {
-                self.handle_event(event);
+            if self.drain_worker_events() > 0 {
                 self.flush();
             }
         }
@@ -478,6 +549,74 @@ impl Bridge {
         }
     }
 
+    /// Waits (if appropriate) for the next worker event, then drains a bounded
+    /// batch of already-available events without waiting so one `flush()`
+    /// repaints the whole burst.
+    fn drain_worker_events(&mut self) -> usize {
+        let Some(first) = self.next_event() else {
+            return 0;
+        };
+        self.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION)
+    }
+
+    fn try_next_event(&mut self) -> Option<AppEvent> {
+        let events = self.events.as_ref()?;
+        match events.try_recv() {
+            Ok(event) => Some(event),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.events = None;
+                None
+            }
+        }
+    }
+
+    /// Processes `first` and up to `max_events - 1` additional already-queued
+    /// events within `max_duration` in strict FIFO order. Stops early on a
+    /// pending settings commit or a batch-ending control/status event.
+    fn drain_event_batch(
+        &mut self,
+        first: AppEvent,
+        max_events: usize,
+        max_duration: Duration,
+    ) -> usize {
+        let started_at = Instant::now();
+        let mut stop = ends_event_batch(&first);
+        self.handle_event(first);
+        let mut handled = 1;
+        while !stop && handled < max_events && started_at.elapsed() < max_duration {
+            if self.has_pending_settings() {
+                break;
+            }
+            let Some(next) = self.try_next_event() else {
+                break;
+            };
+            stop = ends_event_batch(&next);
+            self.handle_event(next);
+            handled += 1;
+        }
+        handled
+    }
+
+    /// Checks whether a settings commit arrived while draining a worker burst,
+    /// staging it for `drain_settings()` in the immediately following `tick()`.
+    fn has_pending_settings(&mut self) -> bool {
+        if self.pending_settings.is_some() {
+            return true;
+        }
+        match self.settings_rx.as_ref().map(Receiver::try_recv) {
+            Some(Ok(settings)) => {
+                self.pending_settings = Some(settings);
+                true
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.settings_rx = None;
+                false
+            }
+            Some(Err(TryRecvError::Empty)) | None => false,
+        }
+    }
+
     /// Repaints every surface from the shared snapshots that changed, then
     /// publishes the popup state if anything did.
     fn flush(&mut self) {
@@ -497,15 +636,9 @@ impl Bridge {
         let limits = self.state.current_limits().for_display();
         self.sync_tray(&limits);
         crate::ui::settings_window::publish_limits(&limits);
-        if self
-            .ui
-            .settings
-            .popup_visibility
-            .clone()
-            .absorb_discovered_bricks(&limits)
-        {
+        if let Some(pending_bricks) = self.take_bricks_to_absorb(&limits) {
             self.ui.edit_settings(|settings| {
-                settings.popup_visibility.absorb_discovered_bricks(&limits);
+                apply_discovered_bricks(&mut settings.popup_visibility, &pending_bricks, &limits);
             });
         }
         crate::surfaces::taskbar::publish_display_limits(limits);
@@ -535,6 +668,9 @@ impl Bridge {
     }
 
     fn drain_settings(&mut self) {
+        if let Some(settings) = self.pending_settings.take() {
+            self.apply_settings(settings);
+        }
         while let Some(settings) = self
             .settings_rx
             .as_ref()
@@ -1125,6 +1261,7 @@ impl Bridge {
         self.ui.clear_provider_error(provider);
         let limits = self.state.current_provider_limits(provider);
         let limits = &limits;
+        self.record_discovered_bricks(provider, limits);
         if !self.importing_quota.contains(&provider)
             && let Some(instance) = self.ui.settings.instance(provider)
             && crate::quota::history::backfill::start(
@@ -1192,6 +1329,36 @@ impl Bridge {
         if provider == ProviderId::primary(ProviderKind::Codex) {
             self.ui.last_activation = format_last_activation(limits, self.state.last_activation_at);
         }
+    }
+
+    fn record_discovered_bricks(&mut self, provider: ProviderId, limits: &RateLimits) {
+        for brick_id in undiscovered_provider_bricks(
+            &self.ui.settings.popup_visibility,
+            provider.kind(),
+            limits,
+        ) {
+            if !self.pending_discovered_bricks.contains(&brick_id) {
+                self.pending_discovered_bricks.push(brick_id);
+            }
+        }
+    }
+
+    /// Returns staged bricks to persist when `ui.settings` is current and
+    /// either staged bricks or `limits` contain entries missing from
+    /// `popup_visibility`. Defers while a newer `Settings` commit is waiting so
+    /// we never write a patch against a stale snapshot and overwrite a user's
+    /// manual visibility choice; `apply_settings` marks `Changes::LIMITS` so
+    /// the next flush absorbs them against the fresh snapshot.
+    fn take_bricks_to_absorb(&mut self, limits: &ProviderLimits) -> Option<Vec<String>> {
+        if self.has_pending_settings() {
+            return None;
+        }
+        let pending_bricks = std::mem::take(&mut self.pending_discovered_bricks);
+        let visibility = &self.ui.settings.popup_visibility;
+        let has_new_pending = pending_bricks
+            .iter()
+            .any(|brick_id| !visibility.bricks.contains_key(brick_id));
+        (has_new_pending || has_undiscovered_bricks(visibility, limits)).then_some(pending_bricks)
     }
 }
 
@@ -1409,5 +1576,596 @@ mod tests {
             .unwrap();
         codex.credentials_revision += 1;
         assert_eq!(instances_needing_restart(&before, &after).len(), 2);
+    }
+
+    fn test_bridge(
+        settings: Settings,
+    ) -> (Arc<AppState>, Bridge, Sender<Settings>, Sender<AppEvent>) {
+        let (worker_events_tx, worker_events_rx) = std::sync::mpsc::channel();
+        let (usage_actions_tx, usage_actions_rx) = std::sync::mpsc::channel();
+        let (settings_tx, settings_rx) = std::sync::mpsc::channel();
+        let (_, streamdeck_rx) = std::sync::mpsc::channel();
+        let state = Arc::new(AppState {
+            settings: settings.clone(),
+            limits: Mutex::new(ProviderLimits::default()),
+            forced_resets: Mutex::new(Vec::new()),
+            provider_statuses: Mutex::new(Vec::new()),
+            changes: Default::default(),
+            commands: Mutex::new(HashMap::new()),
+            workers: Mutex::new(HashMap::new()),
+            worker_events_rx: Mutex::new(Some(worker_events_rx)),
+            worker_events_tx: worker_events_tx.clone(),
+            reset_feed_worker: Mutex::new(None),
+            provider_status_worker: Mutex::new(None),
+            activation_path: std::path::PathBuf::new(),
+            startup_provider_errors: Vec::new(),
+            last_activation_at: None,
+            settings_rx: Mutex::new(Some(settings_rx)),
+            usage_actions_rx: Mutex::new(Some(usage_actions_rx)),
+            usage_actions_tx,
+            updates: crate::update::UpdateController::new(),
+        });
+        let ui = UiState::initial(&state);
+        let bridge = Bridge {
+            streamdeck_rx,
+            tray: TrayManager::new(),
+            #[cfg(windows)]
+            hotkey: crate::app::hotkey::Registration::default(),
+            widgets: visible_widgets(&ui.settings),
+            update_phase: state.updates.snapshot(),
+            events: state.take_worker_events(),
+            made_progress: false,
+            settings_rx: take(&state.settings_rx),
+            pending_settings: None,
+            pending_discovered_bricks: Vec::new(),
+            usage_actions_rx: take(&state.usage_actions_rx),
+            auto_reset: AutoReset::new(),
+            limit_notifications: HashMap::new(),
+            notified_revisions: HashMap::new(),
+            pending_auto_activation_successes: HashSet::new(),
+            importing_quota: HashSet::new(),
+            forced_reset_notified_ids: HashSet::new(),
+            incident_notified_ids: HashSet::new(),
+            usage_clear_generation: 0,
+            pending_usage_clear: None,
+            currency_generation: crate::format::currency::generation(),
+            ui,
+            ui_changed: false,
+            state: Arc::clone(&state),
+        };
+        (state, bridge, settings_tx, worker_events_tx)
+    }
+
+    #[test]
+    fn worker_event_batch_coalesces_available_events_in_fifo_order() {
+        use crate::providers::worker::RequestKind;
+        use crate::usage::UsageStatistics;
+
+        let mut settings = Settings::default();
+        let codex = id(ProviderKind::Codex);
+        let claude = id(ProviderKind::Claude);
+        settings.set_enabled(codex, true);
+        settings.set_enabled(claude, true);
+        let (state, mut bridge, _settings_tx, tx) = test_bridge(settings);
+
+        let mut usage_v1 = UsageStatistics::default();
+        usage_v1.today.input_tokens = 1_000;
+        let mut usage_v2 = UsageStatistics::default();
+        usage_v2.today.input_tokens = 5_000;
+
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: codex,
+            revision: 0,
+            event: WorkerEvent::RequestStarted(RequestKind::Limits),
+        }))
+        .unwrap();
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: claude,
+            revision: 0,
+            event: WorkerEvent::PollFailed("timeout".into()),
+        }))
+        .unwrap();
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: claude,
+            revision: 0,
+            event: WorkerEvent::UsageUpdated(usage_v1),
+        }))
+        .unwrap();
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: claude,
+            revision: 0,
+            event: WorkerEvent::UsageUpdated(usage_v2.clone()),
+        }))
+        .unwrap();
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: codex,
+            revision: 0,
+            event: WorkerEvent::RequestFinished(RequestKind::Limits),
+        }))
+        .unwrap();
+
+        let first = bridge.try_next_event().unwrap();
+        let handled = bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION);
+        assert_eq!(handled, 5);
+        assert!(bridge.try_next_event().is_none());
+
+        // Strict FIFO: later UsageUpdated wins, RequestStarted+Finished balanced,
+        // Claude's error preserved, and a single FanOut flushes the whole batch.
+        assert_eq!(
+            state
+                .current_provider_limits(claude)
+                .usage
+                .today
+                .input_tokens,
+            usage_v2.today.input_tokens
+        );
+        assert!(bridge.ui.active_requests.is_empty());
+        assert!(!bridge.ui.refreshing);
+        assert!(bridge.ui.provider_errors.contains_key(&claude));
+        assert_eq!(
+            FanOut::plan(state.take_changes(), &mut bridge.ui, bridge.ui_changed),
+            FanOut {
+                sync_limits: false,
+                publish: true,
+            }
+        );
+        assert_eq!(bridge.ui.usage_revision, 1);
+    }
+
+    #[test]
+    fn worker_event_batch_respects_count_cap_and_time_budget() {
+        use crate::providers::worker::RequestKind;
+
+        let mut settings = Settings::default();
+        let codex = id(ProviderKind::Codex);
+        settings.set_enabled(codex, true);
+        let (_state, mut bridge, _settings_tx, tx) = test_bridge(settings);
+
+        for _ in 0..10 {
+            tx.send(AppEvent::Provider(ProviderEvent {
+                provider: codex,
+                revision: 0,
+                event: WorkerEvent::RequestStarted(RequestKind::Limits),
+            }))
+            .unwrap();
+        }
+
+        // Count cap stops early so tick() can interleave under continuous load.
+        let first = bridge.try_next_event().unwrap();
+        assert_eq!(
+            bridge.drain_event_batch(first, 4, Duration::from_secs(1)),
+            4
+        );
+        assert_eq!(bridge.ui.active_requests.len(), 4);
+
+        // Zero duration budget processes the first event and immediately yields.
+        let second = bridge.try_next_event().unwrap();
+        assert_eq!(bridge.drain_event_batch(second, 64, Duration::ZERO), 1);
+        assert_eq!(bridge.ui.active_requests.len(), 5);
+
+        // Remaining 5 events drain cleanly on the next batch.
+        let third = bridge.try_next_event().unwrap();
+        assert_eq!(
+            bridge.drain_event_batch(third, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            5
+        );
+        assert_eq!(bridge.ui.active_requests.len(), 10);
+    }
+
+    #[test]
+    fn worker_event_batch_yields_immediately_when_settings_commit_arrives() {
+        use crate::providers::worker::RequestKind;
+
+        let mut settings = Settings::default();
+        let codex = id(ProviderKind::Codex);
+        let claude = id(ProviderKind::Claude);
+        settings.set_enabled(codex, true);
+        settings.set_enabled(claude, true);
+        let (_state, mut bridge, settings_tx, tx) = test_bridge(settings.clone());
+
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: codex,
+            revision: 0,
+            event: WorkerEvent::RequestStarted(RequestKind::Limits),
+        }))
+        .unwrap();
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: claude,
+            revision: 0,
+            event: WorkerEvent::PollFailed("stale error from disabled provider".into()),
+        }))
+        .unwrap();
+
+        // A settings commit disabling Claude is waiting on settings_rx.
+        let mut updated = settings;
+        updated.set_enabled(claude, false);
+        settings_tx.send(updated).unwrap();
+
+        // Batch stops right after the first event and stages pending_settings
+        // before touching Claude's queued event.
+        let first = bridge.try_next_event().unwrap();
+        assert_eq!(
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            1
+        );
+        assert!(bridge.pending_settings.is_some());
+        assert!(!bridge.ui.provider_errors.contains_key(&claude));
+
+        // Applying the staged settings disables Claude; the next batch then
+        // rejects Claude's stale queued event cleanly.
+        let staged = bridge.pending_settings.take().unwrap();
+        bridge.ui.set_settings(staged);
+        let next = bridge.try_next_event().unwrap();
+        assert_eq!(
+            bridge.drain_event_batch(next, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            1
+        );
+        assert!(!bridge.ui.provider_errors.contains_key(&claude));
+    }
+
+    #[test]
+    fn worker_event_batch_stops_at_semantic_barriers() {
+        use crate::providers::status::{ProviderStatus, ProviderStatusSnapshot};
+        use crate::providers::worker::RequestKind;
+        use crate::quota::reset_feed::ResetFeedSnapshot;
+
+        let mut settings = Settings::default();
+        let codex = id(ProviderKind::Codex);
+        settings.set_enabled(codex, true);
+        settings.notifications.provider_status_enabled = true;
+        settings.notifications.provider_status_notifications = false;
+        settings.notifications.forced_reset_feed_enabled = true;
+        settings.notifications.forced_reset_notifications = false;
+        settings.notifications.activation_failure = false;
+        let (state, mut bridge, _settings_tx, tx) = test_bridge(settings);
+
+        // 1. Two status updates must not overwrite each other before a flush.
+        let status_1 = ProviderStatusSnapshot {
+            statuses: vec![ProviderStatus {
+                kind: ProviderKind::Codex,
+                page_url: "",
+                incidents: Vec::new(),
+            }],
+            notified_ids: Vec::new(),
+        };
+        let status_2 = ProviderStatusSnapshot {
+            statuses: Vec::new(),
+            notified_ids: Vec::new(),
+        };
+        tx.send(AppEvent::ProviderStatusUpdated(status_1)).unwrap();
+        tx.send(AppEvent::ProviderStatusUpdated(status_2)).unwrap();
+        let first = bridge.try_next_event().unwrap();
+        assert_eq!(
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            1
+        );
+        assert_eq!(state.current_provider_statuses().len(), 1);
+        let second = bridge.try_next_event().unwrap();
+        assert_eq!(
+            bridge.drain_event_batch(second, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            1
+        );
+        assert!(state.current_provider_statuses().is_empty());
+
+        // 2. ForcedResetsUpdated ends the batch.
+        tx.send(AppEvent::ForcedResetsUpdated(ResetFeedSnapshot {
+            resets: Vec::new(),
+            notified_ids: Vec::new(),
+        }))
+        .unwrap();
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: codex,
+            revision: 0,
+            event: WorkerEvent::RequestStarted(RequestKind::Limits),
+        }))
+        .unwrap();
+        let first = bridge.try_next_event().unwrap();
+        assert_eq!(
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            1
+        );
+        assert!(bridge.ui.active_requests.is_empty());
+        let _ = bridge.try_next_event();
+
+        // 3. UsageClearFinished ends the batch so popup error flushes before any
+        // subsequent LimitsUpdated can clear `self.ui.error`.
+        let (reply_tx, mut reply_rx) = futures::channel::oneshot::channel();
+        bridge.pending_usage_clear = Some(PendingUsageClear {
+            generation: 7,
+            waiting_for: Vec::new(),
+            replies: vec![reply_tx],
+        });
+        tx.send(AppEvent::UsageClearFinished(7, Some("disk full".into())))
+            .unwrap();
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: codex,
+            revision: 0,
+            event: WorkerEvent::RequestStarted(RequestKind::Limits),
+        }))
+        .unwrap();
+        let first = bridge.try_next_event().unwrap();
+        assert_eq!(
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            1
+        );
+        assert!(bridge.ui.error.is_some());
+        assert_eq!(
+            reply_rx.try_recv().unwrap(),
+            Some(Err("disk full".to_string()))
+        );
+        let _ = bridge.try_next_event();
+
+        // 4. ActivationFailed ends the batch so failure text flushes before any
+        // subsequent Codex LimitsUpdated overwrites `last_activation`.
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: codex,
+            revision: 0,
+            event: WorkerEvent::ActivationFailed(ActivationPool::Primary, "boom".into()),
+        }))
+        .unwrap();
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: codex,
+            revision: 0,
+            event: WorkerEvent::RequestStarted(RequestKind::Limits),
+        }))
+        .unwrap();
+        let first = bridge.try_next_event().unwrap();
+        assert_eq!(
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            1
+        );
+        assert!(bridge.ui.last_activation.contains("boom"));
+        assert!(bridge.ui.active_requests.is_empty());
+    }
+
+    #[test]
+    fn worker_event_batch_handles_channel_disconnect_mid_burst() {
+        use crate::providers::worker::RequestKind;
+
+        let mut settings = Settings::default();
+        let codex = id(ProviderKind::Codex);
+        settings.set_enabled(codex, true);
+        let (state, mut bridge, _settings_tx, tx) = test_bridge(settings);
+
+        for _ in 0..3 {
+            tx.send(AppEvent::Provider(ProviderEvent {
+                provider: codex,
+                revision: 0,
+                event: WorkerEvent::RequestStarted(RequestKind::Limits),
+            }))
+            .unwrap();
+        }
+        drop(tx);
+        // State still holds a clone of worker_events_tx; replace events with a
+        // dedicated disconnected channel to exercise TryRecvError::Disconnected.
+        let (isolated_tx, isolated_rx) = std::sync::mpsc::channel();
+        for _ in 0..3 {
+            isolated_tx
+                .send(AppEvent::Provider(ProviderEvent {
+                    provider: codex,
+                    revision: 0,
+                    event: WorkerEvent::RequestStarted(RequestKind::Limits),
+                }))
+                .unwrap();
+        }
+        drop(isolated_tx);
+        bridge.events = Some(isolated_rx);
+        let _ = state;
+
+        let first = bridge.try_next_event().unwrap();
+        let handled = bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION);
+        assert_eq!(handled, 3);
+        assert!(bridge.events.is_none());
+        assert_eq!(bridge.ui.active_requests.len(), 3);
+    }
+
+    #[test]
+    fn undiscovered_provider_bricks_detects_only_missing_additional_limits() {
+        use crate::quota::limits::{AdditionalLimit, LimitWindow};
+        use crate::settings::PopupVisibility;
+
+        let mut visibility = PopupVisibility::build_defaults();
+        let codex = id(ProviderKind::Codex);
+        let mut limits = RateLimits::default();
+        limits.additional_limits.push(AdditionalLimit {
+            id: "custom-model-pool".into(),
+            title: "Custom Model Pool".into(),
+            window: LimitWindow::default(),
+        });
+
+        let missing = undiscovered_provider_bricks(&visibility, codex.kind(), &limits);
+        assert_eq!(missing.len(), 1);
+        let mut all_limits = ProviderLimits::default();
+        *all_limits.get_mut(codex) = limits.clone();
+        assert!(has_undiscovered_bricks(&visibility, &all_limits));
+
+        visibility.set_brick(missing[0].clone(), true, true);
+        assert!(undiscovered_provider_bricks(&visibility, codex.kind(), &limits).is_empty());
+        assert!(!has_undiscovered_bricks(&visibility, &all_limits));
+    }
+
+    #[test]
+    fn worker_event_batch_stops_on_activation_succeeded_before_subsequent_events() {
+        use crate::providers::worker::RequestKind;
+
+        let mut settings = Settings::default();
+        let codex = id(ProviderKind::Codex);
+        let claude = id(ProviderKind::Claude);
+        settings.set_enabled(codex, true);
+        settings.set_enabled(claude, true);
+        settings.notifications.activation_success = false;
+        let (_state, mut bridge, _settings_tx, tx) = test_bridge(settings.clone());
+
+        // Non-combined activation success must flush before a later event
+        // (e.g. Codex LimitsUpdated) can overwrite `ui.last_activation`.
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: claude,
+            revision: 0,
+            event: WorkerEvent::ActivationSucceeded(ActivationPool::Primary),
+        }))
+        .unwrap();
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: codex,
+            revision: 0,
+            event: WorkerEvent::RequestStarted(RequestKind::Limits),
+        }))
+        .unwrap();
+        let first = bridge.try_next_event().unwrap();
+        assert_eq!(
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            1
+        );
+        assert!(bridge.ui.last_activation.contains("Claude"));
+        assert!(bridge.ui.active_requests.is_empty());
+        let _ = bridge.try_next_event();
+
+        // Combined automatic activation drains ActivationStarted +
+        // ActivationSucceeded, stops at the barrier, and keeps
+        // pending_auto_activation_successes armed for the next batch's
+        // LimitsUpdated so the combined reset+activation toast still fires.
+        let mut auto_settings = settings;
+        auto_settings.instance_mut(codex).unwrap().auto_activation = true;
+        auto_settings.notifications.limits_changed = true;
+        auto_settings.notifications.activation_success = true;
+        bridge.ui.set_settings(auto_settings);
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: codex,
+            revision: 0,
+            event: WorkerEvent::ActivationStarted(ActivationPool::Primary),
+        }))
+        .unwrap();
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: codex,
+            revision: 0,
+            event: WorkerEvent::ActivationSucceeded(ActivationPool::Primary),
+        }))
+        .unwrap();
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: codex,
+            revision: 0,
+            event: WorkerEvent::RequestStarted(RequestKind::Limits),
+        }))
+        .unwrap();
+        let first = bridge.try_next_event().unwrap();
+        assert_eq!(
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            2
+        );
+        assert!(
+            bridge
+                .pending_auto_activation_successes
+                .contains(&(codex, ActivationPool::Primary))
+        );
+        assert!(bridge.ui.active_requests.is_empty());
+    }
+
+    #[test]
+    fn discovered_bricks_stage_in_fifo_order_and_preserve_mid_batch_manual_visibility() {
+        use crate::quota::limits::{AdditionalLimit, LimitWindow};
+        use crate::settings::PopupSurfaceVisibility;
+
+        let mut settings = Settings::default();
+        let codex = id(ProviderKind::Codex);
+        let claude = id(ProviderKind::Claude);
+        settings.set_enabled(codex, true);
+        settings.set_enabled(claude, true);
+        let (_state, mut bridge, settings_tx, _tx) = test_bridge(settings.clone());
+
+        let mut codex_v1 = RateLimits::default();
+        codex_v1.additional_limits.push(AdditionalLimit {
+            id: "pool-a".into(),
+            title: "Pool A".into(),
+            window: LimitWindow::default(),
+        });
+        let codex_v2 = RateLimits::default();
+        let mut claude_v1 = RateLimits::default();
+        claude_v1.additional_limits.push(AdditionalLimit {
+            id: "pool-b".into(),
+            title: "Pool B".into(),
+            window: LimitWindow::default(),
+        });
+
+        let brick_a = undiscovered_provider_bricks(
+            &bridge.ui.settings.popup_visibility,
+            codex.kind(),
+            &codex_v1,
+        )[0]
+        .clone();
+        let brick_b = undiscovered_provider_bricks(
+            &bridge.ui.settings.popup_visibility,
+            claude.kind(),
+            &claude_v1,
+        )[0]
+        .clone();
+
+        // Stage across multiple snapshots in one batch, including an overwrite
+        // that drops `pool-a` and a duplicate discovery.
+        bridge.record_discovered_bricks(codex, &codex_v1);
+        bridge.record_discovered_bricks(codex, &codex_v2);
+        bridge.record_discovered_bricks(claude, &claude_v1);
+        bridge.record_discovered_bricks(codex, &codex_v1);
+
+        // Mid-batch staging must not mutate `ui.settings` or queue settings writes.
+        assert!(
+            !bridge
+                .ui
+                .settings
+                .popup_visibility
+                .bricks
+                .contains_key(&brick_a)
+        );
+        assert!(
+            !bridge
+                .ui
+                .settings
+                .popup_visibility
+                .bricks
+                .contains_key(&brick_b)
+        );
+        assert_eq!(
+            bridge.pending_discovered_bricks,
+            vec![brick_a.clone(), brick_b.clone()]
+        );
+
+        // User hides `pool-a` in Settings while the batch is in flight.
+        let mut user_settings = settings;
+        user_settings
+            .popup_visibility
+            .set_brick(brick_a.clone(), false, false);
+        settings_tx.send(user_settings).unwrap();
+
+        let mut latest_limits = ProviderLimits::default();
+        *latest_limits.get_mut(codex) = codex_v2;
+        *latest_limits.get_mut(claude) = claude_v1;
+
+        // `take_bricks_to_absorb` defers while the user's commit is pending,
+        // leaving staged bricks intact instead of writing against stale settings.
+        assert!(bridge.take_bricks_to_absorb(&latest_limits).is_none());
+        assert_eq!(bridge.pending_discovered_bricks.len(), 2);
+
+        // After `drain_settings()` installs the user's commit, flushing the
+        // staged bricks keeps `pool-a` hidden while adding `pool-b`.
+        let staged_settings = bridge.pending_settings.take().unwrap();
+        bridge.ui.set_settings(staged_settings);
+        let pending = bridge.take_bricks_to_absorb(&latest_limits).unwrap();
+        let mut visibility = bridge.ui.settings.popup_visibility.clone();
+        assert!(apply_discovered_bricks(
+            &mut visibility,
+            &pending,
+            &latest_limits
+        ));
+        assert_eq!(
+            visibility.bricks.get(&brick_a),
+            Some(&PopupSurfaceVisibility::both(false))
+        );
+        assert_eq!(
+            visibility.bricks.get(&brick_b),
+            Some(&PopupSurfaceVisibility::both(true))
+        );
+        assert!(!apply_discovered_bricks(
+            &mut visibility,
+            &[],
+            &latest_limits
+        ));
     }
 }
