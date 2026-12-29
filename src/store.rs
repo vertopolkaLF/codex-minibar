@@ -3667,16 +3667,16 @@ mod tests {
     }
 
     fn bench_store(path: &Path) -> ProviderStore {
-        let conn = Connection::open(path).unwrap();
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
-             PRAGMA foreign_keys=ON;
-             PRAGMA journal_size_limit=8388608;",
-        )
-        .unwrap();
-        let store = ProviderStore { conn };
-        store.migrate().unwrap();
+        let store = test_store(path);
+        store
+            .conn
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA synchronous=NORMAL;
+                 PRAGMA foreign_keys=ON;
+                 PRAGMA journal_size_limit=8388608;",
+            )
+            .unwrap();
         store
     }
 
