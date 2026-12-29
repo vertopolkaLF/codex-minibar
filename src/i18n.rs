@@ -2,13 +2,14 @@
 //!
 //! Static messages are resolved lazily per language, so lookups return
 //! `&'static str` and labels can be borrowed freely.
-//! Parameterized messages are resolved from shared lazily parsed catalogs,
-//! never translated by matching rendered text (account names, paths and API
-//! data stay untouched).
-use fluent_bundle::{FluentArgs, FluentResource, concurrent::FluentBundle};
+//! Parameterized messages are resolved from thread-local lazily initialized
+//! bundles over shared lazily parsed resources, never translated by matching
+//! rendered text (account names, paths and API data stay untouched).
+use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::HashMap,
     sync::{
         OnceLock,
@@ -323,15 +324,17 @@ fn pseudo_localize(text: &str) -> std::borrow::Cow<'_, str> {
     result.into()
 }
 
-fn bundle_with_pseudo(
+fn pseudo_locale_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os(PSEUDO_LOCALE_ENV).is_some_and(|value| value == "1"))
+}
+
+fn bundle_with_pseudo<'a>(
     language: &str,
-    source: &str,
+    resource: &'a FluentResource,
     pseudo_locale: bool,
-) -> FluentBundle<FluentResource> {
-    let resource =
-        FluentResource::try_new(source.to_owned()).expect("valid embedded Fluent catalog");
-    let mut bundle =
-        FluentBundle::new_concurrent(vec![language.parse().expect("supported locale")]);
+) -> FluentBundle<&'a FluentResource> {
+    let mut bundle = FluentBundle::new(vec![language.parse().expect("supported locale")]);
     // Desktop labels do not need bidi isolation around numeric substitutions.
     bundle.set_use_isolating(false);
     if language == "en" && pseudo_locale {
@@ -343,18 +346,20 @@ fn bundle_with_pseudo(
     bundle
 }
 
-fn bundle(language: &str, source: &str) -> FluentBundle<FluentResource> {
-    let pseudo_locale =
-        language == "en" && std::env::var_os(PSEUDO_LOCALE_ENV).is_some_and(|value| value == "1");
-    bundle_with_pseudo(language, source, pseudo_locale)
+fn bundle<'a>(language: &str, resource: &'a FluentResource) -> FluentBundle<&'a FluentResource> {
+    bundle_with_pseudo(
+        language,
+        resource,
+        language == "en" && pseudo_locale_enabled(),
+    )
 }
 
-/// One lazily parsed bundle per [`LOCALES`] entry, in the same order.
-struct Catalogs {
+/// One lazily parsed [`FluentResource`] per [`LOCALES`] entry, shared across threads.
+struct Resources {
     sources: [&'static str; LOCALES.len()],
-    bundles: [OnceLock<FluentBundle<FluentResource>>; LOCALES.len()],
+    parsed: [OnceLock<FluentResource>; LOCALES.len()],
 }
-impl Catalogs {
+impl Resources {
     const fn new() -> Self {
         let mut sources = [""; LOCALES.len()];
         let mut index = 0;
@@ -368,24 +373,48 @@ impl Catalogs {
     const fn from_sources(sources: [&'static str; LOCALES.len()]) -> Self {
         Self {
             sources,
-            bundles: [const { OnceLock::new() }; LOCALES.len()],
+            parsed: [const { OnceLock::new() }; LOCALES.len()],
         }
     }
 
-    fn bundle(&self, index: usize) -> &FluentBundle<FluentResource> {
-        self.bundles[index].get_or_init(|| bundle(LOCALES[index].tag, self.sources[index]))
+    fn get(&self, index: usize) -> &FluentResource {
+        self.parsed[index].get_or_init(|| {
+            FluentResource::try_new(self.sources[index].to_owned())
+                .expect("valid embedded Fluent catalog")
+        })
+    }
+}
+
+static RESOURCES: Resources = Resources::new();
+
+/// One lazily initialized thread-local bundle per [`LOCALES`] entry, sharing
+/// parsed resources from [`Resources`] without lock contention during formatting.
+struct Catalogs<'a> {
+    resources: &'a Resources,
+    bundles: [OnceCell<FluentBundle<&'a FluentResource>>; LOCALES.len()],
+}
+impl<'a> Catalogs<'a> {
+    const fn new(resources: &'a Resources) -> Self {
+        Self {
+            resources,
+            bundles: [const { OnceCell::new() }; LOCALES.len()],
+        }
+    }
+
+    fn bundle(&self, index: usize) -> &FluentBundle<&'a FluentResource> {
+        self.bundles[index].get_or_init(|| bundle(LOCALES[index].tag, self.resources.get(index)))
     }
 
     #[cfg(test)]
-    fn for_language(&self, language: Language) -> &FluentBundle<FluentResource> {
+    fn for_language(&self, language: Language) -> &FluentBundle<&'a FluentResource> {
         self.bundle(locale_index(language.resolved()))
     }
 
-    fn resolve_in<'a>(
-        bundle: &'a FluentBundle<FluentResource>,
+    fn resolve_in<'b>(
+        bundle: &'b FluentBundle<&'a FluentResource>,
         key: &str,
         args: Option<&FluentArgs>,
-    ) -> Option<Cow<'a, str>> {
+    ) -> Option<Cow<'b, str>> {
         let message = bundle.get_message(key)?;
         let pattern = message.value()?;
         let mut errors = Vec::new();
@@ -409,13 +438,8 @@ impl Catalogs {
     }
 }
 
-static CATALOGS: Catalogs = Catalogs::new();
-
-fn leak_if_owned(value: Cow<'static, str>) -> &'static str {
-    match value {
-        Cow::Borrowed(text) => text,
-        Cow::Owned(text) => Box::leak(text.into_boxed_str()),
-    }
+thread_local! {
+    static CATALOGS: Catalogs<'static> = const { Catalogs::new(&RESOURCES) };
 }
 
 /// Static messages resolved lazily per [`LOCALES`] entry, reusing [`CATALOGS`].
@@ -425,36 +449,43 @@ static LABELS: [OnceLock<HashMap<&'static str, &'static str>>; LOCALES.len()] =
 /// Reverse index from English error text to its message key for [`localize_error`].
 static ENGLISH_KEYS: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
 
-fn build_labels(catalogs: &'static Catalogs, index: usize) -> HashMap<&'static str, &'static str> {
+fn build_labels(index: usize) -> HashMap<&'static str, &'static str> {
     if index == ENGLISH {
-        let english = catalogs.bundle(ENGLISH);
-        let mut labels = HashMap::new();
-        for line in EN
-            .lines()
-            .filter(|line| !line.starts_with([' ', '#']) && line.contains(" = "))
-        {
-            let key = line.split(" = ").next().unwrap();
-            if let Some(value) = Catalogs::resolve_in(english, key, None) {
-                labels.insert(key, leak_if_owned(value));
+        return CATALOGS.with(|catalogs| {
+            let english = catalogs.bundle(ENGLISH);
+            let mut labels = HashMap::new();
+            for line in EN
+                .lines()
+                .filter(|line| !line.starts_with([' ', '#']) && line.contains(" = "))
+            {
+                let key = line.split(" = ").next().unwrap();
+                if let Some(value) = Catalogs::resolve_in(english, key, None) {
+                    labels.insert(
+                        key,
+                        Box::leak(value.into_owned().into_boxed_str()) as &'static str,
+                    );
+                }
             }
-        }
-        return labels;
+            labels
+        });
     }
 
     let english = locale_labels(ENGLISH);
-    let target = catalogs.bundle(index);
-    let mut labels = HashMap::with_capacity(english.len());
-    for (&key, &fallback) in english {
-        let value = Catalogs::resolve_in(target, key, None)
-            .map(leak_if_owned)
-            .unwrap_or(fallback);
-        labels.insert(key, value);
-    }
-    labels
+    CATALOGS.with(|catalogs| {
+        let target = catalogs.bundle(index);
+        let mut labels = HashMap::with_capacity(english.len());
+        for (&key, &fallback) in english {
+            let value = Catalogs::resolve_in(target, key, None)
+                .map(|value| Box::leak(value.into_owned().into_boxed_str()) as &'static str)
+                .unwrap_or(fallback);
+            labels.insert(key, value);
+        }
+        labels
+    })
 }
 
 fn locale_labels(index: usize) -> &'static HashMap<&'static str, &'static str> {
-    LABELS[index].get_or_init(|| build_labels(&CATALOGS, index))
+    LABELS[index].get_or_init(|| build_labels(index))
 }
 
 /// Resolve a static label with English fallback. Keys are checked in tests.
@@ -586,7 +617,7 @@ fn format_index(index: usize, key: &str, values: &[(&str, String)]) -> String {
         }
     }
     CATALOGS
-        .resolve_index(index, key, Some(&args))
+        .with(|catalogs| catalogs.resolve_index(index, key, Some(&args)))
         .unwrap_or_else(|| key.to_owned())
 }
 
@@ -702,7 +733,8 @@ mod tests {
     fn pseudo_locale_lengthens_text_and_keeps_placeable_spacing() {
         assert_eq!(pseudo_localize("Resets in "), "Réséts íñẋẋẋẋ ");
         assert_eq!(pseudo_localize(" / "), " / ");
-        let mut bundle = bundle("en", "msg = Expires in { $time }");
+        let resource = FluentResource::try_new("msg = Expires in { $time }".to_owned()).unwrap();
+        let mut bundle = bundle_with_pseudo("en", &resource, true);
         bundle.set_transform(Some(pseudo_localize));
         let message = bundle.get_message("msg").unwrap();
         let mut args = FluentArgs::new();
@@ -732,7 +764,7 @@ mod tests {
             en.keys().collect::<Vec<_>>(),
             template.keys().collect::<Vec<_>>()
         );
-        let catalogs = Catalogs::new();
+        let catalogs = Catalogs::new(&RESOURCES);
         for language in Language::supported() {
             let catalog = catalogs.for_language(language);
             for (key, parameters) in &en {
@@ -793,7 +825,7 @@ mod tests {
 
     #[test]
     fn russian_uses_plural_rules_for_one_few_many_and_twenty_one() {
-        let catalogs = Catalogs::new();
+        let catalogs = Catalogs::new(&RESOURCES);
         for (number, expected) in [
             (1, "1 API-ключ"),
             (2, "2 API-ключа"),
@@ -813,7 +845,7 @@ mod tests {
 
     #[test]
     fn parameters_are_never_translated_or_treated_as_message_keys() {
-        let catalogs = Catalogs::new();
+        let catalogs = Catalogs::new(&RESOURCES);
         let mut args = FluentArgs::new();
         args.set("name", "Settings");
         assert_eq!(
@@ -851,7 +883,8 @@ mod tests {
         let mut sources = ["empty = { \"\" }\nbad = Hello { $unknown }\n"; LOCALES.len()];
         sources[ENGLISH] = "missing = English\nempty = English\nbad = Hello { $name }\n";
         sources[locale_index(Language::Russian)] = "empty = { \"\" }\nbad = Привет { $unknown }\n";
-        let catalogs = Catalogs::from_sources(sources);
+        let resources = Resources::from_sources(sources);
+        let catalogs = Catalogs::new(&resources);
         let mut args = FluentArgs::new();
         args.set("name", "Ada");
         for language in Language::supported().filter(|language| *language != Language::English) {
@@ -1215,7 +1248,16 @@ mod tests {
 
     #[test]
     fn lazy_catalogs_initialize_only_requested_locales_and_english_fallback() {
-        let catalogs = Catalogs::new();
+        let resources = Resources::new();
+        let catalogs = Catalogs::new(&resources);
+        assert_eq!(
+            resources
+                .parsed
+                .iter()
+                .filter(|r| r.get().is_some())
+                .count(),
+            0
+        );
         assert_eq!(
             catalogs
                 .bundles
@@ -1234,8 +1276,18 @@ mod tests {
             Some("5 запросов")
         );
         let ru = locale_index(Language::Russian);
+        assert!(resources.parsed[ru].get().is_some());
+        assert!(resources.parsed[ENGLISH].get().is_none());
         assert!(catalogs.bundles[ru].get().is_some());
         assert!(catalogs.bundles[ENGLISH].get().is_none());
+        assert_eq!(
+            resources
+                .parsed
+                .iter()
+                .filter(|r| r.get().is_some())
+                .count(),
+            1
+        );
         assert_eq!(
             catalogs
                 .bundles
@@ -1254,8 +1306,18 @@ mod tests {
             Some("3 T")
         );
         let de = locale_index(Language::German);
+        assert!(resources.parsed[de].get().is_some());
+        assert!(resources.parsed[ENGLISH].get().is_none());
         assert!(catalogs.bundles[de].get().is_some());
         assert!(catalogs.bundles[ENGLISH].get().is_none());
+        assert_eq!(
+            resources
+                .parsed
+                .iter()
+                .filter(|r| r.get().is_some())
+                .count(),
+            2
+        );
         assert_eq!(
             catalogs
                 .bundles
@@ -1269,7 +1331,8 @@ mod tests {
         let mut sources = ["ok = OK\n"; LOCALES.len()];
         sources[ENGLISH] = "only-en = English fallback\n";
         sources[locale_index(Language::Turkish)] = "other = Diğer\n";
-        let fallback_catalogs = Catalogs::from_sources(sources);
+        let fallback_resources = Resources::from_sources(sources);
+        let fallback_catalogs = Catalogs::new(&fallback_resources);
         assert_eq!(
             fallback_catalogs
                 .resolve(Language::Turkish, "only-en", None)
@@ -1277,11 +1340,25 @@ mod tests {
             Some("English fallback")
         );
         assert!(
+            fallback_resources.parsed[locale_index(Language::Turkish)]
+                .get()
+                .is_some()
+        );
+        assert!(fallback_resources.parsed[ENGLISH].get().is_some());
+        assert!(
             fallback_catalogs.bundles[locale_index(Language::Turkish)]
                 .get()
                 .is_some()
         );
         assert!(fallback_catalogs.bundles[ENGLISH].get().is_some());
+        assert_eq!(
+            fallback_resources
+                .parsed
+                .iter()
+                .filter(|r| r.get().is_some())
+                .count(),
+            2
+        );
         assert_eq!(
             fallback_catalogs
                 .bundles
@@ -1294,13 +1371,14 @@ mod tests {
 
     #[test]
     fn lazy_catalogs_format_concurrently_across_worker_threads() {
-        let catalogs = std::sync::Arc::new(Catalogs::new());
+        let resources = std::sync::Arc::new(Resources::new());
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
         let handles: Vec<_> = (0..8)
             .map(|thread| {
-                let catalogs = catalogs.clone();
+                let resources = resources.clone();
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
+                    let catalogs = Catalogs::new(&resources);
                     barrier.wait();
                     let mut args = FluentArgs::new();
                     args.set("v0", 2_u64);
@@ -1319,6 +1397,14 @@ mod tests {
                             Some("2 Anfragen")
                         );
                     }
+                    assert_eq!(
+                        catalogs
+                            .bundles
+                            .iter()
+                            .filter(|b| b.get().is_some())
+                            .count(),
+                        1
+                    );
                 })
             })
             .collect();
@@ -1326,21 +1412,21 @@ mod tests {
             handle.join().unwrap();
         }
         assert!(
-            catalogs.bundles[locale_index(Language::Russian)]
+            resources.parsed[locale_index(Language::Russian)]
                 .get()
                 .is_some()
         );
         assert!(
-            catalogs.bundles[locale_index(Language::German)]
+            resources.parsed[locale_index(Language::German)]
                 .get()
                 .is_some()
         );
-        assert!(catalogs.bundles[ENGLISH].get().is_none());
+        assert!(resources.parsed[ENGLISH].get().is_none());
         assert_eq!(
-            catalogs
-                .bundles
+            resources
+                .parsed
                 .iter()
-                .filter(|b| b.get().is_some())
+                .filter(|r| r.get().is_some())
                 .count(),
             2
         );
@@ -1377,8 +1463,12 @@ mod tests {
 
     #[test]
     fn pseudo_locale_transforms_only_english_bundle_for_static_and_formatted_messages() {
-        let en = bundle_with_pseudo("en", "title = Settings\nexp = Expires in { $time }\n", true);
-        let ru = bundle_with_pseudo("ru", "title = Настройки\n", true);
+        let en_res =
+            FluentResource::try_new("title = Settings\nexp = Expires in { $time }\n".to_owned())
+                .unwrap();
+        let ru_res = FluentResource::try_new("title = Настройки\n".to_owned()).unwrap();
+        let en = bundle_with_pseudo("en", &en_res, true);
+        let ru = bundle_with_pseudo("ru", &ru_res, true);
 
         assert_eq!(
             Catalogs::resolve_in(&en, "title", None).as_deref(),
