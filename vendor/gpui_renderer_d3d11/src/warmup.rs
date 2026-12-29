@@ -17,21 +17,34 @@ use crate::directx_devices::{DirectXDevices, MODE_CHANGE, software_rendering_req
 use crate::directx_renderer::D3D11Renderer as Renderer;
 pub use crate::directx_renderer::PreparedGpu;
 
-#[derive(Default)]
-pub(crate) struct Startup {
-    pub(crate) installed: OnceLock<DirectXDevices>,
+// Session clones held by GPUI and the monitor must not pin the old WARP
+// device. The monitor only tries this lock, and never holds it over recovery.
+pub(crate) struct Session {
+    pub(crate) active: parking_lot::Mutex<DirectXDevices>,
+    pub(crate) temporary: bool,
     pub(crate) cancelled: AtomicBool,
-    windows: Arc<()>,
+    windows: Arc<OnceLock<fn()>>,
 }
 
-pub(crate) fn initial_devices(disabled: bool) -> Result<(DirectXDevices, Option<Arc<Startup>>)> {
+impl Session {
+    pub(crate) fn new(devices: DirectXDevices, temporary: bool) -> Arc<Self> {
+        Arc::new(Self {
+            active: parking_lot::Mutex::new(devices),
+            temporary,
+            cancelled: AtomicBool::new(false),
+            windows: Arc::default(),
+        })
+    }
+}
+
+pub(crate) fn initial_devices(disabled: bool) -> Result<Arc<Session>> {
     if !disabled && !software_rendering_requested() {
         match DirectXDevices::for_mode(true) {
-            Ok(warp) => return Ok((warp, Some(Arc::default()))),
+            Ok(warp) => return Ok(Session::new(warp, true)),
             Err(error) => log::warn!("Temporary WARP unavailable: {error:#}"),
         }
     }
-    Ok((DirectXDevices::new()?, None))
+    Ok(Session::new(DirectXDevices::new()?, false))
 }
 
 thread_local! {
@@ -40,21 +53,52 @@ thread_local! {
 
 pub struct GpuWarmup {
     renderer: Weak<RefCell<Renderer>>,
-    startup: Arc<Startup>,
+    session: std::sync::Weak<Session>,
+}
+
+pub enum Handoff {
+    Busy(Box<PreparedGpu>),
+    Installed(RetiredWarp),
+}
+
+pub struct RetiredWarp(DirectXDevices);
+
+impl RetiredWarp {
+    /// No live renderer uses this context after the transfer. Release the
+    /// remaining bound resources and WARP worker pool off the UI thread.
+    pub fn release(self) {
+        unsafe {
+            self.0.device_context.ClearState();
+            self.0.device_context.Flush();
+        }
+    }
 }
 
 impl GpuWarmup {
-    pub fn take() -> Option<Self> {
-        POPUP.take()
+    pub fn take(on_renderer_drop: fn()) -> Option<Self> {
+        let startup = POPUP.take()?;
+        startup
+            .session
+            .upgrade()?
+            .windows
+            .set(on_renderer_drop)
+            .ok()?;
+        Some(startup)
     }
 
     pub fn cancelled(&self) -> bool {
-        self.startup.cancelled.load(Ordering::Acquire) || self.renderer.strong_count() == 0
+        self.renderer.strong_count() == 0
+            || self
+                .session
+                .upgrade()
+                .is_none_or(|s| s.cancelled.load(Ordering::Acquire))
     }
 
     pub fn popup_only(&self) -> bool {
         // One reference in the session and one in the popup renderer.
-        Arc::strong_count(&self.startup.windows) == 2
+        self.session
+            .upgrade()
+            .is_some_and(|s| Arc::strong_count(&s.windows) == 2)
     }
 
     pub fn parked(&self) -> bool {
@@ -65,43 +109,63 @@ impl GpuWarmup {
 
     /// Call on the owning UI thread between frames, then refresh the window
     /// to discard GPUI's cached paint operations and repopulate its atlas.
-    pub fn install(self, gpu: PreparedGpu) -> Result<()> {
+    pub fn try_install(&self, gpu: Box<PreparedGpu>) -> Result<Handoff> {
         let renderer = self.renderer.upgrade().context("Popup closed")?;
-        let mut renderer = renderer.try_borrow_mut()?;
-        let _guard = MODE_CHANGE.try_lock().context("Renderer mode changing")?;
+        let session = self.session.upgrade().context("Session ended")?;
+        let Ok(mut renderer) = renderer.try_borrow_mut() else {
+            return Ok(Handoff::Busy(gpu));
+        };
+        let Some(mut active) = session.active.try_lock() else {
+            return Ok(Handoff::Busy(gpu));
+        };
+        let Some(_guard) = MODE_CHANGE.try_lock() else {
+            return Ok(Handoff::Busy(gpu));
+        };
         anyhow::ensure!(
-            !self.cancelled()
-                && self.popup_only()
-                && !software_rendering_requested()
-                && self.startup.installed.get().is_none(),
+            !self.cancelled() && active.software,
             "Startup superseded by a renderer change"
         );
-        let devices = renderer.install_parked(gpu)?;
-        let _ = self.startup.installed.set(devices);
-        Ok(())
+        // The monitor acknowledges a manual request by cancelling startup.
+        // Allow it to observe the request before abandoning the prepared GPU.
+        if !self.popup_only() || !renderer.parked() || software_rendering_requested() {
+            return Ok(Handoff::Busy(gpu));
+        }
+        let devices = renderer.install_parked(*gpu)?;
+        let old = std::mem::replace(&mut *active, devices);
+        Ok(Handoff::Installed(RetiredWarp(old)))
     }
 }
 
 pub struct D3D11Renderer {
     inner: Rc<RefCell<Renderer>>,
-    _window: Option<Arc<()>>,
+    windows: Arc<OnceLock<fn()>>,
+}
+
+impl Drop for D3D11Renderer {
+    fn drop(&mut self) {
+        // GPUI can defer DestroyWindow past on_window_closed. Wake the
+        // waiting UI task when the actual renderer is being released.
+        if let Some(wake) = self.windows.get() {
+            wake();
+        }
+    }
 }
 
 impl D3D11Renderer {
-    pub(crate) fn wrap(renderer: Renderer, startup: Option<&Arc<Startup>>) -> Self {
+    pub(crate) fn wrap(renderer: Renderer, session: &Arc<Session>) -> Self {
         let inner = Rc::new(RefCell::new(renderer));
-        let window = startup.map(|startup| {
-            if Arc::strong_count(&startup.windows) == 1 && startup.installed.get().is_none() {
-                POPUP.set(Some(GpuWarmup {
-                    renderer: Rc::downgrade(&inner),
-                    startup: startup.clone(),
-                }));
-            }
-            startup.windows.clone()
-        });
+        if session.temporary
+            && Arc::strong_count(&session.windows) == 1
+            && session.active.lock().software
+        {
+            POPUP.set(Some(GpuWarmup {
+                renderer: Rc::downgrade(&inner),
+                session: Arc::downgrade(session),
+            }));
+        }
         Self {
             inner,
-            _window: window,
+            windows: session.windows.clone(),
         }
     }
 

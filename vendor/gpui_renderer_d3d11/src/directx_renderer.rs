@@ -263,6 +263,7 @@ impl D3D11Renderer {
         disable_direct_composition: bool,
         font_rendering_params: FontRenderingParams,
         invalidate_devices: Arc<AtomicBool>,
+        #[cfg(feature = "warp-start")] temporary_session: bool,
     ) -> Result<Self> {
         if disable_direct_composition {
             log::info!("Direct Composition is disabled.");
@@ -282,8 +283,16 @@ impl D3D11Renderer {
         let direct_composition = if disable_direct_composition {
             None
         } else {
-            let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
-                .context("Creating DirectComposition")?;
+            let dxgi = devices.dxgi_device.as_ref().unwrap();
+            #[cfg(feature = "warp-start")]
+            let composition = if temporary_session && directx_devices.software {
+                DirectComposition::independent(hwnd).or_else(|_| DirectComposition::new(dxgi, hwnd))
+            } else {
+                DirectComposition::new(dxgi, hwnd)
+            };
+            #[cfg(not(feature = "warp-start"))]
+            let composition = DirectComposition::new(dxgi, hwnd);
+            let composition = composition.context("Creating DirectComposition")?;
             composition
                 .set_swap_chain(&resources.swap_chain)
                 .context("Setting swap chain for DirectComposition")?;
@@ -1148,8 +1157,19 @@ impl DirectXRenderPipelines {
 }
 
 impl DirectComposition {
+    #[cfg(feature = "warp-start")]
+    fn independent(hwnd: HWND) -> Result<Self> {
+        // This visual only consumes DXGI swap chains. No CreateSurface calls,
+        // so its lifetime need not pin WARP after swapping in the GPU chain.
+        use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice2;
+        Self::with_device(unsafe { DCompositionCreateDevice2(None)? }, hwnd)
+    }
+
     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
-        let comp_device = get_comp_device(dxgi_device)?;
+        Self::with_device(get_comp_device(dxgi_device)?, hwnd)
+    }
+
+    fn with_device(comp_device: IDCompositionDevice, hwnd: HWND) -> Result<Self> {
         // codex-minibar patch: keep GPUI on the topmost DirectComposition
         // target so the popup's rounded Acrylic/Mica backdrop visual can
         // attach to the lower (`topmost = false`) slot underneath it.

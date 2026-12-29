@@ -108,6 +108,43 @@ const SWIPE_LEFT_RESISTANCE: f32 = 0.2;
 
 thread_local! {
     static HOST: RefCell<Option<WindowHandle<ToastHost>>> = const { RefCell::new(None) };
+    #[cfg(feature = "warp-start")]
+    static SAVED_DISMISSALS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(feature = "warp-start")]
+fn can_retire(visible: bool, ticking: bool, empty: bool, native_visible: bool) -> bool {
+    !visible && !ticking && empty && !native_visible
+}
+
+/// A hidden toast HWND still owns its WARP renderer. Only retire an empty
+/// host; the next post recreates it with the current session's device.
+#[cfg(feature = "warp-start")]
+pub(super) fn retire_idle_host(cx: &mut AsyncApp) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    let Some(handle) = HOST.with_borrow(|slot| *slot) else {
+        return;
+    };
+    let _ = handle.update(cx, |host, window, _| {
+        let shown = host
+            .hwnd
+            .is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd) != 0 });
+        if can_retire(host.visible, host.ticking, host.cards.is_empty(), shown) {
+            SAVED_DISMISSALS.set(std::mem::take(&mut host.dismissed_keys));
+            HOST.take();
+            window.remove_window();
+        }
+    });
+}
+
+#[cfg(all(test, feature = "warp-start"))]
+#[test]
+fn warp_start_toast_requires_empty_idle_and_hidden_host() {
+    assert!(can_retire(false, false, true, false));
+    assert!(!can_retire(true, false, true, false));
+    assert!(!can_retire(false, true, true, false));
+    assert!(!can_retire(false, false, false, false));
+    assert!(!can_retire(false, false, true, true));
 }
 
 struct Card {
@@ -644,6 +681,8 @@ async fn tick(this: gpui::WeakEntity<ToastHost>, cx: &mut AsyncApp) {
                 super::win32::set_region(hwnd, None, 0);
                 super::win32::hide(hwnd);
             }
+            #[cfg(feature = "warp-start")]
+            super::gpu_startup::wake();
             return;
         }
     }
@@ -1381,12 +1420,21 @@ pub(super) async fn post(
                 return;
             };
             HOST.with(|slot| *slot.borrow_mut() = Some(handle));
+            #[cfg(feature = "warp-start")]
+            let _ = handle.update(cx, |host, _, _| {
+                host.dismissed_keys = SAVED_DISMISSALS.take()
+            });
             handle
         }
     };
     let appear = handle
         .update(cx, |host, window, cx| host.push(notification, window, cx))
         .unwrap_or(false);
+    // A suppressed notification can create a host without ever starting tick.
+    #[cfg(feature = "warp-start")]
+    if !appear {
+        super::gpu_startup::wake();
+    }
     #[cfg(windows)]
     if appear {
         let popup_left = popup

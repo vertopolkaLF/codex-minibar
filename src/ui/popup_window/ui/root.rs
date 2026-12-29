@@ -56,7 +56,10 @@ const PREWARM_EXPOSED_FRAMES: u32 = 6;
 const OPEN_HOLD_FRAMES: u32 = 3;
 /// The first open after launch also binds the backdrop and full-size swap
 /// chain in DWM for the first time.
+#[cfg(not(all(windows, feature = "warp-start")))]
 const FIRST_OPEN_HOLD_FRAMES: u32 = 8;
+#[cfg(all(windows, feature = "warp-start"))]
+const FIRST_OPEN_HOLD_FRAMES: u32 = 4;
 /// Pinned profile switcher between the page and the footer.
 const PROFILE_COLUMNS: usize = 4;
 const PROFILE_ROW_GAP: f32 = 6.0;
@@ -173,6 +176,8 @@ pub(super) struct Host {
     pub(super) prewarm_frames: u32,
     /// Remaining off-screen frames before the open slide starts.
     open_hold_frames: u32,
+    #[cfg(all(windows, feature = "warp-start"))]
+    first_hold_deadline: Option<Instant>,
     /// Whether any open from hidden has happened since launch.
     opened_once: bool,
     /// Linux: the window has had focus since it was shown, so losing it
@@ -206,6 +211,8 @@ impl Host {
             slide_frame: None,
             prewarm_frames: 0,
             open_hold_frames: 0,
+            #[cfg(all(windows, feature = "warp-start"))]
+            first_hold_deadline: None,
             opened_once: false,
             #[cfg(not(windows))]
             was_active: false,
@@ -214,6 +221,35 @@ impl Host {
 
     pub(super) fn visible(&self) -> bool {
         !matches!(self.phase, Phase::Hidden)
+    }
+
+    fn begin_open_hold(&mut self) {
+        self.open_hold_frames = if self.opened_once {
+            OPEN_HOLD_FRAMES
+        } else {
+            FIRST_OPEN_HOLD_FRAMES
+        };
+        #[cfg(all(windows, feature = "warp-start"))]
+        {
+            self.first_hold_deadline =
+                (!self.opened_once).then(|| Instant::now() + Duration::from_millis(40));
+        }
+    }
+
+    fn hold_open_frame(&mut self, _now: Instant) -> bool {
+        // Keep one off-screen frame even on a stalled first paint. From the
+        // second frame on, slow displays can exhaust the time budget first.
+        #[cfg(all(windows, feature = "warp-start"))]
+        if self.open_hold_frames < FIRST_OPEN_HOLD_FRAMES
+            && self.first_hold_deadline.is_some_and(|end| _now >= end)
+        {
+            self.open_hold_frames = 0;
+        }
+        if self.open_hold_frames == 0 {
+            return false;
+        }
+        self.open_hold_frames -= 1;
+        true
     }
 
     /// The prewarm frame that shows DWM the capsule's edge pixel.
@@ -1190,11 +1226,7 @@ impl PopupRoot {
             self.host.open_hold_frames = 0;
             self.host.phase = if crate::ui::theme::animations_enabled() && SLIDES_IN {
                 if closing_offset.is_none() {
-                    self.host.open_hold_frames = if self.host.opened_once {
-                        OPEN_HOLD_FRAMES
-                    } else {
-                        FIRST_OPEN_HOLD_FRAMES
-                    };
+                    self.host.begin_open_hold();
                 }
                 // Reopening mid-close continues from the current position.
                 let start = closing_offset.unwrap_or(target_width + self.host.margin());
@@ -1385,6 +1417,8 @@ impl PopupRoot {
                     super::win32::set_region(hwnd, None, 0);
                     super::win32::hide(hwnd);
                     super::win32::park_hidden(hwnd);
+                    #[cfg(feature = "warp-start")]
+                    super::gpu_startup::wake();
                 }
             })
             .detach();
@@ -1742,9 +1776,8 @@ impl PopupRoot {
     /// Advance window motion for this frame. Returns `(width, height, offset)`.
     fn step_motion(&mut self, now: Instant, cx: &mut Context<Self>) -> (f32, f32, f32) {
         if let Phase::Opening(started) = self.host.phase {
-            if self.host.open_hold_frames > 0 {
+            if self.host.hold_open_frame(now) {
                 // Stay fully beyond the edge until DWM shows real frames.
-                self.host.open_hold_frames -= 1;
                 self.host.phase = Phase::Opening(now);
             } else if let Some(last) = self.host.slide_frame {
                 // Advance the slide by at most one long frame per frame: a
@@ -3511,6 +3544,28 @@ impl PopupRoot {
 /// Element id helper.
 pub(super) fn eid(value: impl Into<String>) -> ElementId {
     ElementId::Name(SharedString::from(value.into()))
+}
+
+#[cfg(all(test, windows, feature = "warp-start"))]
+#[test]
+fn warp_start_first_slide_bounds_hidden_frames_and_preserves_reopens() {
+    let mut host = Host::new();
+    host.begin_open_hold();
+    let end = host.first_hold_deadline.unwrap();
+    for _ in 0..4 {
+        assert!(host.hold_open_frame(end - Duration::from_millis(1)));
+    }
+    assert!(!host.hold_open_frame(end - Duration::from_millis(1)));
+    host.begin_open_hold();
+    let late = host.first_hold_deadline.unwrap() + Duration::from_secs(1);
+    assert!(host.hold_open_frame(late));
+    assert!(!host.hold_open_frame(late));
+    host.opened_once = true;
+    host.begin_open_hold();
+    for _ in 0..3 {
+        assert!(host.hold_open_frame(late));
+    }
+    assert!(!host.hold_open_frame(late));
 }
 
 #[cfg(test)]
