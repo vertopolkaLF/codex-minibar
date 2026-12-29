@@ -157,6 +157,40 @@ struct DirectComposition {
     comp_visual: IDCompositionVisual,
 }
 
+/// A detached composition chain for the parked (one physical pixel) popup.
+/// No HWND, DirectComposition target or live context crosses to the worker.
+#[cfg(feature = "warp-start")]
+pub struct PreparedGpu {
+    session: DirectXDevices,
+    devices: DirectXRendererDevices,
+    resources: DirectXResources,
+    globals: DirectXGlobalElements,
+    pipelines: DirectXRenderPipelines,
+}
+
+#[cfg(feature = "warp-start")]
+impl PreparedGpu {
+    pub fn prepare() -> Result<Self> {
+        let session = DirectXDevices::for_mode(false)?;
+        let desc = unsafe { session.adapter.GetDesc1()? };
+        anyhow::ensure!(
+            desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0,
+            "No hardware D3D11 adapter"
+        );
+        let devices = DirectXRendererDevices::new(&session, false)?;
+        let resources = DirectXResources::new(&devices, 1, 1, HWND::default(), false)?;
+        let globals = DirectXGlobalElements::new(&devices.device)?;
+        let pipelines = DirectXRenderPipelines::new(&devices.device)?;
+        Ok(Self {
+            session,
+            devices,
+            resources,
+            globals,
+            pipelines,
+        })
+    }
+}
+
 impl DirectXRendererDevices {
     pub(crate) fn new(
         directx_devices: &DirectXDevices,
@@ -190,6 +224,39 @@ impl DirectXRendererDevices {
 }
 
 impl D3D11Renderer {
+    #[cfg(feature = "warp-start")]
+    pub(crate) fn parked(&self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        (self.width, self.height) == (1, 1) && !unsafe { IsWindowVisible(self.hwnd) }.as_bool()
+    }
+
+    #[cfg(feature = "warp-start")]
+    pub(crate) fn install_parked(&mut self, gpu: PreparedGpu) -> Result<DirectXDevices> {
+        anyhow::ensure!(
+            self.parked() && !self.invalidate_devices.load(Ordering::Acquire),
+            "Popup is not parked"
+        );
+        unsafe { gpu.devices.device.GetDeviceRemovedReason()? };
+        let composition = self
+            .direct_composition
+            .as_ref()
+            .context("Missing composition target")?;
+        let old = self.resources.as_ref().context("Missing WARP resources")?;
+        // Keep the original target (unique per HWND/layer) and the previous
+        // chain alive until the new content commits. Never enter loss recovery.
+        if let Err(error) = composition.set_swap_chain(&gpu.resources.swap_chain) {
+            composition.set_swap_chain(&old.swap_chain).log_err();
+            return Err(error);
+        }
+        self.atlas
+            .handle_device_lost(&gpu.devices.device, &gpu.devices.device_context);
+        self.devices = Some(gpu.devices);
+        self.resources = Some(gpu.resources);
+        self.globals = gpu.globals;
+        self.pipelines = gpu.pipelines;
+        Ok(gpu.session)
+    }
+
     pub(crate) fn new(
         hwnd: HWND,
         directx_devices: &DirectXDevices,

@@ -46,8 +46,13 @@ static SOFTWARE_RENDERING: AtomicBool = AtomicBool::new(false);
 /// Later changes rebuild the devices of every open window on the next vsync,
 /// through the same path as a GPU device loss.
 pub fn set_software_rendering(enabled: bool) {
+    #[cfg(feature = "warp-start")]
+    let _guard = MODE_CHANGE.lock();
     SOFTWARE_RENDERING.store(enabled, Ordering::Relaxed);
 }
+
+#[cfg(feature = "warp-start")]
+pub(crate) static MODE_CHANGE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 pub(crate) fn software_rendering_requested() -> bool {
     SOFTWARE_RENDERING.load(Ordering::Relaxed)
@@ -65,10 +70,13 @@ pub(crate) struct DirectXDevices {
 
 impl DirectXDevices {
     pub(crate) fn new() -> Result<Self> {
+        Self::for_mode(software_rendering_requested())
+    }
+
+    pub(crate) fn for_mode(software: bool) -> Result<Self> {
         let debug_layer_available = check_debug_layer_available();
         let dxgi_factory =
             get_dxgi_factory(debug_layer_available).context("Creating DXGI factory")?;
-        let software = software_rendering_requested();
         let (adapter, device, device_context, feature_level) = if software {
             log::info!("Using software rendering (WARP)");
             let adapter = unsafe { dxgi_factory.EnumWarpAdapter::<IDXGIAdapter1>() }

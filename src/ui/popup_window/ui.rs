@@ -338,6 +338,11 @@ fn open_windows_host(
                 });
                 win32::park_hidden(hwnd);
                 cx.spawn(async move |cx| prewarm(window, cx).await).detach();
+                #[cfg(feature = "warp-start")]
+                if let Some(startup) = gpui_renderer_d3d11::GpuWarmup::take() {
+                    cx.spawn(async move |cx| warm_gpu(window, startup, cx).await)
+                        .detach();
+                }
             }
         }
         while let Some(command) = commands.next().await {
@@ -346,6 +351,63 @@ fn open_windows_host(
                 continue;
             }
             handle_command(command, &window, cx).await;
+        }
+    })
+    .detach();
+}
+
+#[cfg(all(windows, feature = "warp-start"))]
+async fn warm_gpu(
+    popup: gpui::WindowHandle<PopupRoot>,
+    startup: gpui_renderer_d3d11::GpuWarmup,
+    cx: &mut gpui::AsyncApp,
+) {
+    use crate::platform::logger::info;
+    use std::time::{Duration, Instant};
+
+    let started = Instant::now();
+    let prepared = cx
+        .background_spawn(async move {
+            let result = std::panic::catch_unwind(gpui_renderer_d3d11::PreparedGpu::prepare)
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("D3D11 worker panicked")));
+            match &result {
+                Ok(_) => info(format!(
+                    "warp-start GPU prepared in {:?}",
+                    started.elapsed()
+                )),
+                Err(error) => info(format!("warp-start staying on WARP: {error:#}")),
+            }
+            result
+        })
+        .await;
+    let Ok(gpu) = prepared else { return };
+    // finish_hide schedules the native hide and resize on the next UI turn.
+    // Wait for both the logical phase and native parking to settle.
+    loop {
+        if startup.cancelled() {
+            return;
+        }
+        if startup.popup_only()
+            && popup
+                .read_with(cx, |root, _| !root.host.visible())
+                .unwrap_or(false)
+            && startup.parked()
+        {
+            break;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(200))
+            .await;
+    }
+    let install = Instant::now();
+    let result = startup
+        .install(gpu)
+        .and_then(|()| popup.update(cx, |_, window, _| window.refresh()));
+    let elapsed = install.elapsed();
+    cx.background_spawn(async move {
+        match result {
+            Ok(()) => info(format!("warp-start GPU installed in {elapsed:?}")),
+            Err(error) => info(format!("warp-start handoff skipped: {error:#}")),
         }
     })
     .detach();

@@ -9,6 +9,9 @@ readme = "README.md"
 keywords = ["codex", "windows", "linux", "tray", "usage"]
 categories = ["command-line-utilities", "gui"]
 
+[features]
+warp-start = ["gpui_renderer_d3d11/warp-start"]
+
 [dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 anyhow = "1"
