@@ -296,7 +296,7 @@ const MAX_EVENT_BATCH: usize = 64;
 const MAX_EVENT_BATCH_DURATION: Duration = Duration::from_millis(4);
 
 /// Events that represent distinct control or status transitions whose visible
-/// state (popup-level error, activation failure text, or external feed status)
+/// state (popup-level error, activation status text, or external feed status)
 /// should publish immediately rather than being coalesced with subsequent
 /// events in the same batch.
 fn ends_event_batch(event: &AppEvent) -> bool {
@@ -306,7 +306,7 @@ fn ends_event_batch(event: &AppEvent) -> bool {
             | AppEvent::ForcedResetsUpdated(_)
             | AppEvent::ProviderStatusUpdated(_)
             | AppEvent::Provider(ProviderEvent {
-                event: WorkerEvent::ActivationFailed(_, _),
+                event: WorkerEvent::ActivationSucceeded(_) | WorkerEvent::ActivationFailed(_, _),
                 ..
             })
     )
@@ -333,6 +333,22 @@ fn has_undiscovered_bricks(
             .into_iter()
             .any(|(brick_id, _)| !visibility.bricks.contains_key(&brick_id))
     })
+}
+
+fn apply_discovered_bricks(
+    visibility: &mut crate::settings::PopupVisibility,
+    pending_bricks: &[String],
+    limits: &ProviderLimits,
+) -> bool {
+    let mut changed = false;
+    for brick_id in pending_bricks {
+        if !visibility.bricks.contains_key(brick_id) {
+            visibility.set_brick(brick_id.clone(), true, true);
+            changed = true;
+        }
+    }
+    changed |= visibility.absorb_discovered_bricks(limits);
+    changed
 }
 
 /// What one flush repaints for the snapshots that changed.
@@ -379,6 +395,9 @@ struct Bridge {
     /// A settings commit observed while draining a worker burst, staged for
     /// `drain_settings()` in the immediately following `tick()`.
     pending_settings: Option<Settings>,
+    /// Newly discovered additional-limit brick ids staged during a worker
+    /// event batch and committed once in `sync_limits()` during `flush()`.
+    pending_discovered_bricks: Vec<String>,
     usage_actions_rx: Option<Receiver<UsageAction>>,
     streamdeck_rx: Receiver<crate::surfaces::streamdeck::Command>,
     auto_reset: AutoReset,
@@ -418,6 +437,7 @@ impl Bridge {
             made_progress: false,
             settings_rx: take(&state.settings_rx),
             pending_settings: None,
+            pending_discovered_bricks: Vec::new(),
             usage_actions_rx: take(&state.usage_actions_rx),
             auto_reset: AutoReset::new(),
             limit_notifications: HashMap::new(),
@@ -616,9 +636,9 @@ impl Bridge {
         let limits = self.state.current_limits().for_display();
         self.sync_tray(&limits);
         crate::ui::settings_window::publish_limits(&limits);
-        if has_undiscovered_bricks(&self.ui.settings.popup_visibility, &limits) {
+        if let Some(pending_bricks) = self.take_bricks_to_absorb(&limits) {
             self.ui.edit_settings(|settings| {
-                settings.popup_visibility.absorb_discovered_bricks(&limits);
+                apply_discovered_bricks(&mut settings.popup_visibility, &pending_bricks, &limits);
             });
         }
         crate::surfaces::taskbar::publish_display_limits(limits);
@@ -1241,7 +1261,7 @@ impl Bridge {
         self.ui.clear_provider_error(provider);
         let limits = self.state.current_provider_limits(provider);
         let limits = &limits;
-        self.absorb_provider_discovered_bricks(provider, limits);
+        self.record_discovered_bricks(provider, limits);
         if !self.importing_quota.contains(&provider)
             && let Some(instance) = self.ui.settings.instance(provider)
             && crate::quota::history::backfill::start(
@@ -1311,19 +1331,34 @@ impl Bridge {
         }
     }
 
-    fn absorb_provider_discovered_bricks(&mut self, provider: ProviderId, limits: &RateLimits) {
-        let missing = undiscovered_provider_bricks(
+    fn record_discovered_bricks(&mut self, provider: ProviderId, limits: &RateLimits) {
+        for brick_id in undiscovered_provider_bricks(
             &self.ui.settings.popup_visibility,
             provider.kind(),
             limits,
-        );
-        if !missing.is_empty() {
-            self.ui.edit_settings(|settings| {
-                for brick_id in missing {
-                    settings.popup_visibility.set_brick(brick_id, true, true);
-                }
-            });
+        ) {
+            if !self.pending_discovered_bricks.contains(&brick_id) {
+                self.pending_discovered_bricks.push(brick_id);
+            }
         }
+    }
+
+    /// Returns staged bricks to persist when `ui.settings` is current and
+    /// either staged bricks or `limits` contain entries missing from
+    /// `popup_visibility`. Defers while a newer `Settings` commit is waiting so
+    /// we never write a patch against a stale snapshot and overwrite a user's
+    /// manual visibility choice; `apply_settings` marks `Changes::LIMITS` so
+    /// the next flush absorbs them against the fresh snapshot.
+    fn take_bricks_to_absorb(&mut self, limits: &ProviderLimits) -> Option<Vec<String>> {
+        if self.has_pending_settings() {
+            return None;
+        }
+        let pending_bricks = std::mem::take(&mut self.pending_discovered_bricks);
+        let visibility = &self.ui.settings.popup_visibility;
+        let has_new_pending = pending_bricks
+            .iter()
+            .any(|brick_id| !visibility.bricks.contains_key(brick_id));
+        (has_new_pending || has_undiscovered_bricks(visibility, limits)).then_some(pending_bricks)
     }
 }
 
@@ -1582,6 +1617,7 @@ mod tests {
             made_progress: false,
             settings_rx: take(&state.settings_rx),
             pending_settings: None,
+            pending_discovered_bricks: Vec::new(),
             usage_actions_rx: take(&state.usage_actions_rx),
             auto_reset: AutoReset::new(),
             limit_notifications: HashMap::new(),
@@ -1946,5 +1982,190 @@ mod tests {
         visibility.set_brick(missing[0].clone(), true, true);
         assert!(undiscovered_provider_bricks(&visibility, codex.kind(), &limits).is_empty());
         assert!(!has_undiscovered_bricks(&visibility, &all_limits));
+    }
+
+    #[test]
+    fn worker_event_batch_stops_on_activation_succeeded_before_subsequent_events() {
+        use crate::providers::worker::RequestKind;
+
+        let mut settings = Settings::default();
+        let codex = id(ProviderKind::Codex);
+        let claude = id(ProviderKind::Claude);
+        settings.set_enabled(codex, true);
+        settings.set_enabled(claude, true);
+        settings.notifications.activation_success = false;
+        let (_state, mut bridge, _settings_tx, tx) = test_bridge(settings.clone());
+
+        // Non-combined activation success must flush before a later event
+        // (e.g. Codex LimitsUpdated) can overwrite `ui.last_activation`.
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: claude,
+            revision: 0,
+            event: WorkerEvent::ActivationSucceeded(ActivationPool::Primary),
+        }))
+        .unwrap();
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: codex,
+            revision: 0,
+            event: WorkerEvent::RequestStarted(RequestKind::Limits),
+        }))
+        .unwrap();
+        let first = bridge.try_next_event().unwrap();
+        assert_eq!(
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            1
+        );
+        assert!(bridge.ui.last_activation.contains("Claude"));
+        assert!(bridge.ui.active_requests.is_empty());
+        let _ = bridge.try_next_event();
+
+        // Combined automatic activation drains ActivationStarted +
+        // ActivationSucceeded, stops at the barrier, and keeps
+        // pending_auto_activation_successes armed for the next batch's
+        // LimitsUpdated so the combined reset+activation toast still fires.
+        let mut auto_settings = settings;
+        auto_settings.instance_mut(codex).unwrap().auto_activation = true;
+        auto_settings.notifications.limits_changed = true;
+        auto_settings.notifications.activation_success = true;
+        bridge.ui.set_settings(auto_settings);
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: codex,
+            revision: 0,
+            event: WorkerEvent::ActivationStarted(ActivationPool::Primary),
+        }))
+        .unwrap();
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: codex,
+            revision: 0,
+            event: WorkerEvent::ActivationSucceeded(ActivationPool::Primary),
+        }))
+        .unwrap();
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider: codex,
+            revision: 0,
+            event: WorkerEvent::RequestStarted(RequestKind::Limits),
+        }))
+        .unwrap();
+        let first = bridge.try_next_event().unwrap();
+        assert_eq!(
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            2
+        );
+        assert!(
+            bridge
+                .pending_auto_activation_successes
+                .contains(&(codex, ActivationPool::Primary))
+        );
+        assert!(bridge.ui.active_requests.is_empty());
+    }
+
+    #[test]
+    fn discovered_bricks_stage_in_fifo_order_and_preserve_mid_batch_manual_visibility() {
+        use crate::quota::limits::{AdditionalLimit, LimitWindow};
+        use crate::settings::PopupSurfaceVisibility;
+
+        let mut settings = Settings::default();
+        let codex = id(ProviderKind::Codex);
+        let claude = id(ProviderKind::Claude);
+        settings.set_enabled(codex, true);
+        settings.set_enabled(claude, true);
+        let (_state, mut bridge, settings_tx, _tx) = test_bridge(settings.clone());
+
+        let mut codex_v1 = RateLimits::default();
+        codex_v1.additional_limits.push(AdditionalLimit {
+            id: "pool-a".into(),
+            title: "Pool A".into(),
+            window: LimitWindow::default(),
+        });
+        let codex_v2 = RateLimits::default();
+        let mut claude_v1 = RateLimits::default();
+        claude_v1.additional_limits.push(AdditionalLimit {
+            id: "pool-b".into(),
+            title: "Pool B".into(),
+            window: LimitWindow::default(),
+        });
+
+        let brick_a = undiscovered_provider_bricks(
+            &bridge.ui.settings.popup_visibility,
+            codex.kind(),
+            &codex_v1,
+        )[0]
+        .clone();
+        let brick_b = undiscovered_provider_bricks(
+            &bridge.ui.settings.popup_visibility,
+            claude.kind(),
+            &claude_v1,
+        )[0]
+        .clone();
+
+        // Stage across multiple snapshots in one batch, including an overwrite
+        // that drops `pool-a` and a duplicate discovery.
+        bridge.record_discovered_bricks(codex, &codex_v1);
+        bridge.record_discovered_bricks(codex, &codex_v2);
+        bridge.record_discovered_bricks(claude, &claude_v1);
+        bridge.record_discovered_bricks(codex, &codex_v1);
+
+        // Mid-batch staging must not mutate `ui.settings` or queue settings writes.
+        assert!(
+            !bridge
+                .ui
+                .settings
+                .popup_visibility
+                .bricks
+                .contains_key(&brick_a)
+        );
+        assert!(
+            !bridge
+                .ui
+                .settings
+                .popup_visibility
+                .bricks
+                .contains_key(&brick_b)
+        );
+        assert_eq!(
+            bridge.pending_discovered_bricks,
+            vec![brick_a.clone(), brick_b.clone()]
+        );
+
+        // User hides `pool-a` in Settings while the batch is in flight.
+        let mut user_settings = settings;
+        user_settings
+            .popup_visibility
+            .set_brick(brick_a.clone(), false, false);
+        settings_tx.send(user_settings).unwrap();
+
+        let mut latest_limits = ProviderLimits::default();
+        *latest_limits.get_mut(codex) = codex_v2;
+        *latest_limits.get_mut(claude) = claude_v1;
+
+        // `take_bricks_to_absorb` defers while the user's commit is pending,
+        // leaving staged bricks intact instead of writing against stale settings.
+        assert!(bridge.take_bricks_to_absorb(&latest_limits).is_none());
+        assert_eq!(bridge.pending_discovered_bricks.len(), 2);
+
+        // After `drain_settings()` installs the user's commit, flushing the
+        // staged bricks keeps `pool-a` hidden while adding `pool-b`.
+        let staged_settings = bridge.pending_settings.take().unwrap();
+        bridge.ui.set_settings(staged_settings);
+        let pending = bridge.take_bricks_to_absorb(&latest_limits).unwrap();
+        let mut visibility = bridge.ui.settings.popup_visibility.clone();
+        assert!(apply_discovered_bricks(
+            &mut visibility,
+            &pending,
+            &latest_limits
+        ));
+        assert_eq!(
+            visibility.bricks.get(&brick_a),
+            Some(&PopupSurfaceVisibility::both(false))
+        );
+        assert_eq!(
+            visibility.bricks.get(&brick_b),
+            Some(&PopupSurfaceVisibility::both(true))
+        );
+        assert!(!apply_discovered_bricks(
+            &mut visibility,
+            &[],
+            &latest_limits
+        ));
     }
 }
