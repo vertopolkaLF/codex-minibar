@@ -191,6 +191,8 @@ pub enum WorkerCommand {
     RefreshAutomatic,
     /// Wakes the sibling task after this provider's shared 429 cooldown changes.
     RateLimitPauseChanged,
+    /// The first quota update is queued and any accompanying pause recorded.
+    LimitsReady,
     ClearUsageData(u64),
     ResumeUsageRefresh(u64),
     SetLimitRefreshInterval(Duration),
@@ -330,13 +332,12 @@ pub fn start_worker(
     }
     let (limit_commands, limit_commands_rx) = mpsc::channel();
     let (usage_commands, usage_commands_rx) = mpsc::channel();
-    let limits_ready = Arc::new(AtomicBool::new(usage_provider.refresh_without_limits()));
+    let limits_ready = usage_provider.refresh_without_limits();
     let rate_limit_pause = Arc::new(Mutex::new(ProviderRateLimitPause::default()));
 
     let limit_join = {
         let options = options.clone();
         let event_sender = event_sender.clone();
-        let limits_ready = Arc::clone(&limits_ready);
         let rate_limit_pause = Arc::clone(&rate_limit_pause);
         let usage_commands = usage_commands.clone();
         thread::spawn(move || {
@@ -386,7 +387,7 @@ pub fn start_worker(
                 WorkerCommand::RefreshAutomatic => {
                     let _ = limit_commands.send(WorkerCommand::RefreshAutomatic);
                 }
-                WorkerCommand::RateLimitPauseChanged => {}
+                WorkerCommand::RateLimitPauseChanged | WorkerCommand::LimitsReady => {}
                 WorkerCommand::ClearUsageData(generation) => {
                     let _ = usage_commands.send(WorkerCommand::ClearUsageData(generation));
                 }
@@ -455,7 +456,7 @@ fn run_limit_task(
     options: WorkerOptions,
     commands: Receiver<WorkerCommand>,
     events: Sender<WorkerEvent>,
-    limits_ready: Arc<AtomicBool>,
+    mut limits_ready: bool,
     rate_limit_pause: Arc<Mutex<ProviderRateLimitPause>>,
     usage_commands: Sender<WorkerCommand>,
 ) {
@@ -491,6 +492,7 @@ fn run_limit_task(
             // a regular deadline only when no rate-limit pause is active.
             let _ = events.send(WorkerEvent::RequestStarted(RequestKind::Limits));
             let mut rate_limited = false;
+            let mut published_limits = false;
             match tick(
                 &mut provider,
                 activator.as_deref_mut(),
@@ -507,12 +509,9 @@ fn run_limit_task(
                         ));
                     }
                     for event in worker_events {
-                        let is_limits_update = matches!(event, WorkerEvent::LimitsUpdated(_));
-                        let _ = events.send(event);
-                        // The usage task may start only after the first quota event
-                        // has been placed in the UI queue.
-                        if is_limits_update {
-                            limits_ready.store(true, Ordering::Release);
+                        let is_update = matches!(event, WorkerEvent::LimitsUpdated(_));
+                        if events.send(event).is_ok() && is_update {
+                            published_limits = true;
                         }
                     }
                     let _ = events.send(WorkerEvent::RequestFinished(RequestKind::Limits));
@@ -527,11 +526,17 @@ fn run_limit_task(
             rate_limited |= provider.take_rate_limit_response();
             if rate_limited {
                 let remaining = record_provider_429(&rate_limit_pause, completed_at);
-                let _ = usage_commands.send(WorkerCommand::RateLimitPauseChanged);
                 crate::platform::logger::info(format!(
                     "Provider quota poll received HTTP 429; pausing this provider for {} minutes",
                     remaining.as_secs().div_ceil(60)
                 ));
+            }
+            // A partial 429 opens the gate and signals the pause in one wakeup.
+            if published_limits && !limits_ready {
+                limits_ready = true;
+                let _ = usage_commands.send(WorkerCommand::LimitsReady);
+            } else if rate_limited {
+                let _ = usage_commands.send(WorkerCommand::RateLimitPauseChanged);
             }
             // A manual request may probe during a pause, but a successful
             // probe must not clear or restart the existing cooldown. A new
@@ -609,7 +614,7 @@ fn run_limit_task(
             }
             Ok(WorkerCommand::RefreshAutomatic) => next_poll = Instant::now(),
             Ok(WorkerCommand::Refresh) => manual_refresh_requested = true,
-            Ok(WorkerCommand::RateLimitPauseChanged) => {}
+            Ok(WorkerCommand::RateLimitPauseChanged | WorkerCommand::LimitsReady) => {}
             Err(RecvTimeoutError::Timeout) => {}
             Ok(WorkerCommand::ClearUsageData(_) | WorkerCommand::ResumeUsageRefresh(_)) => {}
             Ok(
@@ -626,7 +631,7 @@ fn run_usage_task_with_rate_limit(
     options: WorkerOptions,
     commands: Receiver<WorkerCommand>,
     events: Sender<WorkerEvent>,
-    limits_ready: Arc<AtomicBool>,
+    mut limits_ready: bool,
     rate_limit_pause: Arc<Mutex<ProviderRateLimitPause>>,
     limit_commands: Sender<WorkerCommand>,
 ) {
@@ -650,14 +655,10 @@ fn run_usage_task_with_rate_limit(
     #[cfg(not(test))]
     let mut healed_pricing = 0u64;
     let mut paused_after_clear = None::<u64>;
-    while !limits_ready.load(Ordering::Acquire) || !usage_collection_enabled {
-        let command = if usage_collection_enabled {
-            commands.recv_timeout(Duration::from_millis(100))
-        } else {
-            commands.recv().map_err(|_| RecvTimeoutError::Disconnected)
-        };
-        match command {
-            Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
+    while !limits_ready || !usage_collection_enabled {
+        match commands.recv() {
+            Ok(WorkerCommand::Shutdown) | Err(_) => return,
+            Ok(WorkerCommand::LimitsReady) => limits_ready = true,
             Ok(WorkerCommand::SetUsageCollectionEnabled(enabled)) => {
                 if enabled && !usage_collection_enabled {
                     usage_collection_enabled = true;
@@ -708,7 +709,6 @@ fn run_usage_task_with_rate_limit(
                     next_refresh = Instant::now();
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
         }
     }
 
@@ -894,6 +894,7 @@ fn run_usage_task_with_rate_limit(
                 | WorkerCommand::SetAutomaticActivationSecondary(_)
                 | WorkerCommand::SetScheduledActivations(_)
                 | WorkerCommand::SetAutoActivationPauses(_)
+                | WorkerCommand::LimitsReady
                 | WorkerCommand::RateLimitPauseChanged,
             ) => {}
         }
@@ -908,7 +909,7 @@ fn run_usage_task(
     usage_collection_enabled: bool,
     commands: Receiver<WorkerCommand>,
     events: Sender<WorkerEvent>,
-    limits_ready: Arc<AtomicBool>,
+    limits_ready: bool,
 ) {
     let (limit_commands, _limit_commands_rx) = mpsc::channel();
     run_usage_task_with_rate_limit(
@@ -1116,7 +1117,7 @@ fn activation_confirm_gap() -> Duration {
 }
 
 /// A just-started 5-hour window still looks unactivated on one sample
-/// (`0–1%` used and `reset ≈ now + 5h`). Wait, read again, and only then
+/// (`0Ã¢â‚¬â€œ1%` used and `reset Ã¢â€°Ë† now + 5h`). Wait, read again, and only then
 /// decide whether the deadline froze.
 fn confirm_unactivated_session(
     provider: &mut impl LimitProvider,
@@ -1263,6 +1264,113 @@ mod tests {
     }
 
     #[test]
+    fn repeated_quota_updates_only_wake_a_waiting_usage_task_once() {
+        let directory = tempfile::tempdir().unwrap();
+        for initially_ready in [false, true] {
+            let (commands, rx) = mpsc::channel();
+            let (events, received) = mpsc::channel();
+            let (usage, notifications) = mpsc::channel();
+            commands.send(WorkerCommand::Refresh).unwrap();
+            commands.send(WorkerCommand::Shutdown).unwrap();
+            run_limit_task(
+                ScriptedProvider::new(vec![limits_at(15, 0)]),
+                None,
+                WorkerOptions {
+                    activation_path: directory.path().join("activation.toml"),
+                    automatic_activation: false,
+                    automatic_activation_secondary: false,
+                    schedules: Vec::new(),
+                    pauses: Vec::new(),
+                    history_retention_days: 30,
+                    usage_refresh_interval: Duration::from_secs(300),
+                    usage_collection_enabled: true,
+                    limit_refresh_interval: Duration::from_secs(300),
+                },
+                rx,
+                events,
+                initially_ready,
+                Arc::new(Mutex::new(ProviderRateLimitPause::default())),
+                usage,
+            );
+            assert_eq!(
+                received
+                    .try_iter()
+                    .filter(|event| matches!(event, WorkerEvent::LimitsUpdated(_)))
+                    .count(),
+                2
+            );
+            if !initially_ready {
+                assert_eq!(
+                    notifications.try_recv().unwrap(),
+                    WorkerCommand::LimitsReady
+                );
+            }
+            assert!(notifications.try_iter().next().is_none());
+        }
+    }
+
+    #[test]
+    fn usage_gate_obeys_queued_commands_in_order() {
+        use WorkerCommand::*;
+        for (queue, expected) in [
+            (vec![Shutdown, LimitsReady], 0),
+            (vec![RateLimitPauseChanged, Shutdown], 0),
+            (
+                vec![SetUsageCollectionEnabled(false), LimitsReady, Shutdown],
+                0,
+            ),
+            (
+                vec![
+                    SetUsageCollectionEnabled(false),
+                    LimitsReady,
+                    SetUsageCollectionEnabled(true),
+                    Shutdown,
+                ],
+                1,
+            ),
+            (
+                vec![
+                    ClearUsageData(7),
+                    LimitsReady,
+                    ResumeUsageRefresh(6),
+                    Shutdown,
+                ],
+                0,
+            ),
+            (
+                vec![
+                    ClearUsageData(7),
+                    LimitsReady,
+                    ResumeUsageRefresh(7),
+                    Shutdown,
+                ],
+                1,
+            ),
+        ] {
+            let (commands, rx) = mpsc::channel();
+            let (events, _received) = mpsc::channel();
+            for command in queue {
+                commands.send(command).unwrap();
+            }
+            drop(commands);
+            let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            run_usage_task(
+                CountingUsageProvider {
+                    refreshes: Arc::clone(&refreshes),
+                    refresh_without_limits: false,
+                },
+                30,
+                Duration::from_secs(300),
+                true,
+                rx,
+                events,
+                false,
+            );
+            assert_eq!(refreshes.load(Ordering::SeqCst), expected);
+        }
+    }
+
+    #[test]
     fn automatic_resume_refresh_preserves_pause_after_a_partial_429_result() {
         struct PartialProvider(Arc<std::sync::atomic::AtomicUsize>);
         impl LimitProvider for PartialProvider {
@@ -1281,7 +1389,6 @@ mod tests {
         let (usage_tx, usage_rx) = mpsc::channel();
         let pause = Arc::new(Mutex::new(ProviderRateLimitPause::default()));
         let task_pause = Arc::clone(&pause);
-        let ready = Arc::new(AtomicBool::new(false));
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let task_calls = Arc::clone(&calls);
         let task = thread::spawn(move || {
@@ -1301,14 +1408,14 @@ mod tests {
                 },
                 commands_rx,
                 events_tx,
-                ready,
+                false,
                 task_pause,
                 usage_tx,
             )
         });
         assert!(matches!(
             usage_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
-            WorkerCommand::RateLimitPauseChanged
+            WorkerCommand::LimitsReady
         ));
         assert!(active_rate_limit_pause(&pause, Instant::now()).is_some());
         assert!(
@@ -1323,6 +1430,7 @@ mod tests {
         commands_tx.send(WorkerCommand::Shutdown).unwrap();
         task.join().unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(usage_rx.try_iter().next().is_none());
     }
 
     #[test]
@@ -2109,7 +2217,6 @@ mod tests {
     fn manual_refresh_immediately_scans_for_missing_usage() {
         let (commands_tx, commands_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
-        let limits_ready = Arc::new(AtomicBool::new(true));
         let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let provider = CountingUsageProvider {
             refreshes: Arc::clone(&refreshes),
@@ -2123,7 +2230,7 @@ mod tests {
                 true,
                 commands_rx,
                 events_tx,
-                limits_ready,
+                true,
             );
         });
 
@@ -2185,8 +2292,6 @@ mod tests {
         // Queue the barrier before startup: next_refresh is already due when
         // limits become ready, making this exercise an expired scan deadline.
         tx.send(WorkerCommand::ClearUsageData(1)).unwrap();
-        let ready = Arc::new(AtomicBool::new(false));
-        let worker_ready = Arc::clone(&ready);
         let task = thread::spawn(move || {
             run_usage_task(
                 provider,
@@ -2195,11 +2300,11 @@ mod tests {
                 true,
                 rx,
                 events,
-                worker_ready,
+                false,
             );
         });
         recv_cleared(&received, 1);
-        ready.store(true, Ordering::Release);
+        tx.send(WorkerCommand::LimitsReady).unwrap();
         thread::sleep(Duration::from_millis(200));
         tx.send(WorkerCommand::Shutdown).unwrap();
         task.join().unwrap();
@@ -2215,13 +2320,11 @@ mod tests {
     fn clear_pauses_pre_limits_worker_until_resume_then_rescans() {
         let (commands_tx, commands_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
-        let limits_ready = Arc::new(AtomicBool::new(false));
         let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let provider = CountingUsageProvider {
             refreshes: Arc::clone(&refreshes),
             refresh_without_limits: false,
         };
-        let ready = Arc::clone(&limits_ready);
         let task = thread::spawn(move || {
             run_usage_task(
                 provider,
@@ -2230,7 +2333,7 @@ mod tests {
                 true,
                 commands_rx,
                 events_tx,
-                ready,
+                false,
             );
         });
 
@@ -2238,7 +2341,7 @@ mod tests {
         commands_tx.send(WorkerCommand::ClearUsageData(7)).unwrap();
         recv_cleared(&events_rx, 7);
 
-        limits_ready.store(true, Ordering::Release);
+        commands_tx.send(WorkerCommand::LimitsReady).unwrap();
         thread::sleep(Duration::from_millis(400));
         assert_eq!(refreshes.load(Ordering::SeqCst), 0, "scanned while paused");
 
@@ -2283,7 +2386,7 @@ mod tests {
                 false,
                 commands_rx,
                 events_tx,
-                Arc::new(AtomicBool::new(true)),
+                true,
             );
         });
         commands_tx.send(WorkerCommand::ClearUsageData(1)).unwrap();
@@ -2340,7 +2443,6 @@ mod tests {
     fn disabled_usage_collection_stays_idle_until_enabled() {
         let (commands_tx, commands_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
-        let limits_ready = Arc::new(AtomicBool::new(true));
         let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let provider = CountingUsageProvider {
             refreshes: Arc::clone(&refreshes),
@@ -2354,7 +2456,7 @@ mod tests {
                 false,
                 commands_rx,
                 events_tx,
-                limits_ready,
+                true,
             );
         });
 
@@ -2382,7 +2484,6 @@ mod tests {
     fn unrelated_commands_do_not_restart_usage_scan_or_republish_cache() {
         let (commands_tx, commands_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
-        let limits_ready = Arc::new(AtomicBool::new(true));
         let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let provider = CountingUsageProvider {
             refreshes: Arc::clone(&refreshes),
@@ -2396,7 +2497,7 @@ mod tests {
                 true,
                 commands_rx,
                 events_tx,
-                limits_ready,
+                true,
             );
         });
 
@@ -2435,7 +2536,6 @@ mod tests {
     fn changed_history_range_reloads_cache_and_scans_once() {
         let (commands_tx, commands_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
-        let limits_ready = Arc::new(AtomicBool::new(true));
         let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let provider = CountingUsageProvider {
             refreshes: Arc::clone(&refreshes),
@@ -2449,7 +2549,7 @@ mod tests {
                 true,
                 commands_rx,
                 events_tx,
-                limits_ready,
+                true,
             );
         });
 
@@ -2473,13 +2573,11 @@ mod tests {
     fn cached_usage_is_published_before_first_limits_update() {
         let (commands_tx, commands_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
-        let limits_ready = Arc::new(AtomicBool::new(false));
         let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let provider = CountingUsageProvider {
             refreshes: Arc::clone(&refreshes),
             refresh_without_limits: false,
         };
-        let task_limits_ready = Arc::clone(&limits_ready);
         let task = thread::spawn(move || {
             run_usage_task(
                 provider,
@@ -2488,7 +2586,7 @@ mod tests {
                 true,
                 commands_rx,
                 events_tx,
-                task_limits_ready,
+                false,
             );
         });
 
@@ -2506,7 +2604,7 @@ mod tests {
         assert!(no_usage_update(&events_rx, Duration::from_millis(200)));
         assert_eq!(refreshes.load(Ordering::SeqCst), 0);
 
-        limits_ready.store(true, Ordering::Release);
+        commands_tx.send(WorkerCommand::LimitsReady).unwrap();
         assert!(recv_usage_update(&events_rx));
         assert_eq!(refreshes.load(Ordering::SeqCst), 1);
 
@@ -2554,7 +2652,7 @@ mod tests {
                 true,
                 rx,
                 events,
-                Arc::new(AtomicBool::new(true)),
+                true,
             )
         });
         let wait_for_scan = |expected| {
@@ -2626,7 +2724,7 @@ mod tests {
                 true,
                 rx,
                 events,
-                Arc::new(AtomicBool::new(true)),
+                true,
             )
         });
         let deadline = Instant::now() + Duration::from_secs(3);
