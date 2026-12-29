@@ -115,6 +115,13 @@ impl KiroClient {
     }
 
     fn read_cached_usage_limits(&self) -> Result<RateLimits> {
+        self.read_cached_usage_limits_with(local_runtime_metadata)
+    }
+
+    fn read_cached_usage_limits_with(
+        &self,
+        load_metadata: impl FnOnce() -> KiroRuntimeMetadata,
+    ) -> Result<RateLimits> {
         let path = self
             .state_path
             .as_deref()
@@ -125,22 +132,9 @@ impl KiroClient {
             ));
         }
 
-        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .context("Could not open Kiro IDE's local usage cache read-only")?;
-        connection
-            .busy_timeout(Duration::from_millis(750))
-            .context("Could not wait for Kiro IDE's usage cache")?;
-        let raw: String = connection
-            .query_row(
-                "SELECT value FROM ItemTable WHERE key = ?1",
-                params![STATE_KEY],
-                |row| row.get(0),
-            )
-            .context("Kiro IDE has not saved its local usage state yet")?;
-        let state: Value = serde_json::from_str(&raw)
-            .context("Kiro IDE's local usage state has an unsupported format")?;
-        let usage_state = state
-            .get(USAGE_STATE_KEY)
+        let usage_state = read_cached_usage_state(path)?;
+        let usage_state = usage_state
+            .as_ref()
             .and_then(Value::as_object)
             .ok_or_else(|| {
                 anyhow!(
@@ -174,7 +168,7 @@ impl KiroClient {
             .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
             .map(|value| value.with_timezone(&Utc));
         let duration_minutes = resets_at.and_then(month_duration_minutes);
-        let metadata = local_runtime_metadata();
+        let metadata = load_metadata();
 
         Ok(RateLimits {
             sampled_at,
@@ -189,6 +183,50 @@ impl KiroClient {
             ..RateLimits::default()
         })
     }
+}
+
+/// Reads and selectively parses only the top-level `USAGE_STATE_KEY` entry from
+/// Kiro's `state.vscdb`, closing the read-only SQLite connection before JSON
+/// parsing and any subsequent log I/O.
+fn read_cached_usage_state(path: &Path) -> Result<Option<Value>> {
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .context("Could not open Kiro IDE's local usage cache read-only")?;
+    connection
+        .busy_timeout(Duration::from_millis(750))
+        .context("Could not wait for Kiro IDE's usage cache")?;
+    let raw: String = connection
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key = ?1",
+            params![STATE_KEY],
+            |row| row.get(0),
+        )
+        .context("Kiro IDE has not saved its local usage state yet")?;
+    drop(connection);
+    parse_cached_usage_state(&raw).context("Kiro IDE's local usage state has an unsupported format")
+}
+
+#[derive(Deserialize)]
+struct CachedAgentState {
+    // Must stay identical to `USAGE_STATE_KEY` (verified by unit tests).
+    #[serde(rename = "kiro.resourceNotifications.usageState")]
+    usage_state: Option<Value>,
+}
+
+/// Fast path avoids building a full `Value` tree for unrelated keys by using
+/// serde's derived unknown-field skipping (`IgnoredAny`, which validates JSON
+/// syntax for ignored fields without `Value` numeric range checks). Falls back
+/// to full `Value` decoding for non-object roots (guarding against positional
+/// array deserialization) and any fast-path error such as duplicate keys.
+fn parse_cached_usage_state(raw: &str) -> serde_json::Result<Option<Value>> {
+    if raw.trim_ascii_start().starts_with('{')
+        && let Ok(state) = serde_json::from_str::<CachedAgentState>(raw)
+    {
+        return Ok(state.usage_state);
+    }
+    let mut state: Value = serde_json::from_str(raw)?;
+    Ok(state
+        .as_object_mut()
+        .and_then(|map| map.remove(USAGE_STATE_KEY)))
 }
 
 /// Kiro CLI can still identify its account after the IDE's older shared token
@@ -1342,6 +1380,387 @@ mod tests {
             serde_json::json!("not-a-date"),
         ] {
             assert_eq!(timestamp_value(&value), None);
+        }
+    }
+
+    fn write_state_db_raw(path: &Path, raw_json: &str) {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute(
+                "CREATE TABLE IF NOT EXISTS ItemTable(key TEXT PRIMARY KEY, value TEXT)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO ItemTable VALUES (?1, ?2)",
+                params![STATE_KEY, raw_json],
+            )
+            .unwrap();
+    }
+
+    fn write_synthetic_state_db(path: &Path, extra_keys: usize) -> usize {
+        let mut json_blob = String::from("{");
+        for k in 0..extra_keys {
+            use std::fmt::Write as _;
+            let _ = write!(
+                json_blob,
+                r#""kiro.ext.cache.item.{k}":{{"idx":{k},"history":["aaaaaaaaaaaaaaaaaaaaaaaa","bbbbbbbbbbbbbbbbbbbbbbbb","cccccccccccccccccccccccc"],"meta":{{"ok":true,"score":{k}}}}},"#
+            );
+        }
+        json_blob.push_str(
+            r#""kiro.resourceNotifications.usageState":{"timestamp":1798440000000,"usageBreakdowns":[{"resourceType":"CREDIT","currentUsage":42.5,"usageLimit":500.0,"resetDate":"2027-01-01T00:00:00Z"}]}}"#,
+        );
+        let len = json_blob.len();
+        write_state_db_raw(path, &json_blob);
+        len
+    }
+
+    #[test]
+    fn cached_usage_limits_extract_strings_unsupported_fields_and_escaped_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.vscdb");
+        let raw = r#"{
+            "unrelated.nested": {"kiro.resourceNotifications.usageState": {"timestamp": 1, "usageBreakdowns": []}},
+            "unrelated.big": [1, "two", {"three": [true, false, null]}],
+            "kiro\u002eresourceNotifications.usageState": {
+                "timestamp": 1709251200000,
+                "futureTopField": {"nested": [1, 2, 3]},
+                "usageBreakdowns": [
+                    {"resourceType": "OTHER", "currentUsage": 999, "usageLimit": 1},
+                    {
+                        "displayName": "Monthly Credits",
+                        "currentUsage": "12.75",
+                        "usageLimit": "150",
+                        "resetDate": "2024-03-01T03:00:00+03:00",
+                        "unsupportedBreakdownField": "ignored"
+                    }
+                ]
+            }
+        }"#;
+        write_state_db_raw(&db_path, raw);
+        let before = fs::read(&db_path).unwrap();
+        let client = KiroClient {
+            state_path: Some(db_path.clone()),
+            ..KiroClient::default()
+        };
+        let limits = client
+            .read_cached_usage_limits_with(|| KiroRuntimeMetadata {
+                user_id: Some("u-1".into()),
+                plan_name: Some("Pro".into()),
+                account_name: Some("ada@example.test".into()),
+            })
+            .unwrap();
+        assert_eq!(fs::read(&db_path).unwrap(), before);
+        assert_eq!(
+            limits.sampled_at,
+            DateTime::<Utc>::from_timestamp_millis(1_709_251_200_000).unwrap()
+        );
+        let amount = limits.secondary_usage_amount.unwrap();
+        assert_eq!(amount.used, 12.75);
+        assert_eq!(amount.limit, 150.0);
+        assert_eq!(limits.secondary.used_percent, Some(9));
+        assert_eq!(
+            limits.secondary.resets_at,
+            Some("2024-03-01T00:00:00Z".parse().unwrap())
+        );
+        assert_eq!(limits.secondary.duration_minutes, Some(29 * 24 * 60));
+        assert_eq!(limits.plan_type.as_deref(), Some("Pro"));
+        assert_eq!(limits.account_name.as_deref(), Some("ada@example.test"));
+    }
+
+    #[test]
+    fn cached_usage_limits_match_value_last_key_wins_on_duplicate_usage_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.vscdb");
+        let client = KiroClient {
+            state_path: Some(db_path.clone()),
+            ..KiroClient::default()
+        };
+
+        // Second valid occurrence overrides first valid occurrence.
+        write_state_db_raw(
+            &db_path,
+            r#"{
+                "kiro.resourceNotifications.usageState": {"timestamp": 1000, "usageBreakdowns": [{"resourceType": "CREDIT", "currentUsage": 1, "usageLimit": 10}]},
+                "other": "ignored",
+                "kiro.resourceNotifications.usageState": {"timestamp": 2000, "usageBreakdowns": [{"resourceType": "CREDIT", "currentUsage": 25, "usageLimit": 100}]}
+            }"#,
+        );
+        let limits = client
+            .read_cached_usage_limits_with(KiroRuntimeMetadata::default)
+            .unwrap();
+        assert_eq!(limits.sampled_at.timestamp_millis(), 2000);
+        assert_eq!(limits.secondary_usage_amount.unwrap().used, 25.0);
+
+        // Second valid occurrence overrides an earlier non-object value.
+        write_state_db_raw(
+            &db_path,
+            r#"{
+                "kiro.resourceNotifications.usageState": null,
+                "kiro.resourceNotifications.usageState": {"timestamp": 3000, "usageBreakdowns": [{"resourceType": "CREDIT", "currentUsage": 5, "usageLimit": 50}]}
+            }"#,
+        );
+        let limits = client
+            .read_cached_usage_limits_with(KiroRuntimeMetadata::default)
+            .unwrap();
+        assert_eq!(limits.sampled_at.timestamp_millis(), 3000);
+        assert_eq!(limits.secondary_usage_amount.unwrap().used, 5.0);
+
+        // Second non-object occurrence overrides an earlier valid value.
+        write_state_db_raw(
+            &db_path,
+            r#"{
+                "kiro.resourceNotifications.usageState": {"timestamp": 3000, "usageBreakdowns": [{"resourceType": "CREDIT", "currentUsage": 5, "usageLimit": 50}]},
+                "kiro.resourceNotifications.usageState": "not-an-object"
+            }"#,
+        );
+        let error = client
+            .read_cached_usage_limits_with(KiroRuntimeMetadata::default)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("has not cached subscription credits yet"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn cached_agent_state_rename_matches_usage_state_key_constant() {
+        let raw = format!(r#"  {{"{USAGE_STATE_KEY}": {{"timestamp": 42}}}}"#);
+        let parsed: CachedAgentState = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed.usage_state,
+            Some(serde_json::json!({"timestamp": 42}))
+        );
+        assert_eq!(parse_cached_usage_state(&raw).unwrap(), parsed.usage_state);
+    }
+
+    #[test]
+    fn cached_usage_limits_preserve_errors_for_wrong_root_missing_keys_and_invalid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.vscdb");
+        let client = KiroClient {
+            state_path: Some(db_path.clone()),
+            ..KiroClient::default()
+        };
+
+        // Valid JSON with wrong root type or missing/non-object usageState.
+        for raw in [
+            "[]",
+            r#"[{"timestamp":1000,"usageBreakdowns":[{"resourceType":"CREDIT","currentUsage":1,"usageLimit":10}]}]"#,
+            r#"[{"kiro.resourceNotifications.usageState":{"timestamp":1000,"usageBreakdowns":[{"resourceType":"CREDIT","currentUsage":1,"usageLimit":10}]}}]"#,
+            r#""just-a-string""#,
+            "42",
+            "-7",
+            "3.14",
+            "true",
+            "false",
+            "null",
+            "{}",
+            r#"{"other":{"kiro.resourceNotifications.usageState":{"timestamp":1000}}}"#,
+            r#"{"kiro.resourceNotifications.usageState":null}"#,
+            r#"{"kiro.resourceNotifications.usageState":"oops"}"#,
+            r#"{"kiro.resourceNotifications.usageState":[]}"#,
+            r#"{"kiro.resourceNotifications.usageState":123}"#,
+        ] {
+            write_state_db_raw(&db_path, raw);
+            let error = client
+                .read_cached_usage_limits_with(KiroRuntimeMetadata::default)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("has not cached subscription credits yet"),
+                "raw={raw} error={error}"
+            );
+        }
+
+        // Invalid JSON anywhere in the document (including after a valid usageState).
+        for raw in [
+            "",
+            "not json",
+            "[1, 2, bad]",
+            r#"{"kiro.resourceNotifications.usageState":{"timestamp":1000}"#,
+            r#"{"kiro.resourceNotifications.usageState":{"timestamp":1000,"usageBreakdowns":[]},"bad":[1,]}"#,
+            r#"{"kiro.resourceNotifications.usageState":{"timestamp":1000,"usageBreakdowns":[]}} trailing"#,
+            r#"{"bad":"\x20"}"#,
+            r#"{123:456}"#,
+        ] {
+            write_state_db_raw(&db_path, raw);
+            let error = client
+                .read_cached_usage_limits_with(KiroRuntimeMetadata::default)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("unsupported format"),
+                "raw={raw} error={error}"
+            );
+        }
+
+        // Invalid fields inside usageState preserve existing extraction errors.
+        for (raw, expected) in [
+            (
+                r#"{"kiro.resourceNotifications.usageState":{"timestamp":"1000","usageBreakdowns":[]}}"#,
+                "no valid sample time",
+            ),
+            (
+                r#"{"kiro.resourceNotifications.usageState":{"timestamp":1000,"usageBreakdowns":"nope"}}"#,
+                "no credit breakdowns",
+            ),
+            (
+                r#"{"kiro.resourceNotifications.usageState":{"timestamp":1000,"usageBreakdowns":[{"resourceType":"OTHER","currentUsage":1,"usageLimit":10}]}}"#,
+                "no monthly credit entry",
+            ),
+            (
+                r#"{"kiro.resourceNotifications.usageState":{"timestamp":1000,"usageBreakdowns":[{"resourceType":"CREDIT","currentUsage":-1,"usageLimit":10}]}}"#,
+                "credit usage is unavailable",
+            ),
+            (
+                r#"{"kiro.resourceNotifications.usageState":{"timestamp":1000,"usageBreakdowns":[{"resourceType":"CREDIT","currentUsage":"NaN","usageLimit":10}]}}"#,
+                "credit usage is unavailable",
+            ),
+            (
+                r#"{"kiro.resourceNotifications.usageState":{"timestamp":1000,"usageBreakdowns":[{"resourceType":"CREDIT","currentUsage":1,"usageLimit":0}]}}"#,
+                "credit limit is unavailable",
+            ),
+        ] {
+            write_state_db_raw(&db_path, raw);
+            let error = client
+                .read_cached_usage_limits_with(KiroRuntimeMetadata::default)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "raw={raw} error={error}");
+        }
+
+        // Non-TEXT value in ItemTable preserves SQLite read error context.
+        {
+            let connection = Connection::open(&db_path).unwrap();
+            connection
+                .execute(
+                    "INSERT OR REPLACE INTO ItemTable VALUES (?1, ?2)",
+                    params![STATE_KEY, &[0xFF_u8, 0xFE_u8][..]],
+                )
+                .unwrap();
+        }
+        let error = client
+            .read_cached_usage_limits_with(KiroRuntimeMetadata::default)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("has not saved its local usage state yet"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn cached_usage_limits_release_sqlite_before_log_metadata_io_and_reflect_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.vscdb");
+        write_synthetic_state_db(&db_path, 20);
+        let client = KiroClient {
+            state_path: Some(db_path.clone()),
+            ..KiroClient::default()
+        };
+
+        // Verify no SQLite read lock is held when metadata log I/O executes.
+        let limits = client
+            .read_cached_usage_limits_with(|| {
+                let writer = Connection::open(&db_path).unwrap();
+                writer.busy_timeout(Duration::from_millis(0)).unwrap();
+                writer.execute_batch("BEGIN EXCLUSIVE; COMMIT;").unwrap();
+                KiroRuntimeMetadata {
+                    plan_name: Some("Pro".into()),
+                    ..KiroRuntimeMetadata::default()
+                }
+            })
+            .unwrap();
+        assert_eq!(limits.secondary_usage_amount.unwrap().used, 42.5);
+        assert_eq!(limits.plan_type.as_deref(), Some("Pro"));
+
+        // Verify subsequent reads reflect updated DB contents (no stale cache).
+        write_state_db_raw(
+            &db_path,
+            r#"{"kiro.resourceNotifications.usageState":{"timestamp":1798440005000,"usageBreakdowns":[{"resourceType":"CREDIT","currentUsage":99.0,"usageLimit":500.0}]}}"#,
+        );
+        let updated = client
+            .read_cached_usage_limits_with(KiroRuntimeMetadata::default)
+            .unwrap();
+        assert_eq!(updated.secondary_usage_amount.unwrap().used, 99.0);
+        assert_eq!(updated.plan_type, None);
+    }
+
+    #[test]
+    #[ignore = "manual synthetic benchmark for Kiro state.vscdb cache parsing"]
+    fn bench_synthetic_cached_usage_limits() {
+        for (label, extra_keys, warmup, iters) in [
+            ("small (600 keys ~100KB)", 600, 3, 25),
+            ("large (30000 keys ~5MB)", 30_000, 2, 11),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("state.vscdb");
+            let json_bytes = write_synthetic_state_db(&db_path, extra_keys);
+            let client = KiroClient {
+                state_path: Some(db_path.clone()),
+                ..KiroClient::default()
+            };
+            for _ in 0..warmup {
+                let limits = client
+                    .read_cached_usage_limits_with(KiroRuntimeMetadata::default)
+                    .unwrap();
+                assert_eq!(limits.secondary_usage_amount.unwrap().used, 42.5);
+            }
+            let mut samples_ms = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let start = Instant::now();
+                let limits = client
+                    .read_cached_usage_limits_with(KiroRuntimeMetadata::default)
+                    .unwrap();
+                samples_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(limits.secondary_usage_amount.unwrap().limit, 500.0);
+            }
+            samples_ms.sort_by(f64::total_cmp);
+            let median = samples_ms[samples_ms.len() / 2];
+            let min = samples_ms[0];
+            let max = *samples_ms.last().unwrap();
+            let mean = samples_ms.iter().sum::<f64>() / samples_ms.len() as f64;
+            eprintln!(
+                "BENCH e2e {label} ({json_bytes} bytes): median={median:.3}ms mean={mean:.3}ms min={min:.3}ms max={max:.3}ms (iters={iters})"
+            );
+
+            // Also compare pure JSON parse (Value DOM vs selective CachedUsageState) on the exact same blob.
+            let connection =
+                Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let raw: String = connection
+                .query_row(
+                    "SELECT value FROM ItemTable WHERE key = ?1",
+                    params![STATE_KEY],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            drop(connection);
+            let mut dom_ms = Vec::with_capacity(iters);
+            let mut sel_ms = Vec::with_capacity(iters);
+            for _ in 0..warmup {
+                let _ = serde_json::from_str::<Value>(&raw).unwrap();
+                let _ = parse_cached_usage_state(&raw).unwrap();
+            }
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                let dom: Value = serde_json::from_str(&raw).unwrap();
+                dom_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                let t1 = Instant::now();
+                let sel = parse_cached_usage_state(&raw).unwrap();
+                sel_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(dom.get(USAGE_STATE_KEY), sel.as_ref());
+            }
+            dom_ms.sort_by(f64::total_cmp);
+            sel_ms.sort_by(f64::total_cmp);
+            eprintln!(
+                "BENCH json-only {label}: full_value_median={:.3}ms selective_median={:.3}ms speedup={:.2}x",
+                dom_ms[dom_ms.len() / 2],
+                sel_ms[sel_ms.len() / 2],
+                dom_ms[dom_ms.len() / 2] / sel_ms[sel_ms.len() / 2],
+            );
         }
     }
 }
