@@ -1,8 +1,11 @@
-use std::time::Duration;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use super::formatting::credits_display_value;
 use crate::{
-    providers::instances::{ProviderId, ProviderInstance},
+    providers::instances::{AccountGroupKind, ProviderId, ProviderInstance},
     providers::registry::{
         LimitSectionKind, ProviderKind, credits_brick_id, limit_section_brick_id, resets_brick_id,
         usage_brick_id,
@@ -96,33 +99,54 @@ pub(super) fn provider_tab_views(
     instances: &[ProviderInstance],
     mode: PopupTabMode,
 ) -> Vec<PopupView> {
-    let enabled = instances
-        .iter()
-        .filter(|instance| instance.enabled)
-        .collect::<Vec<_>>();
-    let mut views = Vec::with_capacity(enabled.len());
-    for instance in &enabled {
-        let peers = enabled
-            .iter()
-            .filter(|other| instance.same_group(other))
-            .collect::<Vec<_>>();
-        let view = if peers.len() >= 2 {
-            if instance.group_name().is_some() {
-                PopupView::Accounts(peers[0].provider_id())
-            } else {
-                match mode {
-                    PopupTabMode::GroupedSwitcher => PopupView::Accounts(peers[0].provider_id()),
-                    PopupTabMode::GroupedStacked => PopupView::Group(instance.driver),
-                    PopupTabMode::Separate => PopupView::Provider(instance.provider_id()),
-                }
-            }
-        } else {
-            PopupView::Provider(instance.provider_id())
+    let mut views = Vec::new();
+    let mut group_slots: HashMap<(ProviderKind, Option<&str>), usize> = HashMap::new();
+    let mut seen_providers = (instances.len() > 16).then(HashSet::new);
+    let mut has_duplicate = false;
+
+    for instance in instances.iter().filter(|instance| instance.enabled) {
+        let group_key = match instance.group_kind() {
+            AccountGroupKind::Standalone => None,
+            AccountGroupKind::Shared if mode == PopupTabMode::Separate => None,
+            AccountGroupKind::Shared => Some((instance.driver, None)),
+            AccountGroupKind::Named(name) => Some((instance.driver, Some(name))),
         };
-        if !views.contains(&view) {
-            views.push(view);
+
+        if let Some(key) = group_key {
+            if let Some(&index) = group_slots.get(&key) {
+                if let PopupView::Provider(anchor) = views[index] {
+                    views[index] = if key.1.is_some() || mode == PopupTabMode::GroupedSwitcher {
+                        PopupView::Accounts(anchor)
+                    } else {
+                        PopupView::Group(instance.driver)
+                    };
+                }
+                continue;
+            }
+            group_slots.insert(key, views.len());
         }
+
+        let id = instance.provider_id();
+        let duplicate = match seen_providers.as_mut() {
+            Some(seen) => !seen.insert(id),
+            None => views.iter().any(|view| {
+                matches!(
+                    view,
+                    PopupView::Provider(seen) | PopupView::Accounts(seen) if *seen == id
+                )
+            }),
+        };
+        if duplicate {
+            has_duplicate = true;
+        }
+        views.push(PopupView::Provider(id));
     }
+
+    if has_duplicate {
+        let mut emitted = HashSet::with_capacity(views.len());
+        views.retain(|view| emitted.insert(*view));
+    }
+
     views
 }
 

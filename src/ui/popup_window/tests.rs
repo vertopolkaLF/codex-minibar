@@ -2307,3 +2307,294 @@ fn quota_history_card_collects_session_weekly_and_additional_series_per_provider
     assert!(multi_entries[0].label.starts_with("Work · "));
     assert!(multi_entries[3].label.starts_with("Personal · "));
 }
+
+fn reference_provider_tab_views(
+    instances: &[ProviderInstance],
+    mode: PopupTabMode,
+) -> Vec<PopupView> {
+    let enabled = instances
+        .iter()
+        .filter(|instance| instance.enabled)
+        .collect::<Vec<_>>();
+    let mut views = Vec::with_capacity(enabled.len());
+    for instance in &enabled {
+        let peers = enabled
+            .iter()
+            .filter(|other| instance.same_group(other))
+            .collect::<Vec<_>>();
+        let view = if peers.len() >= 2 {
+            if instance.group_name().is_some() {
+                PopupView::Accounts(peers[0].provider_id())
+            } else {
+                match mode {
+                    PopupTabMode::GroupedSwitcher => PopupView::Accounts(peers[0].provider_id()),
+                    PopupTabMode::GroupedStacked => PopupView::Group(instance.driver),
+                    PopupTabMode::Separate => PopupView::Provider(instance.provider_id()),
+                }
+            }
+        } else {
+            PopupView::Provider(instance.provider_id())
+        };
+        if !views.contains(&view) {
+            views.push(view);
+        }
+    }
+    views
+}
+
+fn reference_in_multi_account_group(
+    instances: &[ProviderInstance],
+    instance: &ProviderInstance,
+) -> bool {
+    !instance.is_standalone()
+        && instances
+            .iter()
+            .filter(|other| other.enabled && instance.same_group(other))
+            .count()
+            >= 2
+}
+
+fn assert_tabs_and_groups_match_reference(instances: &[ProviderInstance], label: &str) {
+    for mode in PopupTabMode::ALL.iter().copied() {
+        let actual = provider_tab_views(instances, mode);
+        let expected = reference_provider_tab_views(instances, mode);
+        assert_eq!(actual, expected, "{label} mode={mode:?}");
+        assert_eq!(
+            actual.iter().map(|tab| tab.key()).collect::<Vec<_>>(),
+            expected.iter().map(|tab| tab.key()).collect::<Vec<_>>(),
+            "{label} keys mode={mode:?}",
+        );
+    }
+    for (index, instance) in instances.iter().enumerate() {
+        assert_eq!(
+            in_multi_account_group(instances, instance),
+            reference_in_multi_account_group(instances, instance),
+            "{label} in_multi_account_group index={index} id={}",
+            instance.id,
+        );
+    }
+}
+
+#[test]
+fn provider_tab_views_and_multi_account_group_match_reference_on_edge_cases() {
+    // Empty list.
+    assert_tabs_and_groups_match_reference(&[], "empty");
+    for mode in PopupTabMode::ALL.iter().copied() {
+        assert!(provider_tab_views(&[], mode).is_empty());
+    }
+
+    // All disabled across shared, named and standalone.
+    let mut all_disabled = vec![
+        ProviderInstance::primary(ProviderKind::Codex),
+        ProviderInstance::new(ProviderKind::Codex, "Disabled Shared"),
+        ProviderInstance::new(ProviderKind::Codex, "Disabled Named A"),
+        ProviderInstance::new(ProviderKind::Codex, "Disabled Named B"),
+        ProviderInstance::new(ProviderKind::Claude, "Disabled Standalone"),
+    ];
+    all_disabled[2].account_group = "Team".into();
+    all_disabled[3].account_group = "Team".into();
+    all_disabled[4].standalone = true;
+    for instance in &mut all_disabled {
+        instance.enabled = false;
+    }
+    assert_tabs_and_groups_match_reference(&all_disabled, "all_disabled");
+
+    // Disabled leading member, whitespace-trimmed named groups, standalone +
+    // named precedence, single-member named group, and cross-driver scopes.
+    let mut mixed = Vec::new();
+    let mut disabled_lead = ProviderInstance::new(ProviderKind::Codex, "Lead Disabled");
+    disabled_lead.enabled = false;
+    mixed.push(disabled_lead);
+
+    let mut whitespace_shared_a = ProviderInstance::new(ProviderKind::Codex, "WS Shared A");
+    whitespace_shared_a.account_group = "   ".into();
+    mixed.push(whitespace_shared_a);
+
+    let mut whitespace_standalone = ProviderInstance::new(ProviderKind::Codex, "WS Standalone");
+    whitespace_standalone.account_group = "\t ".into();
+    whitespace_standalone.standalone = true;
+    mixed.push(whitespace_standalone);
+
+    let mut named_disabled = ProviderInstance::new(ProviderKind::Codex, "Named Disabled");
+    named_disabled.account_group = "Alpha".into();
+    named_disabled.enabled = false;
+    mixed.push(named_disabled);
+
+    let mut named_a = ProviderInstance::new(ProviderKind::Codex, "Named A");
+    named_a.account_group = " Alpha ".into();
+    named_a.standalone = true; // Named group overrides standalone.
+    mixed.push(named_a);
+
+    let mut named_other_driver = ProviderInstance::new(ProviderKind::Claude, "Claude Alpha");
+    named_other_driver.account_group = "Alpha".into();
+    mixed.push(named_other_driver);
+
+    let mut shared_b = ProviderInstance::new(ProviderKind::Codex, "Shared B");
+    shared_b.account_group.clear();
+    mixed.push(shared_b);
+
+    let mut named_b = ProviderInstance::new(ProviderKind::Codex, "Named B");
+    named_b.account_group = "Alpha".into();
+    mixed.push(named_b);
+
+    let mut named_solo = ProviderInstance::new(ProviderKind::Codex, "Named Solo");
+    named_solo.account_group = "Solo".into();
+    mixed.push(named_solo);
+
+    let mut disabled_solo = ProviderInstance::new(ProviderKind::Codex, "Disabled Solo");
+    disabled_solo.account_group = "Solo".into();
+    disabled_solo.enabled = false;
+    mixed.push(disabled_solo);
+
+    assert_tabs_and_groups_match_reference(&mixed, "mixed_edge_cases");
+}
+
+#[test]
+fn provider_tab_views_cover_all_providers_pairs_inline_spill_and_resorting() {
+    // Every provider driver: singletons, then interleaved pairs.
+    let mut all_single: Vec<_> = ProviderKind::ALL
+        .into_iter()
+        .map(|kind| {
+            let mut instance = ProviderInstance::primary(kind);
+            instance.enabled = true;
+            instance
+        })
+        .collect();
+    assert_tabs_and_groups_match_reference(&all_single, "all_providers_single");
+
+    let second_wave: Vec<_> = ProviderKind::ALL
+        .into_iter()
+        .map(|kind| ProviderInstance::new(kind, format!("{}-2", kind.id())))
+        .collect();
+    all_single.extend(second_wave);
+    assert_tabs_and_groups_match_reference(&all_single, "all_providers_interleaved_pairs");
+
+    // Named pairs spanning inline capacity (8) into HashMap spill (12+ groups),
+    // interleaved with standalone, shared and disabled instances.
+    let mut pairs = Vec::new();
+    for group_index in 0..16 {
+        let driver = ProviderKind::ALL[group_index % ProviderKind::ALL.len()];
+        let mut first = ProviderInstance::new(driver, format!("g{group_index}-a"));
+        first.account_group = format!("team-{group_index}");
+        pairs.push(first);
+    }
+    let mut standalone = ProviderInstance::new(ProviderKind::Codex, "Standalone");
+    standalone.standalone = true;
+    pairs.push(standalone);
+    pairs.push(ProviderInstance::new(ProviderKind::Codex, "Shared-1"));
+    let mut disabled = ProviderInstance::new(ProviderKind::Codex, "Disabled-Mid");
+    disabled.enabled = false;
+    pairs.push(disabled);
+    pairs.push(ProviderInstance::new(ProviderKind::Codex, "Shared-2"));
+    // Add second member for even-numbered groups (pairs) and a 3rd for multiples of 4.
+    for group_index in (0..16).step_by(2) {
+        let driver = ProviderKind::ALL[group_index % ProviderKind::ALL.len()];
+        let mut second = ProviderInstance::new(driver, format!("g{group_index}-b"));
+        second.account_group = format!("team-{group_index}");
+        pairs.push(second);
+        if group_index % 4 == 0 {
+            let mut third = ProviderInstance::new(driver, format!("g{group_index}-c"));
+            third.account_group = format!("team-{group_index}");
+            pairs.push(third);
+        }
+    }
+    assert_tabs_and_groups_match_reference(&pairs, "named_pairs_spill_initial");
+
+    // Re-sort via reverse, rotations, and tab drag reordering.
+    let mut reversed = pairs.clone();
+    reversed.reverse();
+    assert_tabs_and_groups_match_reference(&reversed, "named_pairs_reversed");
+
+    let mut rotated = pairs.clone();
+    for step in [1, 7, 13] {
+        rotated.rotate_left(step);
+        assert_tabs_and_groups_match_reference(&rotated, &format!("named_pairs_rotated_{step}"));
+    }
+
+    for mode in PopupTabMode::ALL.iter().copied() {
+        let mut settings = Settings {
+            instances: pairs.clone(),
+            popup_tab_mode: mode,
+            ..Default::default()
+        };
+        let tabs = provider_tab_views(&settings.instances, mode);
+        assert!(tabs.len() >= 3);
+        let last = *tabs.last().unwrap();
+        let first = tabs[0];
+        let reordered =
+            reordered_instance_ids(&settings.instances, &tabs, last, first).expect("reorder");
+        settings.apply_instance_order(&reordered);
+        assert_tabs_and_groups_match_reference(
+            &settings.instances,
+            &format!("after_tab_reorder_{mode:?}"),
+        );
+    }
+}
+
+#[test]
+fn provider_tab_views_deduplicates_duplicate_provider_ids() {
+    let dup = |driver: ProviderKind, id: &str, standalone: bool, group: &str| {
+        let mut instance = ProviderInstance::new(driver, id);
+        instance.id = id.into();
+        instance.standalone = standalone;
+        instance.account_group = group.into();
+        instance
+    };
+
+    // Small-slice path (<= 16 instances, linear duplicate detection).
+    let duplicate_standalone = vec![
+        dup(ProviderKind::Codex, "dup-s", true, ""),
+        dup(ProviderKind::Codex, "dup-s", true, ""),
+    ];
+    assert_tabs_and_groups_match_reference(&duplicate_standalone, "dup_standalone");
+
+    let duplicate_shared = vec![
+        dup(ProviderKind::Codex, "dup-sh", false, ""),
+        dup(ProviderKind::Codex, "dup-sh", false, ""),
+    ];
+    assert_tabs_and_groups_match_reference(&duplicate_shared, "dup_shared_pair");
+
+    let standalone_then_solo_shared = vec![
+        dup(ProviderKind::Codex, "dup-x", true, ""),
+        dup(ProviderKind::Codex, "dup-x", false, ""),
+    ];
+    assert_tabs_and_groups_match_reference(&standalone_then_solo_shared, "standalone_solo_shared");
+
+    let standalone_then_shared_pair = vec![
+        dup(ProviderKind::Codex, "dup-x", true, ""),
+        dup(ProviderKind::Codex, "dup-x", false, ""),
+        dup(ProviderKind::Codex, "dup-y", false, ""),
+    ];
+    assert_tabs_and_groups_match_reference(&standalone_then_shared_pair, "standalone_shared_pair");
+
+    let shared_pair_then_standalone = vec![
+        dup(ProviderKind::Codex, "dup-x", false, ""),
+        dup(ProviderKind::Codex, "dup-y", false, ""),
+        dup(ProviderKind::Codex, "dup-x", true, ""),
+    ];
+    assert_tabs_and_groups_match_reference(&shared_pair_then_standalone, "shared_pair_standalone");
+
+    let duplicate_named_solo = vec![
+        dup(ProviderKind::Codex, "dup-n", false, "Team A"),
+        dup(ProviderKind::Codex, "dup-n", false, "Team B"),
+    ];
+    assert_tabs_and_groups_match_reference(&duplicate_named_solo, "dup_named_solo");
+
+    let duplicate_named_anchors = vec![
+        dup(ProviderKind::Codex, "dup-anchor", false, "Team A"),
+        dup(ProviderKind::Codex, "other-a", false, "Team A"),
+        dup(ProviderKind::Codex, "dup-anchor", false, "Team B"),
+        dup(ProviderKind::Codex, "other-b", false, "Team B"),
+    ];
+    assert_tabs_and_groups_match_reference(&duplicate_named_anchors, "dup_named_anchors");
+
+    // Large-slice path (> 16 instances, HashSet duplicate detection).
+    let mut large_with_dups: Vec<_> = (0..20)
+        .map(|i| dup(ProviderKind::Claude, &format!("claude-{i}"), true, ""))
+        .collect();
+    large_with_dups.push(dup(ProviderKind::Claude, "claude-3", true, ""));
+    large_with_dups.extend(shared_pair_then_standalone);
+    large_with_dups.extend(duplicate_named_anchors);
+    large_with_dups.push(dup(ProviderKind::Codex, "dup-x", true, ""));
+    assert_tabs_and_groups_match_reference(&large_with_dups, "large_with_dups");
+}

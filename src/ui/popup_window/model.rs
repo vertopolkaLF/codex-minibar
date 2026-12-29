@@ -1362,12 +1362,20 @@ pub(crate) fn in_multi_account_group(
     instances: &[ProviderInstance],
     instance: &ProviderInstance,
 ) -> bool {
-    !instance.is_standalone()
-        && instances
-            .iter()
-            .filter(|other| other.enabled && instance.same_group(other))
-            .count()
-            >= 2
+    let group = instance.group_kind();
+    if matches!(
+        group,
+        crate::providers::instances::AccountGroupKind::Standalone
+    ) {
+        return false;
+    }
+    instances
+        .iter()
+        .filter(|other| {
+            other.enabled && other.driver == instance.driver && other.group_kind() == group
+        })
+        .nth(1)
+        .is_some()
 }
 
 /// Every Home block in its saved position, including hidden ones so they
