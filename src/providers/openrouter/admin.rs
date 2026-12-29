@@ -267,16 +267,14 @@ fn send(request: ureq::Request, body: Option<Value>) -> Result<String> {
         Ok(response) => response
             .into_string()
             .context("read OpenRouter key management response"),
-        Err(ureq::Error::Status(status, response)) => {
-            let body = response.into_string().unwrap_or_default();
-            Err(status_error(status, &body))
-        }
+        Err(ureq::Error::Status(status, response)) => Err(status_error(status, || {
+            response.into_string().unwrap_or_default()
+        })),
         Err(error) => Err(anyhow!(error)).context(crate::i18n::tr("could-not-reach-openrouter")),
     }
 }
 
-fn status_error(status: u16, body: &str) -> anyhow::Error {
-    let message = api_error_message(body);
+fn status_error(status: u16, read_body: impl FnOnce() -> String) -> anyhow::Error {
     match status {
         401 => anyhow!(crate::i18n::tr("openrouter-keys-management-key-rejected")),
         403 => anyhow!(crate::i18n::tr("openrouter-keys-not-a-management-key")),
@@ -284,7 +282,7 @@ fn status_error(status: u16, body: &str) -> anyhow::Error {
         429 => crate::platform::net::rate_limit_error(
             "OpenRouter key management request was rate limited (HTTP 429).",
         ),
-        _ => match message {
+        _ => match api_error_message(&read_body()) {
             Some(message) => anyhow!("OpenRouter: {message} (HTTP {status})"),
             None => anyhow!("OpenRouter returned status {status}. Try again in a moment."),
         },
@@ -582,6 +580,295 @@ mod tests {
             Some("Name is required")
         );
         assert_eq!(api_error_message("not json"), None);
+    }
+
+    #[test]
+    fn status_error_reads_body_only_for_fallback_statuses() {
+        let fixed = [
+            (
+                401,
+                crate::i18n::tr("openrouter-keys-management-key-rejected"),
+                false,
+            ),
+            (
+                403,
+                crate::i18n::tr("openrouter-keys-not-a-management-key"),
+                false,
+            ),
+            (404, crate::i18n::tr("openrouter-keys-key-not-found"), false),
+            (
+                429,
+                "OpenRouter key management request was rate limited (HTTP 429).",
+                true,
+            ),
+        ];
+        for (status, expected, rate_limited) in fixed {
+            let mut called = false;
+            let error = status_error(status, || {
+                called = true;
+                r#"{"error":{"message":"ignored"}}"#.to_owned()
+            });
+            assert!(!called, "status {status} should not read the response body");
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(
+                crate::platform::net::is_rate_limited_error(&error),
+                rate_limited
+            );
+        }
+
+        let mut called = false;
+        let detailed = status_error(503, || {
+            called = true;
+            r#"{"error":{"message":"Upstream busy"}}"#.to_owned()
+        });
+        assert!(called);
+        assert_eq!(detailed.to_string(), "OpenRouter: Upstream busy (HTTP 503)");
+        assert!(!crate::platform::net::is_rate_limited_error(&detailed));
+
+        let mut called = false;
+        let fallback = status_error(500, || {
+            called = true;
+            String::new()
+        });
+        assert!(called);
+        assert_eq!(
+            fallback.to_string(),
+            "OpenRouter returned status 500. Try again in a moment."
+        );
+    }
+
+    #[test]
+    fn send_skips_body_for_fixed_status_errors_and_preserves_other_responses() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+                mpsc,
+            },
+            thread,
+        };
+
+        fn read_request_headers(stream: &std::net::TcpStream) {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                line.clear();
+            }
+        }
+
+        // Fixed-message statuses must return as soon as headers arrive without waiting for the body.
+        for (status, expected, rate_limited) in [
+            (
+                401u16,
+                crate::i18n::tr("openrouter-keys-management-key-rejected"),
+                false,
+            ),
+            (
+                403,
+                crate::i18n::tr("openrouter-keys-not-a-management-key"),
+                false,
+            ),
+            (404, crate::i18n::tr("openrouter-keys-key-not-found"), false),
+            (
+                429,
+                "OpenRouter key management request was rate limited (HTTP 429).",
+                true,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let (release_tx, release_rx) = mpsc::channel();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_request_headers(&stream);
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let _ = stream.flush();
+                let _ = release_rx.recv();
+            });
+            let agent = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(2))
+                .build();
+            let result = send(agent.get(&format!("http://{address}/api/v1/keys")), None);
+            let _ = release_tx.send(());
+            server.join().unwrap();
+
+            let error = result.unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(
+                crate::platform::net::is_rate_limited_error(&error),
+                rate_limited
+            );
+        }
+
+        // Fixed-message statuses also ignore abruptly truncated error bodies.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_request_headers(&stream);
+                write!(
+                    stream,
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{{\"err"
+                )
+                .unwrap();
+            });
+            let agent = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(2))
+                .build();
+            let error =
+                send(agent.get(&format!("http://{address}/api/v1/keys")), None).unwrap_err();
+            server.join().unwrap();
+            assert!(crate::platform::net::is_rate_limited_error(&error));
+        }
+
+        // Other error statuses still read JSON details and fall back cleanly on truncated bodies.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let body = r#"{"error":{"message":"Service degraded"}}"#;
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_request_headers(&stream);
+                write!(
+                    stream,
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            let agent = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(2))
+                .build();
+            let error =
+                send(agent.get(&format!("http://{address}/api/v1/keys")), None).unwrap_err();
+            server.join().unwrap();
+            assert_eq!(error.to_string(), "OpenRouter: Service degraded (HTTP 503)");
+            assert!(!crate::platform::net::is_rate_limited_error(&error));
+        }
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_request_headers(&stream);
+                write!(
+                    stream,
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{{\"error\":"
+                )
+                .unwrap();
+            });
+            let agent = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(2))
+                .build();
+            let error =
+                send(agent.get(&format!("http://{address}/api/v1/keys")), None).unwrap_err();
+            server.join().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "OpenRouter returned status 503. Try again in a moment."
+            );
+        }
+
+        // Success responses still read the full body and fail on truncated bodies.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let body = r#"{"data":[]}"#;
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_request_headers(&stream);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            let agent = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(2))
+                .build();
+            let response = send(agent.get(&format!("http://{address}/api/v1/keys")), None).unwrap();
+            server.join().unwrap();
+            assert_eq!(response, body);
+        }
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_request_headers(&stream);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{{\"data\":"
+                )
+                .unwrap();
+            });
+            let agent = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(2))
+                .build();
+            let error =
+                send(agent.get(&format!("http://{address}/api/v1/keys")), None).unwrap_err();
+            server.join().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("read OpenRouter key management response")
+            );
+        }
+
+        // Mutations are sent once and never retried on error statuses.
+        {
+            use std::io::Read;
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_server = Arc::clone(&hits);
+            let (release_tx, release_rx) = mpsc::channel();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                hits_server.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                let mut content_length = 0usize;
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                    line.clear();
+                }
+                if content_length > 0 {
+                    let mut req_body = vec![0u8; content_length];
+                    let _ = reader.read_exact(&mut req_body);
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 32\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let _ = stream.flush();
+                let _ = release_rx.recv();
+            });
+            let agent = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(2))
+                .build();
+            let error = send(
+                agent.post(&format!("http://{address}/api/v1/keys")),
+                Some(json!({"name": "ci"})),
+            )
+            .unwrap_err();
+            let _ = release_tx.send(());
+            server.join().unwrap();
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert!(crate::platform::net::is_rate_limited_error(&error));
+        }
     }
 
     #[test]
