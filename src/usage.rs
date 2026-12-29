@@ -4,7 +4,7 @@ pub mod pricing;
 pub(crate) mod projects;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
     fs::{self, File},
     io::{BufRead, BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -1299,9 +1299,15 @@ pub(crate) fn claude_rollup(cache: &ClaudeUsageCache) -> Rollup {
 /// beats a sidechain replay; otherwise retain the richer/larger record. Each
 /// surviving entry keeps the log it came from.
 fn deduplicate_claude_entries(cache: &ClaudeUsageCache) -> Vec<(&str, &CachedClaudeUsageEntry)> {
-    let mut entries: Vec<(&str, &CachedClaudeUsageEntry)> = Vec::new();
-    let mut exact = HashMap::<(&str, Option<&str>), usize>::new();
-    let mut by_message = HashMap::<&str, Vec<usize>>::new();
+    let total_entries: usize = cache.files.values().map(|file| file.entries.len()).sum();
+    let mut entries: Vec<(&str, &CachedClaudeUsageEntry)> = Vec::with_capacity(total_entries);
+    // For any message_id, surviving entries are either a single sidechain at
+    // `first` or one or more non-sidechain originals starting at `first`
+    // (a sidechain can never replace an original and always collides with `first`).
+    let mut first_by_message = HashMap::<&str, usize>::with_capacity(total_entries);
+    // Keyed by `(first, request_id)` for extra originals beyond the first slot;
+    // `first` uniquely identifies `message_id` without rehashing the message id.
+    let mut extra_originals = HashSet::<(usize, Option<&str>)>::new();
 
     for (path, entry) in cache
         .files
@@ -1312,36 +1318,28 @@ fn deduplicate_claude_entries(cache: &ClaudeUsageCache) -> Vec<(&str, &CachedCla
             entries.push((path, entry));
             continue;
         };
-        let key = (message_id, entry.request_id.as_deref());
-        let collision = exact.get(&key).copied().or_else(|| {
-            by_message.get(message_id).and_then(|indices| {
-                indices
-                    .iter()
-                    .copied()
-                    .find(|&index| entry.is_sidechain || entries[index].1.is_sidechain)
-            })
-        });
-        if let Some(index) = collision {
-            // Exact message+request repeats: T3 keeps the first. Sidechain
-            // collisions across request ids still prefer the original message.
-            if exact.contains_key(&key) {
-                continue;
+        match first_by_message.entry(message_id) {
+            Entry::Vacant(slot) => {
+                slot.insert(entries.len());
+                entries.push((path, entry));
             }
-            if claude_entry_should_replace(entry, entries[index].1) {
-                let previous = entries[index].1;
-                if let Some(previous_id) = previous.message_id.as_deref() {
-                    exact.remove(&(previous_id, previous.request_id.as_deref()));
+            Entry::Occupied(slot) => {
+                let first = *slot.get();
+                // Exact message+request repeat of the first slot: keep the first.
+                if entries[first].1.request_id == entry.request_id {
+                    continue;
                 }
-                entries[index] = (path, entry);
-                exact.insert(key, index);
+                if entry.is_sidechain || entries[first].1.is_sidechain {
+                    if claude_entry_should_replace(entry, entries[first].1) {
+                        entries[first] = (path, entry);
+                    }
+                    continue;
+                }
+                if extra_originals.insert((first, entry.request_id.as_deref())) {
+                    entries.push((path, entry));
+                }
             }
-            continue;
         }
-
-        let index = entries.len();
-        entries.push((path, entry));
-        exact.insert(key, index);
-        by_message.entry(message_id).or_default().push(index);
     }
     entries
 }
@@ -2485,6 +2483,252 @@ mod tests {
             rows,
             vec![("-old-tool".to_owned(), 2), ("/work/app".to_owned(), 15)]
         );
+    }
+
+    fn reference_deduplicate_claude_entries(
+        cache: &ClaudeUsageCache,
+    ) -> Vec<(&str, &CachedClaudeUsageEntry)> {
+        let mut entries: Vec<(&str, &CachedClaudeUsageEntry)> = Vec::new();
+        let mut exact = HashMap::<(&str, Option<&str>), usize>::new();
+        let mut by_message = HashMap::<&str, Vec<usize>>::new();
+
+        for (path, entry) in cache
+            .files
+            .iter()
+            .flat_map(|(path, file)| file.entries.iter().map(move |entry| (path.as_str(), entry)))
+        {
+            let Some(message_id) = entry.message_id.as_deref() else {
+                entries.push((path, entry));
+                continue;
+            };
+            let key = (message_id, entry.request_id.as_deref());
+            let collision = exact.get(&key).copied().or_else(|| {
+                by_message.get(message_id).and_then(|indices| {
+                    indices
+                        .iter()
+                        .copied()
+                        .find(|&index| entry.is_sidechain || entries[index].1.is_sidechain)
+                })
+            });
+            if let Some(index) = collision {
+                if exact.contains_key(&key) {
+                    continue;
+                }
+                if claude_entry_should_replace(entry, entries[index].1) {
+                    let previous = entries[index].1;
+                    if let Some(previous_id) = previous.message_id.as_deref() {
+                        exact.remove(&(previous_id, previous.request_id.as_deref()));
+                    }
+                    entries[index] = (path, entry);
+                    exact.insert(key, index);
+                }
+                continue;
+            }
+
+            let index = entries.len();
+            entries.push((path, entry));
+            exact.insert(key, index);
+            by_message.entry(message_id).or_default().push(index);
+        }
+        entries
+    }
+
+    fn assert_dedup_matches_reference(cache: &ClaudeUsageCache) {
+        let actual = deduplicate_claude_entries(cache);
+        let expected = reference_deduplicate_claude_entries(cache);
+        assert_eq!(actual.len(), expected.len());
+        for ((actual_path, actual_entry), (expected_path, expected_entry)) in
+            actual.iter().zip(expected.iter())
+        {
+            assert_eq!(actual_path, expected_path);
+            assert!(std::ptr::eq(*actual_entry, *expected_entry));
+        }
+    }
+
+    #[test]
+    fn claude_dedup_preserves_none_ids_paths_ordering_and_sidechain_transitions() {
+        let ts: DateTime<Utc> = "2026-07-14T10:00:00Z".parse().unwrap();
+        let make = |msg: Option<&str>,
+                    req: Option<&str>,
+                    is_sidechain: bool,
+                    tokens: u64,
+                    has_speed: bool| CachedClaudeUsageEntry {
+            timestamp: ts,
+            message_id: msg.map(str::to_owned),
+            request_id: req.map(str::to_owned),
+            is_sidechain,
+            has_speed,
+            usage: TokenUsage {
+                input_tokens: tokens,
+                requests: 1,
+                ..Default::default()
+            },
+            model: Some("claude-sonnet-4-20250514".into()),
+        };
+
+        let cache = ClaudeUsageCache {
+            version: CLAUDE_CACHE_VERSION,
+            files: BTreeMap::from([
+                (
+                    "a.jsonl".into(),
+                    claude_file(vec![
+                        // None message_id entries are always preserved in order.
+                        make(None, None, false, 1, false),
+                        make(None, Some("r1"), true, 2, false),
+                        // m1 starts as sidechain (r1, 10), replaced by richer sidechain (r2, 20),
+                        // then replaced by original (r3, 5) from b.jsonl, then old r1 returns as original.
+                        make(Some("m1"), Some("r1"), true, 10, false),
+                        make(Some("m1"), Some("r2"), true, 20, false),
+                        // m2 starts as sidechain (None, 10); an original with the exact same
+                        // request_id (None) must NOT replace it.
+                        make(Some("m2"), None, true, 10, false),
+                        // m3 tests equal-token has_speed tiebreak on sidechains.
+                        make(Some("m3"), Some("s1"), true, 50, false),
+                    ]),
+                ),
+                (
+                    "b.jsonl".into(),
+                    claude_file(vec![
+                        make(Some("m1"), Some("r3"), false, 5, false),
+                        // Later sidechain with huge tokens cannot beat an original.
+                        make(Some("m1"), Some("r4"), true, 999, true),
+                        // Old replaced sidechain request_id reappearing as an original is kept.
+                        make(Some("m1"), Some("r1"), false, 7, false),
+                        // Exact repeat of an extra original is dropped.
+                        make(Some("m1"), Some("r1"), false, 777, true),
+                        // Extra original with None request_id is kept once, second is dropped.
+                        make(Some("m1"), None, false, 8, false),
+                        make(Some("m1"), None, false, 888, false),
+                        // Exact repeat of m2's first slot keeps the sidechain.
+                        make(Some("m2"), None, false, 999, true),
+                        // m3 sidechain tiebreak: has_speed true replaces false; false does not replace true.
+                        make(Some("m3"), Some("s2"), true, 50, true),
+                        make(Some("m3"), Some("s3"), true, 50, false),
+                        // Another None message_id at the end.
+                        make(None, None, false, 3, false),
+                    ]),
+                ),
+            ]),
+        };
+
+        assert_dedup_matches_reference(&cache);
+
+        let kept: Vec<_> = deduplicate_claude_entries(&cache)
+            .into_iter()
+            .map(|(path, entry)| {
+                (
+                    path,
+                    entry.message_id.as_deref(),
+                    entry.request_id.as_deref(),
+                    entry.is_sidechain,
+                    entry.usage.input_tokens,
+                    entry.has_speed,
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            kept,
+            vec![
+                ("a.jsonl", None, None, false, 1, false),
+                ("a.jsonl", None, Some("r1"), true, 2, false),
+                // m1 slot 0 was replaced in place by b.jsonl's original (r3).
+                ("b.jsonl", Some("m1"), Some("r3"), false, 5, false),
+                ("a.jsonl", Some("m2"), None, true, 10, false),
+                // m3 slot was replaced in place by b.jsonl's has_speed=true sidechain (s2).
+                ("b.jsonl", Some("m3"), Some("s2"), true, 50, true),
+                ("b.jsonl", Some("m1"), Some("r1"), false, 7, false),
+                ("b.jsonl", Some("m1"), None, false, 8, false),
+                ("b.jsonl", None, None, false, 3, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_dedup_matches_reference_exhaustively_and_across_random_caches() {
+        let ts: DateTime<Utc> = "2026-07-14T10:00:00Z".parse().unwrap();
+        let make = |msg: Option<&str>,
+                    req: Option<&str>,
+                    is_sidechain: bool,
+                    tokens: u64,
+                    has_speed: bool| CachedClaudeUsageEntry {
+            timestamp: ts,
+            message_id: msg.map(str::to_owned),
+            request_id: req.map(str::to_owned),
+            is_sidechain,
+            has_speed,
+            usage: TokenUsage {
+                input_tokens: tokens,
+                requests: 1,
+                ..Default::default()
+            },
+            model: Some("claude-sonnet-4-20250514".into()),
+        };
+
+        // Exhaustive check over all length-1..=4 sequences of representative
+        // shapes sharing one message_id (plus None).
+        let alphabet = [
+            make(None, Some("r1"), false, 10, false),
+            make(Some("m"), None, false, 10, false),
+            make(Some("m"), None, true, 10, false),
+            make(Some("m"), Some("r1"), false, 10, false),
+            make(Some("m"), Some("r1"), true, 10, false),
+            make(Some("m"), Some("r1"), true, 20, false),
+            make(Some("m"), Some("r2"), false, 10, false),
+            make(Some("m"), Some("r2"), true, 10, true),
+            make(Some("m"), Some("r2"), true, 20, false),
+        ];
+        let base = alphabet.len();
+        for len in 1..=4 {
+            let total = base.pow(len as u32);
+            for mut code in 0..total {
+                let mut entries = Vec::with_capacity(len);
+                for _ in 0..len {
+                    entries.push(alphabet[code % base].clone());
+                    code /= base;
+                }
+                let cache = ClaudeUsageCache {
+                    version: CLAUDE_CACHE_VERSION,
+                    files: BTreeMap::from([("a.jsonl".into(), claude_file(entries))]),
+                };
+                assert_dedup_matches_reference(&cache);
+            }
+        }
+
+        // Deterministic pseudo-random multi-file differential check.
+        let mut seed: u64 = 0x5EED_C1AD_E001_0001;
+        let mut next = || -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        let msgs = [None, Some("m1"), Some("m2"), Some("m3")];
+        let reqs = [None, Some("r1"), Some("r2"), Some("r3")];
+        let tokens = [0_u64, 10, 20, 30];
+        for _ in 0..250 {
+            let file_count = 1 + (next() % 3);
+            let mut files = BTreeMap::new();
+            for f in 0..file_count {
+                let count = next() % 24;
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    entries.push(make(
+                        msgs[next() % msgs.len()],
+                        reqs[next() % reqs.len()],
+                        (next() & 1) == 1,
+                        tokens[next() % tokens.len()],
+                        (next() & 1) == 1,
+                    ));
+                }
+                files.insert(format!("file-{f}.jsonl"), claude_file(entries));
+            }
+            let cache = ClaudeUsageCache {
+                version: CLAUDE_CACHE_VERSION,
+                files,
+            };
+            assert_dedup_matches_reference(&cache);
+        }
     }
 
     #[test]
