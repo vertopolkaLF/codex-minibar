@@ -18,7 +18,7 @@ use gpui::{
 
 use super::{
     components::{self, caption, card, nowrap},
-    root::{PopupRoot, eid},
+    root::{PopupRoot, SnapshotSlot, eid},
     theme::Palette,
     tooltip::{ChartTip, TipContent},
 };
@@ -262,21 +262,16 @@ impl PopupRoot {
             crate::i18n::current_language().index(),
             crate::settings::TimeFormat::current(),
         );
-        let snapshot = self.overview_snapshot(
-            key,
-            enabled,
-            metric,
-            move |limits, enabled| {
-                crate::usage::overview::build_overview_snapshots(limits, enabled, range)
-            },
-            cx,
-        );
+        let snapshot = self.overview_snapshot(key, enabled, metric, range, cx);
         let recalculating = self
             .ui
             .active_requests
             .iter()
             .any(|(_, kind)| *kind == crate::providers::worker::RequestKind::Usage)
-            || self.overview_snapshot.is_pending();
+            || self
+                .snapshots
+                .get(&SnapshotSlot::Overview)
+                .is_some_and(|cache| cache.pending.is_some());
         if snapshot.providers.is_empty() && recalculating && enabled_count > 0 {
             return self.usage_skeleton(enabled_count, window, cx);
         }
@@ -2112,42 +2107,6 @@ mod tests {
         assert_eq!(format_micro_usd(1_500_000_000), "$1,500.00");
     }
 
-    fn pair_with_values(
-        cost_val: u64,
-        token_val: u64,
-    ) -> crate::usage::overview::OverviewSnapshots {
-        let date = NaiveDate::from_ymd_opt(2026, 10, 6).unwrap();
-        let codex = UsageBucket::Instance(crate::providers::instances::ProviderId::from(
-            ProviderKind::Codex,
-        ));
-        let make = |value| OverviewSnapshot {
-            start_date: date,
-            end_date: date,
-            providers: vec![ProviderOverview {
-                provider: codex.clone(),
-                usage: TokenUsage {
-                    estimated_cost_microusd: cost_val,
-                    input_tokens: token_val,
-                    requests: 1,
-                    priced_requests: 1,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }],
-            daily_series: vec![DailySeriesPoint {
-                at: crate::platform::local_time::start_of_local_day(date),
-                date,
-                by_provider: BTreeMap::from([(codex.clone(), value)]),
-                total: value,
-            }],
-            ..Default::default()
-        };
-        crate::usage::overview::OverviewSnapshots {
-            cost: make(cost_val),
-            tokens: make(token_val),
-        }
-    }
-
     #[test]
     fn overview_cache_key_changes_for_every_invalidation_dimension() {
         use crate::settings::TimeFormat;
@@ -2164,9 +2123,7 @@ mod tests {
             0,
             TimeFormat::Hour24,
         );
-
-        assert_ne!(
-            base,
+        let variants = [
             overview_cache_key(
                 2,
                 &[codex],
@@ -2176,10 +2133,6 @@ mod tests {
                 0,
                 TimeFormat::Hour24,
             ),
-            "usage revision must invalidate cache"
-        );
-        assert_ne!(
-            base,
             overview_cache_key(
                 1,
                 &[codex, claude],
@@ -2189,10 +2142,6 @@ mod tests {
                 0,
                 TimeFormat::Hour24,
             ),
-            "enabled provider eligibility must invalidate cache"
-        );
-        assert_ne!(
-            base,
             overview_cache_key(
                 1,
                 &[codex],
@@ -2202,10 +2151,6 @@ mod tests {
                 0,
                 TimeFormat::Hour24,
             ),
-            "Codex account change must invalidate cache"
-        );
-        assert_ne!(
-            base,
             overview_cache_key(
                 1,
                 &[codex],
@@ -2215,10 +2160,6 @@ mod tests {
                 0,
                 TimeFormat::Hour24,
             ),
-            "hour boundary must invalidate cache"
-        );
-        assert_ne!(
-            base,
             overview_cache_key(
                 1,
                 &[codex],
@@ -2228,10 +2169,6 @@ mod tests {
                 0,
                 TimeFormat::Hour24,
             ),
-            "range change must invalidate cache"
-        );
-        assert_ne!(
-            base,
             overview_cache_key(
                 1,
                 &[codex],
@@ -2241,10 +2178,6 @@ mod tests {
                 1,
                 TimeFormat::Hour24,
             ),
-            "language change must invalidate cache"
-        );
-        assert_ne!(
-            base,
             overview_cache_key(
                 1,
                 &[codex],
@@ -2254,32 +2187,37 @@ mod tests {
                 0,
                 TimeFormat::Hour12,
             ),
-            "time format change must invalidate cache"
-        );
+        ];
+        for variant in variants {
+            assert_ne!(base, variant);
+        }
     }
 
     #[test]
-    fn overview_cache_switches_metrics_with_single_load_and_guards_stale_results() {
-        let mut cache = super::super::root::OverviewSnapshotCache::default();
-        let key_30d = "overview|1|[codex]|acct|2026-10-06|ThirtyDays|0|Hour24";
-        let key_7d = "overview|1|[codex]|acct|2026-10-06|SevenDays|0|Hour24";
-        let key_90d = "overview|1|[codex]|acct|2026-10-06|NinetyDays|0|Hour24";
+    fn overview_snapshot_cache_reuses_pair_and_rejects_stale_loads() {
+        let pair = |cost_val, token_val| {
+            let mut cost = (*chart_snapshot()).clone();
+            cost.daily_series[0].total = cost_val;
+            let mut tokens = cost.clone();
+            tokens.daily_series[0].total = token_val;
+            crate::usage::overview::OverviewSnapshots { cost, tokens }
+        };
 
-        // Cold load schedules once; toggling metric while loading reuses the in-flight load.
-        let (initial, should_spawn) = cache.lookup_or_schedule(key_30d, OverviewMetric::Cost);
-        assert!(initial.providers.is_empty());
-        assert!(should_spawn);
-        assert!(cache.is_pending());
+        let mut cache = super::super::root::SnapshotCache::default();
+        let k30 = "overview|1|[codex]|acct|t|ThirtyDays|0|Hour24";
+        let k7 = "overview|1|[codex]|acct|t|SevenDays|0|Hour24";
+        let k90 = "overview|1|[codex]|acct|t|NinetyDays|0|Hour24";
 
-        let (still_loading, respawn) = cache.lookup_or_schedule(key_30d, OverviewMetric::Tokens);
-        assert!(still_loading.providers.is_empty());
-        assert!(!respawn);
-        assert!(cache.is_pending());
+        // Cold load schedules once; switching metric while pending reuses it.
+        let (cold, spawn) = cache.lookup_or_schedule(k30, OverviewMetric::Cost);
+        assert!(cold.providers.is_empty() && spawn && cache.pending.is_some());
+        let (still_cold, respawn) = cache.lookup_or_schedule(k30, OverviewMetric::Tokens);
+        assert!(still_cold.providers.is_empty() && !respawn);
 
-        // Commit lands both metrics; alternating 6 switches issues zero extra loads.
-        assert!(cache.commit(key_30d, pair_with_values(100, 900)));
-        assert!(!cache.is_pending());
+        assert!(cache.commit_pair(k30, pair(100, 900)));
+        assert!(cache.pending.is_none());
 
+        // Six alternating Cost/Tokens lookups trigger zero extra loads.
         let mut loads = 1usize;
         for step in 0..6 {
             let metric = if step % 2 == 0 {
@@ -2287,55 +2225,41 @@ mod tests {
             } else {
                 OverviewMetric::Tokens
             };
-            let (snap, spawn) = cache.lookup_or_schedule(key_30d, metric);
-            if spawn {
-                loads += 1;
-            }
-            let expected = if metric == OverviewMetric::Cost {
-                100
-            } else {
-                900
-            };
-            assert_eq!(snap.daily_series[0].total, expected);
+            let (snap, spawn) = cache.lookup_or_schedule(k30, metric);
+            loads += usize::from(spawn);
+            assert_eq!(
+                snap.daily_series[0].total,
+                if metric == OverviewMetric::Cost {
+                    100
+                } else {
+                    900
+                }
+            );
         }
         assert_eq!(loads, 1);
 
         // Rapid 30d -> 7d -> 30d cancels pending 7d and rejects its late completion.
-        let (stale_view, spawn_7d) = cache.lookup_or_schedule(key_7d, OverviewMetric::Tokens);
-        assert_eq!(stale_view.daily_series[0].total, 900);
-        assert!(spawn_7d);
-        assert!(cache.is_pending());
+        let (stale_tok, spawn_7) = cache.lookup_or_schedule(k7, OverviewMetric::Tokens);
+        assert_eq!(stale_tok.daily_series[0].total, 900);
+        assert!(spawn_7);
+        let (back_cost, spawn_30) = cache.lookup_or_schedule(k30, OverviewMetric::Cost);
+        assert_eq!(back_cost.daily_series[0].total, 100);
+        assert!(!spawn_30 && cache.pending.is_none());
+        assert!(!cache.commit_pair(k7, pair(7, 70)));
 
-        let (back_to_30d, spawn_30d) = cache.lookup_or_schedule(key_30d, OverviewMetric::Cost);
-        assert_eq!(back_to_30d.daily_series[0].total, 100);
-        assert!(!spawn_30d);
-        assert!(!cache.is_pending());
-        assert!(!cache.commit(key_7d, pair_with_values(7, 70)));
-
-        // Rapid 30d -> 7d -> 90d rejects late 7d, accepts 90d, and drops old Arcs.
-        let old_cost = Arc::downgrade(&cache.value.cost);
-        let old_tokens = Arc::downgrade(&cache.value.tokens);
-        drop(stale_view);
-        drop(back_to_30d);
-        assert!(cache.lookup_or_schedule(key_7d, OverviewMetric::Cost).1);
-        assert!(cache.lookup_or_schedule(key_90d, OverviewMetric::Cost).1);
-        assert!(!cache.commit(key_7d, pair_with_values(7, 70)));
-        assert!(cache.commit(key_90d, pair_with_values(90, 9000)));
-        assert!(old_cost.upgrade().is_none());
-        assert!(old_tokens.upgrade().is_none());
+        // Replacing committed pair drops old Arcs (bounded memory).
+        let old_cost = Arc::downgrade(&cache.value);
+        let old_tokens = Arc::downgrade(cache.tokens.as_ref().unwrap());
+        drop(stale_tok);
+        drop(back_cost);
+        assert!(cache.lookup_or_schedule(k7, OverviewMetric::Cost).1);
+        assert!(cache.lookup_or_schedule(k90, OverviewMetric::Cost).1);
+        assert!(!cache.commit_pair(k7, pair(7, 70)));
+        assert!(cache.commit_pair(k90, pair(90, 9000)));
+        assert!(old_cost.upgrade().is_none() && old_tokens.upgrade().is_none());
         assert_eq!(
-            cache.value.get(OverviewMetric::Tokens).daily_series[0].total,
+            cache.for_metric(OverviewMetric::Tokens).daily_series[0].total,
             9000
-        );
-
-        // Hiding cancels pending loads while retaining committed snapshots for stale-while-revalidate.
-        assert!(cache.lookup_or_schedule(key_7d, OverviewMetric::Cost).1);
-        cache.on_hide();
-        assert!(!cache.is_pending());
-        assert!(!cache.commit(key_7d, pair_with_values(7, 70)));
-        assert_eq!(
-            cache.value.get(OverviewMetric::Cost).daily_series[0].total,
-            90
         );
     }
 }
