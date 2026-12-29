@@ -230,8 +230,6 @@ impl ProviderStore {
             );
             CREATE INDEX IF NOT EXISTS usage_source_cwd_session
                 ON usage_source_cwd(provider, session);
-            CREATE INDEX IF NOT EXISTS usage_events_provider_ts
-                ON usage_events(provider, ts);
             CREATE TABLE IF NOT EXISTS usage_project_daily (
                 provider TEXT NOT NULL,
                 date TEXT NOT NULL,
@@ -248,6 +246,7 @@ impl ProviderStore {
             ",
         )?;
         self.migrate_hourly_to_utc()?;
+        self.migrate_event_path_bounds()?;
         self.conn.execute(
             "DELETE FROM meta WHERE key IN ('openrouter.analytics.v1', 'openrouter.analytics.v2')",
             [],
@@ -297,6 +296,38 @@ impl ProviderStore {
                 }
             }
         }
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES(?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![KEY],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// One-time setup and backfill of `usage_event_path_bounds` (1 compact row
+    /// per `(provider, path)` instead of a secondary index over every event)
+    /// plus triggers that keep it in sync with every `usage_events` write.
+    fn migrate_event_path_bounds(&self) -> Result<()> {
+        const KEY: &str = "usage_event_path_bounds.v1";
+        let done: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![KEY], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(SQL_EVENT_PATH_BOUNDS_SCHEMA)?;
+        tx.execute_batch(
+            "DELETE FROM usage_event_path_bounds;
+             INSERT INTO usage_event_path_bounds(provider, path, min_ts, max_ts)
+             SELECT provider, path, MIN(ts), MAX(ts)
+             FROM usage_events
+             GROUP BY provider, path;",
+        )?;
         tx.execute(
             "INSERT INTO meta(key, value) VALUES(?1, '1')
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1328,6 +1359,21 @@ impl ProviderStore {
                         OR cache_savings_microusd IS NOT excluded.cache_savings_microusd
                         OR model IS NOT excluded.model",
                 )?;
+                let mut preseed_bounds = tx.prepare(
+                    "INSERT INTO usage_event_path_bounds(provider, path, min_ts, max_ts)
+                     VALUES(?1, ?2, ?3, ?4)
+                     ON CONFLICT(provider, path) DO UPDATE SET
+                        min_ts = CASE WHEN excluded.min_ts < min_ts THEN excluded.min_ts ELSE min_ts END,
+                        max_ts = CASE WHEN excluded.max_ts > max_ts THEN excluded.max_ts ELSE max_ts END
+                     WHERE excluded.min_ts < min_ts OR excluded.max_ts > max_ts",
+                )?;
+                let mut reset_bounds = tx.prepare(
+                    "INSERT INTO usage_event_path_bounds(provider, path, min_ts, max_ts)
+                     VALUES(?1, ?2, ?3, ?4)
+                     ON CONFLICT(provider, path) DO UPDATE SET
+                        min_ts = excluded.min_ts,
+                        max_ts = excluded.max_ts",
+                )?;
                 for (path, file) in cache.files.iter().filter(|(_, file)| pending(file)) {
                     let meta = serde_json::to_string(&ClaudeFileMeta {
                         file_identity: file.file_identity.clone(),
@@ -1337,12 +1383,35 @@ impl ProviderStore {
                         Some((_, stored)) if stored <= file.entries.len() => stored,
                         _ => 0,
                     };
-                    for (event_ord, entry) in file.entries.iter().enumerate().skip(first_new) {
+                    let slice = &file.entries[first_new..];
+                    let formatted_ts: Vec<String> = slice
+                        .iter()
+                        .map(|entry| entry.timestamp.to_rfc3339())
+                        .collect();
+                    let slice_bounds = formatted_ts.iter().fold(None::<(&str, &str)>, |acc, ts| {
+                        let s = ts.as_str();
+                        Some(match acc {
+                            None => (s, s),
+                            Some((lo, hi)) => (lo.min(s), hi.max(s)),
+                        })
+                    });
+                    if let Some((min_ts, max_ts)) = slice_bounds {
+                        // Pre-seed per-path bounds once before inserting the file's
+                        // events so the AFTER INSERT trigger skips per-row rewrites.
+                        preseed_bounds.execute(params![provider.id(), path, min_ts, max_ts])?;
+                    }
+                    for ((event_ord, entry), ts) in file
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .skip(first_new)
+                        .zip(&formatted_ts)
+                    {
                         events.execute(params![
                             provider.id(),
                             path,
                             event_ord as i64,
-                            entry.timestamp.to_rfc3339(),
+                            ts,
                             entry.message_id,
                             entry.request_id,
                             i64::from(entry.is_sidechain),
@@ -1364,6 +1433,11 @@ impl ProviderStore {
                              WHERE provider = ?1 AND path = ?2 AND event_ord >= ?3",
                             params![provider.id(), path, file.entries.len() as i64],
                         )?;
+                        if let Some((min_ts, max_ts)) = slice_bounds {
+                            // Restore exact bounds after a full file rewrite/truncation
+                            // in case UPDATE/DELETE triggers cleared a shrunk bound to NULL.
+                            reset_bounds.execute(params![provider.id(), path, min_ts, max_ts])?;
+                        }
                     }
                 }
             }
@@ -1558,52 +1632,11 @@ impl ProviderStore {
         if start_ts >= end_ts {
             return Ok(0);
         }
-        // Hold a single deferred read snapshot across the bounds probe and the
-        // follow-up count query so concurrent commits on another connection
-        // cannot land between them (critical when dispatching to the unfiltered
-        // full-history PK scan). If the caller already opened a transaction,
-        // reuse its snapshot without starting a nested transaction.
-        let _read_snapshot = if self.conn.is_autocommit() {
-            Some(self.conn.unchecked_transaction()?)
-        } else {
-            None
-        };
-        let (min_ts, max_ts): (Option<String>, Option<String>) =
-            self.conn
-                .query_row(SQL_EVENT_TS_BOUNDS, params![provider], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?;
-        let (Some(min_ts), Some(max_ts)) = (min_ts, max_ts) else {
-            return Ok(0);
-        };
-        if end_ts <= min_ts.as_str() || start_ts > max_ts.as_str() {
-            return Ok(0);
-        }
-        let from_events: i64 = if start_ts <= min_ts.as_str() && end_ts > max_ts.as_str() {
-            // Every stored event for this provider falls in [start_ts, end_ts);
-            // skip-scan distinct paths directly from the covering PK index.
-            self.conn
-                .query_row(SQL_COUNT_ALL_EVENT_PATHS, params![provider], |row| {
-                    row.get(0)
-                })?
-        } else if covers_most_of_span(start_ts, end_ts, &min_ts, &max_ts) {
-            // Wide windows touch most of the history; skip-scan distinct paths
-            // via the PK and short-circuit on the first in-range event per path.
-            self.conn.query_row(
-                SQL_COUNT_WIDE_EVENT_PATHS,
-                params![provider, start_ts, end_ts],
-                |row| row.get(0),
-            )?
-        } else {
-            // Narrow and medium windows: range-scan the narrow (provider, ts)
-            // index and visit table rows in ascending rowid order to avoid
-            // random page thrashing when sessions span many days.
-            self.conn.query_row(
-                SQL_COUNT_WINDOW_EVENT_PATHS,
-                params![provider, start_ts, end_ts],
-                |row| row.get(0),
-            )?
-        };
+        let from_events: i64 = self.conn.query_row(
+            SQL_COUNT_EVENT_PATHS,
+            params![provider, start_ts, end_ts],
+            |row| row.get(0),
+        )?;
         Ok(from_events.max(0) as u64)
     }
 
@@ -2167,85 +2200,115 @@ fn parse_datetime_option(raw: &str) -> Option<DateTime<Utc>> {
         .ok()
 }
 
-/// Narrow-index O(log N) bounds probe for `usage_events`.
-const SQL_EVENT_TS_BOUNDS: &str = "
-    SELECT
-        (SELECT ts FROM usage_events WHERE provider = ?1 ORDER BY ts ASC LIMIT 1),
-        (SELECT ts FROM usage_events WHERE provider = ?1 ORDER BY ts DESC LIMIT 1)
+/// Compact per-path timestamp bounds for `usage_events` (one row per distinct
+/// `(provider, path)` instead of indexing every event) plus triggers that keep
+/// bounds exact on any insert, update, or delete. When a boundary event is
+/// removed or moved inward, that side is conservatively cleared to `NULL` in
+/// O(1) so queries fall back to the `usage_events` PK for that path only.
+const SQL_EVENT_PATH_BOUNDS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS usage_event_path_bounds (
+        provider TEXT NOT NULL,
+        path TEXT NOT NULL,
+        min_ts TEXT,
+        max_ts TEXT,
+        PRIMARY KEY (provider, path)
+    ) WITHOUT ROWID;
+    CREATE TRIGGER IF NOT EXISTS usage_events_bounds_ai
+    AFTER INSERT ON usage_events
+    WHEN NOT EXISTS (
+        SELECT 1 FROM usage_event_path_bounds b
+        WHERE b.provider = NEW.provider AND b.path = NEW.path
+          AND (b.min_ts IS NULL OR NEW.ts >= b.min_ts)
+          AND (b.max_ts IS NULL OR NEW.ts <= b.max_ts)
+    )
+    BEGIN
+        INSERT INTO usage_event_path_bounds(provider, path, min_ts, max_ts)
+        VALUES (NEW.provider, NEW.path, NEW.ts, NEW.ts)
+        ON CONFLICT(provider, path) DO UPDATE SET
+            min_ts = CASE WHEN excluded.min_ts < min_ts THEN excluded.min_ts ELSE min_ts END,
+            max_ts = CASE WHEN excluded.max_ts > max_ts THEN excluded.max_ts ELSE max_ts END
+        WHERE excluded.min_ts < min_ts OR excluded.max_ts > max_ts;
+    END;
+    CREATE TRIGGER IF NOT EXISTS usage_events_bounds_au_ts
+    AFTER UPDATE OF ts ON usage_events
+    WHEN OLD.provider = NEW.provider AND OLD.path = NEW.path AND OLD.ts != NEW.ts
+    BEGIN
+        UPDATE usage_event_path_bounds
+        SET min_ts = CASE
+                WHEN min_ts = OLD.ts THEN NULL
+                WHEN NEW.ts < min_ts THEN NEW.ts
+                ELSE min_ts
+            END,
+            max_ts = CASE
+                WHEN max_ts = OLD.ts THEN NULL
+                WHEN NEW.ts > max_ts THEN NEW.ts
+                ELSE max_ts
+            END
+        WHERE provider = NEW.provider AND path = NEW.path
+          AND (min_ts = OLD.ts OR max_ts = OLD.ts OR NEW.ts < min_ts OR NEW.ts > max_ts);
+    END;
+    CREATE TRIGGER IF NOT EXISTS usage_events_bounds_au_key
+    AFTER UPDATE OF provider, path ON usage_events
+    WHEN OLD.provider != NEW.provider OR OLD.path != NEW.path
+    BEGIN
+        UPDATE usage_event_path_bounds
+        SET min_ts = CASE WHEN min_ts = OLD.ts THEN NULL ELSE min_ts END,
+            max_ts = CASE WHEN max_ts = OLD.ts THEN NULL ELSE max_ts END
+        WHERE provider = OLD.provider AND path = OLD.path
+          AND (min_ts = OLD.ts OR max_ts = OLD.ts);
+        DELETE FROM usage_event_path_bounds
+        WHERE provider = OLD.provider AND path = OLD.path
+          AND NOT EXISTS (
+              SELECT 1 FROM usage_events
+              WHERE provider = OLD.provider AND path = OLD.path
+          );
+        INSERT INTO usage_event_path_bounds(provider, path, min_ts, max_ts)
+        VALUES (NEW.provider, NEW.path, NEW.ts, NEW.ts)
+        ON CONFLICT(provider, path) DO UPDATE SET
+            min_ts = CASE WHEN excluded.min_ts < min_ts THEN excluded.min_ts ELSE min_ts END,
+            max_ts = CASE WHEN excluded.max_ts > max_ts THEN excluded.max_ts ELSE max_ts END
+        WHERE excluded.min_ts < min_ts OR excluded.max_ts > max_ts;
+    END;
+    CREATE TRIGGER IF NOT EXISTS usage_events_bounds_ad
+    AFTER DELETE ON usage_events
+    BEGIN
+        UPDATE usage_event_path_bounds
+        SET min_ts = CASE WHEN min_ts = OLD.ts THEN NULL ELSE min_ts END,
+            max_ts = CASE WHEN max_ts = OLD.ts THEN NULL ELSE max_ts END
+        WHERE provider = OLD.provider AND path = OLD.path
+          AND (min_ts = OLD.ts OR max_ts = OLD.ts);
+        DELETE FROM usage_event_path_bounds
+        WHERE provider = OLD.provider AND path = OLD.path
+          AND NOT EXISTS (
+              SELECT 1 FROM usage_events
+              WHERE provider = OLD.provider AND path = OLD.path
+          );
+    END;
 ";
 
-/// Covering loose-index scan on the primary key `(provider, path, event_ord)`
-/// when `[start_ts, end_ts)` spans every stored event for `provider`.
-const SQL_COUNT_ALL_EVENT_PATHS: &str = "
-    WITH RECURSIVE paths(path) AS (
-        SELECT MIN(path) FROM usage_events WHERE provider = ?1
-        UNION ALL
-        SELECT (
-            SELECT MIN(path) FROM usage_events
-            WHERE provider = ?1 AND path > paths.path
-        )
-        FROM paths
-        WHERE paths.path IS NOT NULL
-    )
-    SELECT COUNT(*) FROM paths WHERE path IS NOT NULL
-";
-
-/// Loose-index scan over distinct `path` values on the primary key with an
-/// early-exit `EXISTS` check (`+e.ts` forces the PK seek per path instead of
-/// `usage_events_provider_ts`) for wide windows covering most of the history.
-const SQL_COUNT_WIDE_EVENT_PATHS: &str = "
-    WITH RECURSIVE paths(path) AS (
-        SELECT MIN(path) FROM usage_events WHERE provider = ?1
-        UNION ALL
-        SELECT (
-            SELECT MIN(path) FROM usage_events
-            WHERE provider = ?1 AND path > paths.path
-        )
-        FROM paths
-        WHERE paths.path IS NOT NULL
-    )
-    SELECT COUNT(*) FROM paths
-    WHERE path IS NOT NULL
-      AND EXISTS (
-          SELECT 1 FROM usage_events e
-          WHERE e.provider = ?1 AND e.path = paths.path
-            AND +e.ts >= ?2 AND +e.ts < ?3
+/// Exact single-statement `COUNT(DISTINCT path)` over `usage_events` for
+/// `[?2, ?3)`:
+/// - Disjoint paths (`max_ts < ?2` or `min_ts >= ?3`) are skipped.
+/// - Paths whose `min_ts` or `max_ts` lies inside `[?2, ?3)` are proven hits
+///   because `min_ts`/`max_ts` are actual stored event timestamps.
+/// - Only paths strictly straddling `[?2, ?3)` (or with a cleared `NULL` bound)
+///   probe `usage_events` via its `(provider, path, event_ord)` primary key.
+const SQL_COUNT_EVENT_PATHS: &str = "
+    SELECT COUNT(*)
+    FROM usage_event_path_bounds b
+    WHERE b.provider = ?1
+      AND (b.max_ts IS NULL OR b.max_ts >= ?2)
+      AND (b.min_ts IS NULL OR b.min_ts < ?3)
+      AND (
+          (b.min_ts IS NOT NULL AND b.min_ts >= ?2 AND b.min_ts < ?3)
+          OR (b.max_ts IS NOT NULL AND b.max_ts >= ?2 AND b.max_ts < ?3)
+          OR EXISTS (
+              SELECT 1 FROM usage_events e
+              WHERE e.provider = ?1 AND e.path = b.path
+                AND e.ts >= ?2 AND e.ts < ?3
+          )
       )
 ";
-
-/// Range scan on the narrow `usage_events_provider_ts(provider, ts)` index
-/// followed by ascending `rowid` table lookups to preserve page locality when
-/// sessions span multiple days.
-const SQL_COUNT_WINDOW_EVENT_PATHS: &str = "
-    WITH matched AS MATERIALIZED (
-        SELECT rowid AS id FROM usage_events
-        WHERE provider = ?1 AND ts >= ?2 AND ts < ?3
-        ORDER BY rowid
-    )
-    SELECT COUNT(DISTINCT u.path)
-    FROM matched m
-    JOIN usage_events u ON u.rowid = m.id
-";
-
-/// True when `[start_ts, end_ts)` overlaps at least half of `[min_ts, max_ts]`.
-fn covers_most_of_span(start_ts: &str, end_ts: &str, min_ts: &str, max_ts: &str) -> bool {
-    let (Some(start), Some(end), Some(min), Some(max)) = (
-        parse_datetime_option(start_ts),
-        parse_datetime_option(end_ts),
-        parse_datetime_option(min_ts),
-        parse_datetime_option(max_ts),
-    ) else {
-        return false;
-    };
-    let total = (max - min).num_milliseconds();
-    if total <= 0 {
-        return false;
-    }
-    let overlap_start = start.max(min);
-    let overlap_end = end.min(max);
-    let overlap = (overlap_end - overlap_start).num_milliseconds().max(0);
-    overlap.saturating_mul(2) >= total
-}
 
 /// Convenience helper used by workers that only need a short critical section.
 pub fn with_store<R>(f: impl FnOnce(&mut ProviderStore) -> Result<R>) -> Result<R> {
@@ -3438,66 +3501,16 @@ mod tests {
             1
         );
 
-        // 2. Deterministic WAL snapshot check: once the deferred read snapshot
-        // reads MIN/MAX(ts), an out-of-range commit on a second connection must
-        // not become visible to SQL_COUNT_ALL_EVENT_PATHS inside the snapshot.
-        insert_on(
-            &store.conn,
-            claude.id(),
-            "/p/committed-2.jsonl",
-            0,
-            d0_start + Duration::hours(2),
-        );
+        // 2. Multi-threaded two-connection WAL race across many providers while
+        // a concurrent writer commits out-of-range inserts and deletes. Because
+        // count_event_session_paths runs as a single SQL statement, SQLite
+        // naturally evaluates it against one atomic WAL read snapshot.
         let writer = Connection::open(&db_path).unwrap();
         writer
             .execute_batch(
                 "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
             )
             .unwrap();
-        {
-            let _read_tx = store.conn.unchecked_transaction().unwrap();
-            let (min_ts, max_ts): (Option<String>, Option<String>) = store
-                .conn
-                .query_row(SQL_EVENT_TS_BOUNDS, params![claude.id()], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .unwrap();
-            let start_ts = d0_start.to_rfc3339();
-            let end_ts = d1_start.to_rfc3339();
-            assert!(start_ts <= min_ts.unwrap() && end_ts > max_ts.unwrap());
-
-            // Commit an out-of-range path on the second connection right between
-            // the bounds probe and the unfiltered full-history PK scan.
-            insert_on(
-                &writer,
-                claude.id(),
-                "/p/concurrent-future.jsonl",
-                0,
-                d1_start,
-            );
-
-            let count_in_snapshot: i64 = store
-                .conn
-                .query_row(SQL_COUNT_ALL_EVENT_PATHS, params![claude.id()], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(count_in_snapshot, 2);
-        }
-        assert!(store.conn.is_autocommit());
-        // After the snapshot ends, the future event is excluded by range filter
-        // on [day, day] and included on [day, day + 1].
-        assert_eq!(store.count_session_paths(claude, day, day).unwrap(), 2);
-        assert_eq!(
-            store
-                .count_session_paths(claude, day, day + Duration::days(1))
-                .unwrap(),
-            3
-        );
-
-        // 3. Multi-threaded two-connection WAL race across many providers that
-        // each start entirely inside [day, day] (exercising SQL_COUNT_ALL_EVENT_PATHS)
-        // while a concurrent writer commits out-of-range paths before/after [day, day].
         let rounds = 25usize;
         let providers: Vec<ProviderId> = (0..rounds)
             .map(|r| {
@@ -3533,8 +3546,17 @@ mod tests {
                         } else {
                             d0_start - Duration::seconds(k + 1)
                         };
-                        insert_on(&writer, prov.id(), &format!("/p/out-{k}.jsonl"), 0, ts);
+                        let path = format!("/p/out-{k}.jsonl");
+                        insert_on(&writer, prov.id(), &path, 0, ts);
                     }
+                    // Also delete one out-of-range path concurrently to exercise
+                    // the DELETE trigger under concurrent readers.
+                    writer
+                        .execute(
+                            "DELETE FROM usage_events WHERE provider = ?1 AND path = '/p/out-0.jsonl'",
+                            params![prov.id()],
+                        )
+                        .unwrap();
                 }
             });
 
@@ -3555,94 +3577,292 @@ mod tests {
     }
 
     #[test]
+    fn claude_count_session_paths_triggers_dml_and_migration() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("claude-triggers.sqlite");
+        let store = test_store(&db_path);
+        let claude = id(ProviderKind::Claude);
+        let claude_alt = ProviderId::new(ProviderKind::Claude, "claude-alt");
+        let day = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let d0 = start_of_local_day(day).with_timezone(&Utc);
+        let d1 = start_of_local_day(day + Duration::days(1)).with_timezone(&Utc);
+        let d2 = start_of_local_day(day + Duration::days(2)).with_timezone(&Utc);
+        let d3 = start_of_local_day(day + Duration::days(3)).with_timezone(&Utc);
+
+        let insert_ev = |provider: ProviderId, path: &str, ord: i64, ts: DateTime<Utc>| {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO usage_events(
+                        provider, path, event_ord, ts, message_id, request_id,
+                        is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                        output_tokens, requests, estimated_cost_microusd, priced_requests,
+                        cache_savings_microusd, model
+                     ) VALUES(?1, ?2, ?3, ?4, NULL, NULL, 0, 0, 1, 0, 1, 1, 1, 1, 0, 'claude-sonnet-4-20250514')",
+                    params![provider.id(), path, ord, ts.to_rfc3339()],
+                )
+                .unwrap();
+        };
+
+        let assert_matches_naive = |provider: ProviderId| {
+            for offset_s in -1i64..=4 {
+                for offset_e in offset_s..=4 {
+                    let s = day + Duration::days(offset_s);
+                    let e = day + Duration::days(offset_e);
+                    let start_ts = start_of_local_day(s).with_timezone(&Utc).to_rfc3339();
+                    let end_ts = start_of_local_day(e + Duration::days(1))
+                        .with_timezone(&Utc)
+                        .to_rfc3339();
+                    let naive: i64 = store
+                        .conn
+                        .query_row(
+                            "SELECT COUNT(DISTINCT path) FROM usage_events
+                             WHERE provider = ?1 AND ts >= ?2 AND ts < ?3",
+                            params![provider.id(), start_ts, end_ts],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let actual = store.count_session_paths(provider, s, e).unwrap();
+                    assert_eq!(
+                        actual,
+                        naive as u64,
+                        "mismatch for {} {s}..={e}",
+                        provider.id()
+                    );
+                }
+            }
+        };
+
+        // 1. Out-of-order inserts + UPDATE OF ts (shrink min/max, widen, non-ts update).
+        insert_ev(claude, "/p/mut.jsonl", 0, d2);
+        insert_ev(claude, "/p/mut.jsonl", 1, d0);
+        insert_ev(claude, "/p/mut.jsonl", 2, d3);
+        assert_matches_naive(claude);
+
+        // Non-ts update (like repricing) must preserve exact bounds.
+        store
+            .conn
+            .execute(
+                "UPDATE usage_events SET estimated_cost_microusd = 999
+                 WHERE provider = ?1 AND path = '/p/mut.jsonl'",
+                params![claude.id()],
+            )
+            .unwrap();
+        assert_matches_naive(claude);
+
+        // Move min boundary inward from d0 to d1 (triggers min_ts -> NULL fallback).
+        store
+            .conn
+            .execute(
+                "UPDATE usage_events SET ts = ?1
+                 WHERE provider = ?2 AND path = '/p/mut.jsonl' AND event_ord = 1",
+                params![d1.to_rfc3339(), claude.id()],
+            )
+            .unwrap();
+        assert_matches_naive(claude);
+
+        // Delete max boundary (triggers max_ts -> NULL fallback) while rows remain.
+        store
+            .conn
+            .execute(
+                "DELETE FROM usage_events
+                 WHERE provider = ?1 AND path = '/p/mut.jsonl' AND event_ord = 2",
+                params![claude.id()],
+            )
+            .unwrap();
+        assert_matches_naive(claude);
+
+        // Move remaining row across path & provider (exercises au_key trigger).
+        store
+            .conn
+            .execute(
+                "UPDATE usage_events SET provider = ?1, path = '/p/moved.jsonl'
+                 WHERE provider = ?2 AND path = '/p/mut.jsonl' AND event_ord = 1",
+                params![claude_alt.id(), claude.id()],
+            )
+            .unwrap();
+        assert_matches_naive(claude);
+        assert_matches_naive(claude_alt);
+
+        // Delete last remaining row of /p/mut.jsonl -> bounds row must be removed.
+        store
+            .conn
+            .execute(
+                "DELETE FROM usage_events WHERE provider = ?1 AND path = '/p/mut.jsonl'",
+                params![claude.id()],
+            )
+            .unwrap();
+        let remaining_bounds: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage_event_path_bounds
+                 WHERE provider = ?1 AND path = '/p/mut.jsonl'",
+                params![claude.id()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_bounds, 0);
+        assert_matches_naive(claude);
+
+        // 2. save_claude_cache: initial save, incremental append, rebuild/prune, stale delete.
+        let mk_entry = |ts: DateTime<Utc>, id_str: &str| CachedClaudeUsageEntry {
+            timestamp: ts,
+            message_id: Some(id_str.into()),
+            request_id: Some(id_str.into()),
+            is_sidechain: false,
+            has_speed: false,
+            usage: TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                requests: 1,
+                priced_requests: 1,
+                estimated_cost_microusd: 100,
+                ..Default::default()
+            },
+            model: Some("claude-sonnet-4-20250514".into()),
+        };
+        let mut cache = ClaudeUsageCache {
+            version: CLAUDE_CACHE_VERSION,
+            files: BTreeMap::from([(
+                "/p/cache.jsonl".into(),
+                CachedClaudeSessionFile {
+                    offset: 10,
+                    entries: vec![mk_entry(d0, "m0"), mk_entry(d2, "m1")],
+                    persisted: None,
+                    ..Default::default()
+                },
+            )]),
+        };
+        store.save_claude_cache(claude, &cache).unwrap();
+        assert_matches_naive(claude);
+
+        // Incremental append (persisted matches stored len=2).
+        let mut loaded = store.load_claude_cache(claude).unwrap();
+        let entry_file = loaded.files.get_mut("/p/cache.jsonl").unwrap();
+        entry_file.offset = 20;
+        entry_file.entries.push(mk_entry(d3, "m2"));
+        store.save_claude_cache(claude, &loaded).unwrap();
+        assert_matches_naive(claude);
+
+        // Full rebuild shrinking the file to only d1 (restores tight non-NULL bounds).
+        cache.files.get_mut("/p/cache.jsonl").unwrap().entries = vec![mk_entry(d1, "m_rebuilt")];
+        cache.files.get_mut("/p/cache.jsonl").unwrap().offset = 30;
+        store.save_claude_cache(claude, &cache).unwrap();
+        let (b_min, b_max): (Option<String>, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT min_ts, max_ts FROM usage_event_path_bounds
+                 WHERE provider = ?1 AND path = '/p/cache.jsonl'",
+                params![claude.id()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(b_min.as_deref(), Some(d1.to_rfc3339().as_str()));
+        assert_eq!(b_max.as_deref(), Some(d1.to_rfc3339().as_str()));
+        assert_matches_naive(claude);
+
+        // clear_usage_data must leave usage_event_path_bounds empty.
+        store.clear_usage_data().unwrap();
+        let total_bounds: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM usage_event_path_bounds", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(total_bounds, 0);
+
+        // 3. Pre-migration upgrade on a populated usage_events DB + idempotent migrate().
+        store
+            .conn
+            .execute_batch(
+                "DROP TRIGGER usage_events_bounds_ai;
+                 DROP TRIGGER usage_events_bounds_au_ts;
+                 DROP TRIGGER usage_events_bounds_au_key;
+                 DROP TRIGGER usage_events_bounds_ad;
+                 DROP TABLE usage_event_path_bounds;
+                 DELETE FROM meta WHERE key = 'usage_event_path_bounds.v1';",
+            )
+            .unwrap();
+        insert_ev(claude, "/p/legacy-a.jsonl", 0, d0);
+        insert_ev(claude, "/p/legacy-a.jsonl", 1, d2);
+        insert_ev(claude, "/p/legacy-b.jsonl", 0, d1);
+        store.migrate().unwrap();
+        // Second migrate() must be an idempotent no-op.
+        store.migrate().unwrap();
+        assert_matches_naive(claude);
+        // Triggers are active again after migration.
+        insert_ev(claude, "/p/post-mig.jsonl", 0, d3);
+        assert_matches_naive(claude);
+    }
+
+    #[test]
     fn claude_count_session_paths_query_plans_and_index() {
         let dir = tempdir().unwrap();
         let store = test_store(&dir.path().join("plans.sqlite"));
         // Migration must be idempotent.
         store.migrate().unwrap();
 
-        // Verify narrow index columns: (provider, ts) only — never duplicating wide `path`.
+        // Verify no wide/redundant secondary index was added to usage_events.
         let mut idx_stmt = store
             .conn
-            .prepare("PRAGMA index_info('usage_events_provider_ts')")
+            .prepare("PRAGMA index_list('usage_events')")
             .unwrap();
-        let cols: Vec<String> = idx_stmt
-            .query_map([], |row| row.get::<_, String>(2))
+        let secondary_indexes: Vec<String> = idx_stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, String>(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .into_iter()
+            .filter(|(_, origin)| origin == "c")
+            .map(|(name, _)| name)
+            .collect();
+        assert!(
+            secondary_indexes.is_empty(),
+            "expected no secondary index on usage_events, got: {secondary_indexes:?}"
+        );
+
+        // Verify usage_event_path_bounds is a compact WITHOUT ROWID table.
+        let ddl: String = store
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='usage_event_path_bounds'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            ddl.contains("WITHOUT ROWID"),
+            "expected WITHOUT ROWID: {ddl}"
+        );
+
+        let mut stmt = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {SQL_COUNT_EVENT_PATHS}"))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(
+                params![
+                    "claude",
+                    "2026-12-28T00:00:00+00:00",
+                    "2026-12-29T00:00:00+00:00"
+                ],
+                |row| row.get::<_, String>(3),
+            )
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(cols, vec!["provider".to_owned(), "ts".to_owned()]);
-
-        let explain = |sql: &str, bind: &[&dyn rusqlite::ToSql]| -> Vec<String> {
-            let mut stmt = store
-                .conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-                .unwrap();
-            stmt.query_map(bind, |row| row.get::<_, String>(3))
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap()
-        };
-
-        let p = "claude";
-        let s = "2026-12-28T00:00:00+00:00";
-        let e = "2026-12-29T00:00:00+00:00";
-
-        let bounds_plan = explain(SQL_EVENT_TS_BOUNDS, &[&p]);
         assert!(
-            bounds_plan
-                .iter()
-                .filter(|line| line.contains("COVERING INDEX usage_events_provider_ts"))
-                .count()
-                == 2,
-            "expected two covering index seeks for MIN/MAX ts, got: {bounds_plan:?}"
-        );
-
-        let window_plan = explain(SQL_COUNT_WINDOW_EVENT_PATHS, &[&p, &s, &e]);
-        assert!(
-            window_plan.iter().any(|line| line.contains(
-                "COVERING INDEX usage_events_provider_ts (provider=? AND ts>? AND ts<?)"
-            )),
-            "expected narrow covering range scan in window query, got: {window_plan:?}"
+            plan.iter()
+                .any(|line| line.contains("SEARCH b USING PRIMARY KEY (provider=?)")),
+            "expected PK scan over compact usage_event_path_bounds, got: {plan:?}"
         );
         assert!(
-            window_plan
-                .iter()
-                .any(|line| line.contains("INTEGER PRIMARY KEY (rowid=?)")),
-            "expected rowid lookup after ORDER BY rowid, got: {window_plan:?}"
-        );
-
-        let all_plan = explain(SQL_COUNT_ALL_EVENT_PATHS, &[&p]);
-        assert!(
-            all_plan
-                .iter()
-                .all(|line| !line.contains("usage_events_provider_ts")),
-            "full-history skip-scan should use PK, got: {all_plan:?}"
-        );
-        assert!(
-            all_plan
-                .iter()
-                .any(|line| line.contains("COVERING INDEX sqlite_autoindex_usage_events_1")),
-            "expected covering PK skip-scan, got: {all_plan:?}"
-        );
-
-        let wide_plan = explain(SQL_COUNT_WIDE_EVENT_PATHS, &[&p, &s, &e]);
-        assert!(
-            wide_plan.iter().any(
+            plan.iter().any(
                 |line| line.contains("sqlite_autoindex_usage_events_1 (provider=? AND path=?)")
             ),
-            "expected per-path PK seek in wide EXISTS subquery, got: {wide_plan:?}"
-        );
-
-        // Bonus check: claude_rollup_missing recent-events probe also uses the narrow covering index.
-        let rollup_plan = explain(
-            "SELECT EXISTS(SELECT 1 FROM usage_events WHERE provider = ?1 AND ts >= ?2)",
-            &[&p, &s],
-        );
-        assert!(
-            rollup_plan.iter().any(|line| line
-                .contains("COVERING INDEX usage_events_provider_ts (provider=? AND ts>?)")),
-            "expected covering narrow index on recent-events EXISTS, got: {rollup_plan:?}"
+            "expected per-path PK seek in EXISTS fallback, got: {plan:?}"
         );
     }
 
@@ -3650,6 +3870,13 @@ mod tests {
     #[ignore = "reproducible on-disk WAL benchmark for count_session_paths (100k/500k events)"]
     fn bench_count_session_paths_claude_500k() {
         use std::time::Instant;
+
+        #[derive(Clone, Copy)]
+        enum Dist {
+            Clustered,
+            Realistic,
+            Scattered,
+        }
 
         fn open_existing(path: &Path) -> ProviderStore {
             let conn = Connection::open(path).unwrap();
@@ -3663,13 +3890,20 @@ mod tests {
             ProviderStore { conn }
         }
 
-        fn open_wal(path: &Path, with_index: bool) -> ProviderStore {
+        fn open_wal(path: &Path, with_bounds: bool) -> ProviderStore {
             let store = open_existing(path);
             store.migrate().unwrap();
-            if !with_index {
+            if !with_bounds {
                 store
                     .conn
-                    .execute_batch("DROP INDEX IF EXISTS usage_events_provider_ts;")
+                    .execute_batch(
+                        "DROP TRIGGER IF EXISTS usage_events_bounds_ai;
+                         DROP TRIGGER IF EXISTS usage_events_bounds_au_ts;
+                         DROP TRIGGER IF EXISTS usage_events_bounds_au_key;
+                         DROP TRIGGER IF EXISTS usage_events_bounds_ad;
+                         DROP TABLE IF EXISTS usage_event_path_bounds;
+                         DELETE FROM meta WHERE key = 'usage_event_path_bounds.v1';",
+                    )
                     .unwrap();
             }
             store
@@ -3690,11 +3924,23 @@ mod tests {
             num_paths: usize,
             events_per_path: usize,
             anchor_day: NaiveDate,
-            scattered: bool,
+            dist: Dist,
+            preseed_bounds: bool,
         ) -> std::time::Duration {
             let t0 = Instant::now();
             let tx = store.conn.unchecked_transaction().unwrap();
             {
+                let mut preseed = preseed_bounds.then(|| {
+                    tx.prepare(
+                        "INSERT INTO usage_event_path_bounds(provider, path, min_ts, max_ts)
+                         VALUES(?1, ?2, ?3, ?4)
+                         ON CONFLICT(provider, path) DO UPDATE SET
+                            min_ts = CASE WHEN excluded.min_ts < min_ts THEN excluded.min_ts ELSE min_ts END,
+                            max_ts = CASE WHEN excluded.max_ts > max_ts THEN excluded.max_ts ELSE max_ts END
+                         WHERE excluded.min_ts < min_ts OR excluded.max_ts > max_ts",
+                    )
+                    .unwrap()
+                });
                 let mut stmt = tx
                     .prepare(
                         "INSERT INTO usage_events(
@@ -3708,16 +3954,41 @@ mod tests {
                 for p in 0..num_paths {
                     let path = make_path_90(p);
                     let base_day_offset = ((p * 131 + 17) % 365) as i64;
+                    let mut timestamps = Vec::with_capacity(events_per_path);
                     for ord in 0..events_per_path {
-                        let day_offset = if scattered {
-                            ((p * 131 + ord * 37) % 365) as i64
-                        } else {
-                            base_day_offset
+                        let day_offset = match dist {
+                            Dist::Clustered => base_day_offset,
+                            Dist::Realistic => {
+                                let bucket = p % 20;
+                                if bucket < 17 {
+                                    base_day_offset
+                                } else if bucket < 19 {
+                                    let span = 2 + (p % 6) as i64;
+                                    (base_day_offset
+                                        - ((ord as i64 * span) / events_per_path as i64))
+                                        .max(0)
+                                } else {
+                                    let span = 14 + (p % 17) as i64;
+                                    let step = if ord < 50 { 0 } else { span };
+                                    (base_day_offset - step).max(0)
+                                }
+                            }
+                            Dist::Scattered => ((p * 131 + ord * 37) % 365) as i64,
                         };
                         let day = anchor_day - Duration::days(day_offset);
                         let base = start_of_local_day(day).with_timezone(&Utc);
-                        let ts = (base + Duration::seconds((ord as i64) * 60 + (p % 60) as i64))
-                            .to_rfc3339();
+                        timestamps.push(
+                            (base + Duration::seconds((ord as i64) * 60 + (p % 60) as i64))
+                                .to_rfc3339(),
+                        );
+                    }
+                    if let Some(ref mut ps) = preseed {
+                        let min_ts = timestamps.iter().min().unwrap();
+                        let max_ts = timestamps.iter().max().unwrap();
+                        ps.execute(params![provider.id(), path, min_ts, max_ts])
+                            .unwrap();
+                    }
+                    for (ord, ts) in timestamps.iter().enumerate() {
                         stmt.execute(params![
                             provider.id(),
                             path,
@@ -3770,6 +4041,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let claude = id(ProviderKind::Claude);
         let anchor = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        let mid = anchor - Duration::days(180);
 
         let empty_base = open_wal(&dir.path().join("empty_base.sqlite"), false);
         let empty_opt = open_wal(&dir.path().join("empty_opt.sqlite"), true);
@@ -3793,10 +4065,11 @@ mod tests {
             "SQLite {sqlite_ver} | empty: baseline={base_empty_ms:.3} ms, optimized={opt_empty_ms:.3} ms"
         );
 
-        for &(label, num_paths, scattered) in &[
-            ("100k clustered", 1_000usize, false),
-            ("500k clustered", 5_000usize, false),
-            ("500k scattered", 5_000usize, true),
+        for &(label, num_paths, dist) in &[
+            ("100k clustered", 1_000usize, Dist::Clustered),
+            ("500k clustered", 5_000usize, Dist::Clustered),
+            ("500k realistic", 5_000usize, Dist::Realistic),
+            ("500k scattered", 5_000usize, Dist::Scattered),
         ] {
             println!("\n=== {label} ({num_paths} paths x 100 events, len=90, 365d) ===");
             let base_path = dir
@@ -3807,17 +4080,17 @@ mod tests {
                 .join(format!("opt_{}.sqlite", label.replace(' ', "_")));
 
             let base_store = open_wal(&base_path, false);
-            let base_insert = seed_events(&base_store, claude, num_paths, 100, anchor, scattered);
+            let base_insert = seed_events(&base_store, claude, num_paths, 100, anchor, dist, false);
             base_store.checkpoint_wal().unwrap();
             let base_bytes = fs::metadata(&base_path).unwrap().len();
 
             let opt_store = open_wal(&opt_path, true);
-            let opt_insert = seed_events(&opt_store, claude, num_paths, 100, anchor, scattered);
+            let opt_insert = seed_events(&opt_store, claude, num_paths, 100, anchor, dist, true);
             opt_store.checkpoint_wal().unwrap();
             let opt_bytes = fs::metadata(&opt_path).unwrap().len();
 
             println!(
-                "  DB size: {:.2} MB -> {:.2} MB (+{:.2} MB, +{:.1}%) | bulk insert: {:.0} ms -> {:.0} ms",
+                "  DB size: {:.2} MB -> {:.2} MB (+{:.2} MB, +{:.2}%) | bulk insert (preseeded): {:.0} ms -> {:.0} ms",
                 base_bytes as f64 / (1024.0 * 1024.0),
                 opt_bytes as f64 / (1024.0 * 1024.0),
                 (opt_bytes.saturating_sub(base_bytes)) as f64 / (1024.0 * 1024.0),
@@ -3826,40 +4099,44 @@ mod tests {
                 opt_insert.as_secs_f64() * 1000.0,
             );
 
-            for days in [1i64, 7, 30, 90, 300, 365] {
-                let start = anchor - Duration::days(days - 1);
+            for &(wlabel, start, end) in &[
+                ("  1d", anchor, anchor),
+                ("  7d", anchor - Duration::days(6), anchor),
+                (" 30d", anchor - Duration::days(29), anchor),
+                (" 90d", anchor - Duration::days(89), anchor),
+                ("300d", anchor - Duration::days(299), anchor),
+                ("365d", anchor - Duration::days(364), anchor),
+                (" m1d", mid, mid),
+                (" m7d", mid - Duration::days(6), mid),
+                ("m30d", mid - Duration::days(29), mid),
+            ] {
                 let cold_base = open_existing(&base_path);
                 let t = Instant::now();
-                let b_cold_val = baseline_count(&cold_base, claude, start, anchor);
+                let b_cold_val = baseline_count(&cold_base, claude, start, end);
                 let b_cold_ms = t.elapsed().as_secs_f64() * 1000.0;
                 drop(cold_base);
 
                 let cold_opt = open_existing(&opt_path);
                 let t = Instant::now();
-                let o_cold_val = cold_opt.count_session_paths(claude, start, anchor).unwrap();
+                let o_cold_val = cold_opt.count_session_paths(claude, start, end).unwrap();
                 let o_cold_ms = t.elapsed().as_secs_f64() * 1000.0;
                 drop(cold_opt);
 
                 let (b_val, b_warm_ms) =
-                    median_ms(|| baseline_count(&base_store, claude, start, anchor), 5);
+                    median_ms(|| baseline_count(&base_store, claude, start, end), 5);
                 let (o_val, o_warm_ms) = median_ms(
-                    || {
-                        opt_store
-                            .count_session_paths(claude, start, anchor)
-                            .unwrap()
-                    },
+                    || opt_store.count_session_paths(claude, start, end).unwrap(),
                     5,
                 );
                 assert_eq!(b_cold_val, b_val);
                 assert_eq!(o_cold_val, o_val);
-                assert_eq!(b_val, o_val, "exact count mismatch on {label} {days}d");
+                assert_eq!(b_val, o_val, "exact count mismatch on {label} {wlabel}");
                 println!(
-                    "  {days:>3}d (count={o_val:>4}): baseline cold={b_cold_ms:>6.2} warm={b_warm_ms:>6.2} ms | opt cold={o_cold_ms:>6.2} warm={o_warm_ms:>6.2} ms | speedup={:.1}x (warm)",
+                    "  {wlabel} (count={o_val:>4}): baseline cold={b_cold_ms:>6.2} warm={b_warm_ms:>6.2} ms | opt cold={o_cold_ms:>6.2} warm={o_warm_ms:>6.2} ms | speedup={:.1}x (warm)",
                     b_warm_ms / o_warm_ms.max(0.001)
                 );
             }
 
-            // Migration measurement on populated baseline DB (for 500k clustered).
             if label == "500k clustered" {
                 let before_bytes = fs::metadata(&base_path).unwrap().len();
                 let t_mig = Instant::now();
@@ -3871,7 +4148,7 @@ mod tests {
                 base_store.checkpoint_wal().unwrap();
                 let after_bytes = fs::metadata(&base_path).unwrap().len();
                 println!(
-                    "  migration on populated 500k DB: {mig_ms:.0} ms | size {:.2} -> {:.2} MB (+{:.2} MB, +{:.1}%) | wal={:.2} MB",
+                    "  migration on populated 500k DB: {mig_ms:.0} ms | size {:.2} -> {:.2} MB (+{:.2} MB, +{:.2}%) | wal={:.2} MB",
                     before_bytes as f64 / (1024.0 * 1024.0),
                     after_bytes as f64 / (1024.0 * 1024.0),
                     (after_bytes.saturating_sub(before_bytes)) as f64 / (1024.0 * 1024.0),
