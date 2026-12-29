@@ -1089,7 +1089,7 @@ impl PopupRoot {
             key,
             enabled,
             move |limits, enabled| {
-                crate::usage::overview::total_spend_snapshot(limits, enabled, period)
+                crate::usage::overview::home_spend_snapshot(limits, enabled, period)
             },
             cx,
         );
