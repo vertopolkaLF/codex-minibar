@@ -625,7 +625,6 @@ impl PopupRoot {
         self.history_zoom.retain(same_account);
         self.history_series
             .retain(|(provider, _), _| same_account(*provider));
-        self.history_plots.retain(same_account);
         if self
             .reset_confirm
             .as_ref()
