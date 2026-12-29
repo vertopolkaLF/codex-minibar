@@ -31,6 +31,8 @@ const PANEL_RESERVE: i32 = 40;
 struct Host {
     root: Entity<PopupRoot>,
     window: Option<WindowHandle<PopupRoot>>,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pending_trim: Option<gpui::Task<()>>,
 }
 
 pub(super) fn start(
@@ -46,7 +48,12 @@ pub(super) fn start(
     let settings_state = Arc::clone(&state);
     let root = cx.new(|cx| PopupRoot::detached(state, default_font, dark, cx));
     cx.spawn(async move |cx| {
-        let mut host = Host { root, window: None };
+        let mut host = Host {
+            root,
+            window: None,
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            pending_trim: None,
+        };
         while let Some(command) = commands.next().await {
             if let PopupCommand::Settings(command) = command {
                 crate::ui::settings_window::handle(command, &settings_state, cx).await;
@@ -126,6 +133,11 @@ impl Host {
             self.activate(cx);
             return;
         }
+        // Dropping the task cancels the trim before we start allocating again.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            self.pending_trim = None;
+        }
         let monitor = cx.update(primary_monitor);
         let (width, height, placement) = self.root.update(cx, |root, cx| {
             let (width, height) = root.prepare_linux_open(monitor, cx);
@@ -202,6 +214,17 @@ impl Host {
         if !visible {
             self.window = None;
             let _ = window.update(cx, |_, window, _| window.remove_window());
+            // glibc retains freed window allocations. Let quick reopens reuse
+            // them and only return pages after the popup has stayed closed.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            {
+                let executor = cx.background_executor();
+                let idle = executor.timer(std::time::Duration::from_secs(15));
+                self.pending_trim = Some(executor.spawn(async move {
+                    idle.await;
+                    crate::platform::memory::release_unused_pages();
+                }));
+            }
         }
     }
 }
