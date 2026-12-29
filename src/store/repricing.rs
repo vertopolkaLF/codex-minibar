@@ -22,7 +22,7 @@
 //!   scan builds it.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
 };
 
@@ -155,7 +155,7 @@ impl ProviderStore {
             .collect::<rusqlite::Result<_>>()?
         };
         let mut file_days = BTreeSet::new();
-        let mut model_days = BTreeSet::new();
+        let mut model_days = BTreeMap::<_, BTreeSet<_>>::new();
         {
             let mut update = tx.prepare(
                 "UPDATE usage_file_model_daily SET estimated_cost_microusd=?5, priced_requests=requests, cache_savings_microusd=?6
@@ -185,48 +185,65 @@ impl ProviderStore {
                 {
                     changed = true;
                     file_days.insert((provider.clone(), path, date.clone()));
-                    model_days.insert((provider, date, model));
+                    model_days
+                        .entry(provider)
+                        .or_default()
+                        .insert((date, model));
                 }
             }
         }
-        // Parents are only rewritten when their children cover every request.
-        for (provider, path, date) in &file_days {
-            tx.execute(
-                "UPDATE usage_file_daily SET
-                    estimated_cost_microusd=(SELECT SUM(estimated_cost_microusd) FROM usage_file_model_daily WHERE provider=?1 AND path=?2 AND date=?3),
-                    priced_requests=(SELECT SUM(priced_requests) FROM usage_file_model_daily WHERE provider=?1 AND path=?2 AND date=?3),
-                    cache_savings_microusd=(SELECT SUM(cache_savings_microusd) FROM usage_file_model_daily WHERE provider=?1 AND path=?2 AND date=?3)
-                 WHERE provider=?1 AND path=?2 AND date=?3
-                   AND requests=(SELECT SUM(requests) FROM usage_file_model_daily WHERE provider=?1 AND path=?2 AND date=?3)",
-                params![provider, path, date],
+        // File keys match the primary key prefix. Reuse one indexed lookup per file/day.
+        if !file_days.is_empty() {
+            let mut file = tx.prepare(
+                "UPDATE usage_file_daily AS parent
+                 SET (estimated_cost_microusd, priced_requests, cache_savings_microusd) =
+                     (totals.cost, totals.priced, totals.savings)
+                 FROM (SELECT SUM(requests) AS requests, SUM(estimated_cost_microusd) AS cost,
+                              SUM(priced_requests) AS priced, SUM(cache_savings_microusd) AS savings
+                       FROM usage_file_model_daily
+                       WHERE provider=?1 AND path=?2 AND date=?3) AS totals
+                 WHERE parent.provider=?1 AND parent.path=?2 AND parent.date=?3
+                   AND parent.requests=totals.requests",
             )?;
-        }
-        let provider_days: BTreeSet<_> = model_days
-            .iter()
-            .map(|(p, d, _)| (p.clone(), d.clone()))
-            .collect();
-        for (provider, date) in &provider_days {
-            tx.execute(
-                "UPDATE usage_daily SET
-                    estimated_cost_microusd=(SELECT SUM(estimated_cost_microusd) FROM usage_file_daily WHERE provider=?1 AND date=?2),
-                    priced_requests=(SELECT SUM(priced_requests) FROM usage_file_daily WHERE provider=?1 AND date=?2),
-                    cache_savings_microusd=(SELECT SUM(cache_savings_microusd) FROM usage_file_daily WHERE provider=?1 AND date=?2)
-                 WHERE provider=?1 AND date=?2
-                   AND requests=(SELECT SUM(requests) FROM usage_file_daily WHERE provider=?1 AND date=?2)",
-                params![provider, date],
+            for (provider, path, date) in file_days {
+                file.execute(params![provider, path, date])?;
+            }
+
+            // Path precedes date in both child keys. Scan each affected provider once
+            // per table, filtering BEFORE SUM so unrelated groups cannot overflow.
+            // Bind the changed pairs as one JSON array regardless of history size.
+            let mut daily = tx.prepare(
+                "UPDATE usage_daily AS parent
+                 SET (estimated_cost_microusd, priced_requests, cache_savings_microusd) =
+                     (totals.cost, totals.priced, totals.savings)
+                 FROM (SELECT date, SUM(requests) AS requests, SUM(estimated_cost_microusd) AS cost,
+                              SUM(priced_requests) AS priced, SUM(cache_savings_microusd) AS savings
+                       FROM usage_file_daily
+                       WHERE provider=?1 AND date IN (SELECT json_extract(value,'$[0]') FROM json_each(?2))
+                       GROUP BY date) AS totals
+                 WHERE parent.provider=?1 AND parent.date=totals.date
+                   AND parent.requests=totals.requests",
             )?;
-        }
-        for (provider, date, model) in &model_days {
-            tx.execute(
-                "UPDATE usage_model_daily SET
-                    estimated_cost_microusd=(SELECT SUM(estimated_cost_microusd) FROM usage_file_model_daily WHERE provider=?1 AND date=?2 AND model=?3),
-                    priced_requests=(SELECT SUM(priced_requests) FROM usage_file_model_daily WHERE provider=?1 AND date=?2 AND model=?3),
-                    cache_savings_microusd=(SELECT SUM(cache_savings_microusd) FROM usage_file_model_daily WHERE provider=?1 AND date=?2 AND model=?3)
-                 WHERE provider=?1 AND date=?2 AND model=?3
-                   AND requests=(SELECT SUM(requests) FROM usage_file_model_daily WHERE provider=?1 AND date=?2 AND model=?3)",
-                params![provider, date, model],
+            let mut models = tx.prepare(
+                "UPDATE usage_model_daily AS parent
+                 SET (estimated_cost_microusd, priced_requests, cache_savings_microusd) =
+                     (totals.cost, totals.priced, totals.savings)
+                 FROM (SELECT date, model, SUM(requests) AS requests, SUM(estimated_cost_microusd) AS cost,
+                              SUM(priced_requests) AS priced, SUM(cache_savings_microusd) AS savings
+                       FROM usage_file_model_daily
+                       WHERE provider=?1 AND (date,model) IN (
+                           SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]') FROM json_each(?2))
+                       GROUP BY date, model) AS totals
+                 WHERE parent.provider=?1 AND parent.date=totals.date AND parent.model=totals.model
+                   AND parent.requests=totals.requests",
             )?;
+            for (provider, pairs) in model_days {
+                let keys = serde_json::to_string(&pairs)?;
+                daily.execute(params![provider, keys])?;
+                models.execute(params![provider, keys])?;
+            }
         }
+
         tx.commit()?;
         Ok(changed)
     }
@@ -382,6 +399,116 @@ mod tests {
         }))
     }
 
+    // cargo test --locked bench_codex_repricing -- --ignored --nocapture
+    #[test]
+    #[ignore = "disk benchmark"]
+    fn bench_codex_repricing() -> Result<()> {
+        let rate = json!({"input_cost_per_token":0.000001,"output_cost_per_token":0.000004});
+        let price = pricing::test_pricer(&json!({"gpt-a":rate,"gpt-b":rate,"gpt-c":rate}));
+        for count in [10000, 1, 0] {
+            for _ in 0..3 {
+                let dir = tempfile::tempdir()?;
+                let s = super::super::tests::test_store(&dir.path().join("usage.db"));
+                s.conn.execute_batch("BEGIN;")?;
+                s.conn.execute(
+                    "WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<9999)
+                     INSERT INTO usage_file_model_daily
+                     SELECT 'codex',printf('f%05d',i),date('2026-01-01','+'||(i%180)||' days'),
+                            'gpt-'||char(97+i/180%3),1000,0,100,1,1400*(i>=?1),i>=?1,0 FROM seq",
+                    [count],
+                )?;
+                s.conn.execute_batch(
+                    "INSERT INTO usage_file_daily(provider,path,date,input_tokens,cached_input_tokens,output_tokens,requests,estimated_cost_microusd,priced_requests,cache_savings_microusd)
+                     SELECT provider,path,date,1000,0,100,1,estimated_cost_microusd,priced_requests,0 FROM usage_file_model_daily;
+                     INSERT INTO usage_daily(provider,date,input_tokens,cached_input_tokens,output_tokens,requests,estimated_cost_microusd,priced_requests,cache_savings_microusd)
+                     SELECT provider,date,sum(input_tokens),0,sum(output_tokens),count(*),sum(estimated_cost_microusd),sum(priced_requests),0 FROM usage_file_daily GROUP BY provider,date;
+                     INSERT INTO usage_model_daily
+                     SELECT provider,date,model,sum(input_tokens),0,sum(output_tokens),count(*),sum(estimated_cost_microusd),sum(priced_requests),0 FROM usage_file_model_daily GROUP BY provider,date,model;
+                     COMMIT; PRAGMA wal_checkpoint(TRUNCATE);",
+                )?;
+                let start = std::time::Instant::now();
+                let changed = s.reprice_codex(&price)?;
+                eprintln!("{count} changed: {:?}", start.elapsed());
+                assert_eq!(changed, count != 0);
+                for table in ["usage_daily", "usage_model_daily"] {
+                    let totals: (i64, i64) = s.conn.query_row(
+                        &format!(
+                            "SELECT sum(priced_requests),sum(estimated_cost_microusd) FROM {table}"
+                        ),
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    assert_eq!(totals, (10000, 14000000));
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn codex_rollups_respect_coverage_and_provider_boundaries() -> Result<()> {
+        let s = store();
+        s.conn.execute_batch(
+            "INSERT INTO usage_file_model_daily VALUES
+             ('codex','a','d','gpt-6-luna',1000,400,100,1,0,0,0),
+             ('codex','a','d','old',1,0,0,2,17,1,3),
+             ('codex','b','d','gpt-6-luna',1,0,0,1,9,1,2),
+             ('codex','c','d','unknown',1,0,0,1,0,0,0),
+             ('codex','a','other','gpt-6-luna',1,0,0,1,9,1,2),
+             ('codex-two','a','d','gpt-6-luna',100,0,0,1,0,0,0),
+             ('claude','a','d','gpt-6-luna',100,0,0,1,0,0,0);
+             INSERT INTO usage_file_daily(provider,path,date,input_tokens,cached_input_tokens,output_tokens,requests,estimated_cost_microusd,priced_requests,cache_savings_microusd) VALUES
+             ('codex','a','d',0,0,0,3,17,1,3),
+             ('codex','b','d',0,0,0,1,9,1,2),
+             ('codex','c','d',0,0,0,1,0,0,0),
+             ('codex-two','a','d',0,0,0,2,55,1,4);
+             INSERT INTO usage_daily(provider,date,input_tokens,cached_input_tokens,output_tokens,requests,estimated_cost_microusd,priced_requests,cache_savings_microusd) VALUES
+             ('codex','d',0,0,0,5,0,0,0),
+             ('codex-two','d',0,0,0,3,77,1,6);
+             INSERT INTO usage_model_daily VALUES
+             ('codex','d','gpt-6-luna',0,0,0,2,9,1,2),
+             ('codex','d','old',0,0,0,2,88,1,5),
+             ('codex','other','gpt-6-luna',0,0,0,1,99,1,7),
+             ('codex-two','d','gpt-6-luna',0,0,0,2,66,1,8);",
+        )?;
+        let totals = |source: &str| -> rusqlite::Result<(i64, i64, i64)> {
+            s.conn.query_row(&format!("SELECT estimated_cost_microusd,priced_requests,cache_savings_microusd FROM {source}"), [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
+        };
+        let p = pricer();
+        assert!(s.reprice_codex(&p)?);
+        assert_eq!(
+            totals("usage_daily WHERE provider='codex'")?,
+            (1066, 3, 365)
+        );
+        assert_eq!(
+            totals("usage_model_daily WHERE provider='codex' AND date='d' AND model='gpt-6-luna'")?,
+            (1049, 2, 362)
+        );
+        assert_eq!(totals("usage_model_daily WHERE model='old'")?, (88, 1, 5));
+        assert_eq!(totals("usage_model_daily WHERE date='other'")?, (99, 1, 7));
+        assert_eq!(
+            totals("usage_file_model_daily WHERE provider='claude'")?,
+            (0, 0, 0)
+        );
+        assert_eq!(
+            totals("usage_file_model_daily WHERE provider='codex-two'")?,
+            (100, 1, 0)
+        );
+        assert_eq!(
+            totals("usage_file_daily WHERE provider='codex-two'")?,
+            (55, 1, 4)
+        );
+        assert_eq!(
+            totals("usage_daily WHERE provider='codex-two'")?,
+            (77, 1, 6)
+        );
+        assert_eq!(
+            totals("usage_model_daily WHERE provider='codex-two'")?,
+            (66, 1, 8)
+        );
+        assert!(!s.reprice_codex(&p)?);
+        Ok(())
+    }
+
     #[test]
     fn codex_unpriced_rows_are_priced_and_rollups_follow() {
         let s = store();
@@ -401,6 +528,34 @@ mod tests {
             )
             .unwrap();
         let p = pricer();
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_rollup BEFORE UPDATE ON usage_model_daily
+             BEGIN SELECT RAISE(ABORT,'rollup failed'); END;",
+            )
+            .unwrap();
+        assert!(
+            s.reprice_codex(&p)
+                .unwrap_err()
+                .to_string()
+                .contains("rollup failed")
+        );
+        for table in [
+            "codex_events WHERE ts=1",
+            "usage_file_model_daily",
+            "usage_file_daily",
+            "usage_daily",
+            "usage_model_daily",
+        ] {
+            let priced: i64 = s
+                .conn
+                .query_row(&format!("SELECT priced_requests FROM {table}"), [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(priced, 0, "{table}");
+        }
+        s.conn.execute_batch("DROP TRIGGER fail_rollup").unwrap();
         assert!(s.reprice_unpriced_usage(&p).unwrap());
         let ev = |ts: i64| -> (i64, i64) {
             s.conn
