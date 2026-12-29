@@ -8,14 +8,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
-use serde::{
-    Deserialize, Deserializer, Serialize,
-    de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor},
-};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, HashSet},
     sync::{
         Mutex,
@@ -105,306 +101,37 @@ pub(crate) fn account_models(
     }
 }
 
+// Single-field `#[derive(Deserialize)]` structs also accept JSON arrays via
+// `visit_seq`, so verify the slice starts with an object before projecting.
+fn ensure_json_object(raw: &str, context: &str) -> Result<()> {
+    ensure!(
+        raw.trim_start().starts_with('{'),
+        "OpenRouter: {context} must be a JSON object"
+    );
+    Ok(())
+}
+
+#[derive(Deserialize)]
 struct HourlyProjection {
+    #[serde(default)]
     hourly: Option<HourlyCache>,
 }
 
-impl<'de> Deserialize<'de> for HourlyProjection {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct HourlyProjectionVisitor;
-
-        impl<'de> Visitor<'de> for HourlyProjectionVisitor {
-            type Value = HourlyProjection;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an OpenRouter analytics cache object")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut hourly = None;
-                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
-                    if key.0.as_ref() == "hourly" {
-                        if hourly.is_some() {
-                            return Err(de::Error::duplicate_field("hourly"));
-                        }
-                        hourly = Some(map.next_value::<Option<HourlyCache>>()?);
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(HourlyProjection {
-                    hourly: hourly.flatten(),
-                })
-            }
-        }
-
-        deserializer.deserialize_map(HourlyProjectionVisitor)
-    }
+#[derive(Deserialize)]
+struct AccountDataProjection<'a> {
+    #[serde(borrow, default)]
+    account_data: BTreeMap<String, &'a RawValue>,
 }
 
-struct BorrowedStr<'de>(Cow<'de, str>);
-
-impl<'de> Deserialize<'de> for BorrowedStr<'de> {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct BorrowedStrVisitor;
-
-        impl<'de> Visitor<'de> for BorrowedStrVisitor {
-            type Value = BorrowedStr<'de>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a string")
-            }
-
-            fn visit_borrowed_str<E>(self, v: &'de str) -> std::result::Result<Self::Value, E> {
-                Ok(BorrowedStr(Cow::Borrowed(v)))
-            }
-
-            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
-                Ok(BorrowedStr(Cow::Owned(v.to_owned())))
-            }
-
-            fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
-                Ok(BorrowedStr(Cow::Owned(v)))
-            }
-        }
-
-        deserializer.deserialize_str(BorrowedStrVisitor)
-    }
+#[derive(Deserialize)]
+struct AccountDaysProjection<'a> {
+    #[serde(borrow)]
+    days: BTreeMap<NaiveDate, &'a RawValue>,
 }
 
-struct CachedDayModels {
+#[derive(Deserialize)]
+struct DayModelsProjection {
     models: BTreeMap<String, TokenUsage>,
-}
-
-impl<'de> Deserialize<'de> for CachedDayModels {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct CachedDayModelsVisitor;
-
-        impl<'de> Visitor<'de> for CachedDayModelsVisitor {
-            type Value = CachedDayModels;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a cached OpenRouter day object")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut models = None;
-                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
-                    if key.0.as_ref() == "models" {
-                        if models.is_some() {
-                            return Err(de::Error::duplicate_field("models"));
-                        }
-                        models = Some(map.next_value::<BTreeMap<String, TokenUsage>>()?);
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(CachedDayModels {
-                    models: models.ok_or_else(|| de::Error::missing_field("models"))?,
-                })
-            }
-        }
-
-        deserializer.deserialize_map(CachedDayModelsVisitor)
-    }
-}
-
-struct AccountModelsSeed<'a> {
-    id: &'a str,
-    start: NaiveDate,
-    end: NaiveDate,
-}
-
-impl<'de> DeserializeSeed<'de> for AccountModelsSeed<'_> {
-    type Value = BTreeMap<NaiveDate, BTreeMap<String, TokenUsage>>;
-
-    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct RootVisitor<'a>(AccountModelsSeed<'a>);
-
-        impl<'de> Visitor<'de> for RootVisitor<'_> {
-            type Value = BTreeMap<NaiveDate, BTreeMap<String, TokenUsage>>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an OpenRouter analytics cache object")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut account_data = None;
-                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
-                    if key.0.as_ref() == "account_data" {
-                        if account_data.is_some() {
-                            return Err(de::Error::duplicate_field("account_data"));
-                        }
-                        account_data = Some(map.next_value_seed(AccountDataSeed {
-                            id: self.0.id,
-                            start: self.0.start,
-                            end: self.0.end,
-                        })?);
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(account_data.unwrap_or_default())
-            }
-        }
-
-        deserializer.deserialize_map(RootVisitor(self))
-    }
-}
-
-struct AccountDataSeed<'a> {
-    id: &'a str,
-    start: NaiveDate,
-    end: NaiveDate,
-}
-
-impl<'de> DeserializeSeed<'de> for AccountDataSeed<'_> {
-    type Value = BTreeMap<NaiveDate, BTreeMap<String, TokenUsage>>;
-
-    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct AccountDataVisitor<'a>(AccountDataSeed<'a>);
-
-        impl<'de> Visitor<'de> for AccountDataVisitor<'_> {
-            type Value = BTreeMap<NaiveDate, BTreeMap<String, TokenUsage>>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an account_data map")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut matched = None;
-                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
-                    if key.0.as_ref() == self.0.id {
-                        matched = Some(map.next_value_seed(AccountDaysSeed {
-                            start: self.0.start,
-                            end: self.0.end,
-                        })?);
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(matched.unwrap_or_default())
-            }
-        }
-
-        deserializer.deserialize_map(AccountDataVisitor(self))
-    }
-}
-
-struct AccountDaysSeed {
-    start: NaiveDate,
-    end: NaiveDate,
-}
-
-impl<'de> DeserializeSeed<'de> for AccountDaysSeed {
-    type Value = BTreeMap<NaiveDate, BTreeMap<String, TokenUsage>>;
-
-    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct AccountVisitor(AccountDaysSeed);
-
-        impl<'de> Visitor<'de> for AccountVisitor {
-            type Value = BTreeMap<NaiveDate, BTreeMap<String, TokenUsage>>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an OpenRouter account cache object")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut days = None;
-                while let Some(key) = map.next_key::<BorrowedStr<'de>>()? {
-                    if key.0.as_ref() == "days" {
-                        if days.is_some() {
-                            return Err(de::Error::duplicate_field("days"));
-                        }
-                        days = Some(map.next_value_seed(DayRangeSeed {
-                            start: self.0.start,
-                            end: self.0.end,
-                        })?);
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                days.ok_or_else(|| de::Error::missing_field("days"))
-            }
-        }
-
-        deserializer.deserialize_map(AccountVisitor(self))
-    }
-}
-
-struct DayRangeSeed {
-    start: NaiveDate,
-    end: NaiveDate,
-}
-
-impl<'de> DeserializeSeed<'de> for DayRangeSeed {
-    type Value = BTreeMap<NaiveDate, BTreeMap<String, TokenUsage>>;
-
-    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct DayRangeVisitor(DayRangeSeed);
-
-        impl<'de> Visitor<'de> for DayRangeVisitor {
-            type Value = BTreeMap<NaiveDate, BTreeMap<String, TokenUsage>>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a map of dates to cached days")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut days = BTreeMap::new();
-                while let Some(date) = map.next_key::<NaiveDate>()? {
-                    if date >= self.0.start && date <= self.0.end {
-                        let day = map.next_value::<CachedDayModels>()?;
-                        days.insert(date, day.models);
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(days)
-            }
-        }
-
-        deserializer.deserialize_map(DayRangeVisitor(self))
-    }
 }
 
 fn cached_hourly_rows(
@@ -412,6 +139,7 @@ fn cached_hourly_rows(
     start: DateTime<Local>,
     end: DateTime<Local>,
 ) -> Result<Vec<(String, DateTime<Local>, TokenUsage)>> {
+    ensure_json_object(raw, "analytics cache")?;
     let cache: HourlyProjection = serde_json::from_str(raw)?;
     let mut rows = BTreeMap::<(String, DateTime<Local>), TokenUsage>::new();
     if let Some(hourly) = cache.hourly {
@@ -594,17 +322,22 @@ fn cached_account_models(
     end: NaiveDate,
 ) -> Result<Vec<(String, NaiveDate, TokenUsage)>> {
     ensure!(start <= end, "OpenRouter: invalid cached model date range");
-    let mut de = serde_json::Deserializer::from_str(raw);
-    let days = AccountModelsSeed { id, start, end }.deserialize(&mut de)?;
-    de.end()?;
-    Ok(days
-        .into_iter()
-        .flat_map(|(date, models)| {
-            models
-                .into_iter()
-                .map(move |(model, usage)| (model, date, usage))
-        })
-        .collect())
+    ensure_json_object(raw, "analytics cache")?;
+    let cache: AccountDataProjection<'_> = serde_json::from_str(raw)?;
+    let Some(account_raw) = cache.account_data.get(id) else {
+        return Ok(Vec::new());
+    };
+    ensure_json_object(account_raw.get(), "account cache")?;
+    let account: AccountDaysProjection<'_> = serde_json::from_str(account_raw.get())?;
+    let mut rows = Vec::new();
+    for (&date, day_raw) in account.days.range(start..=end) {
+        ensure_json_object(day_raw.get(), "cached day")?;
+        let day: DayModelsProjection = serde_json::from_str(day_raw.get())?;
+        for (model, usage) in day.models {
+            rows.push((model, date, usage));
+        }
+    }
+    Ok(rows)
 }
 
 pub(super) fn load(client: &OpenRouterClient, history_days: u16) -> Result<UsageStatistics> {
@@ -1887,6 +1620,7 @@ mod tests {
             r#"{"account_data":[]}"#,
             r#"{"account_data":{},"account_data":{}}"#,
             r#"{"account_data":{"a":null}}"#,
+            r#"{"account_data":{"a":[{}]}}"#,
             r#"{"account_data":{"a":{"identity":"k"}}}"#,
             r#"{"account_data":{"a":{"days":{},"days":{}}}}"#,
             r#"{"account_data":{"a":{"days":null}}}"#,
