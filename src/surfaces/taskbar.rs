@@ -197,7 +197,15 @@ pub(crate) fn preview(
 /// Publishes the latest limits snapshot.
 pub fn publish_limits(limits: &ProviderLimits) {
     #[cfg(windows)]
-    host::publish(host::Message::Limits(limits.clone().for_display()));
+    publish_display_limits(limits.clone().for_display());
+    #[cfg(not(windows))]
+    let _ = limits;
+}
+
+/// Publishes a limits snapshot already prepared with [`ProviderLimits::for_display`].
+pub(crate) fn publish_display_limits(limits: ProviderLimits) {
+    #[cfg(windows)]
+    host::publish(host::Message::Limits(limits));
     #[cfg(not(windows))]
     let _ = limits;
 }
@@ -378,5 +386,96 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::*;
+    use crate::{
+        providers::registry::{
+            ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
+            ProviderKind,
+        },
+        quota::{
+            history::{Cycle, Series},
+            limits::{AdditionalLimit, LimitWindow, RateLimits},
+        },
+        usage::{DailyTokenUsage, TokenUsage, UsageStatistics},
+    };
+
+    #[test]
+    fn display_limits_publish_path_preserves_fields_and_is_idempotent() {
+        let now = chrono::Utc::now();
+        let ag = ProviderId::primary(ProviderKind::Antigravity);
+        let raw = ProviderLimits::from_entries([(
+            ag,
+            RateLimits {
+                primary: LimitWindow {
+                    used_percent: Some(25),
+                    resets_at: Some(now + chrono::Duration::minutes(90)),
+                    duration_minutes: Some(300),
+                },
+                secondary: LimitWindow {
+                    used_percent: Some(40),
+                    resets_at: Some(now + chrono::Duration::minutes(120)),
+                    duration_minutes: Some(300),
+                },
+                additional_limits: vec![
+                    AdditionalLimit {
+                        id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+                        title: "Gemini weekly".into(),
+                        window: LimitWindow {
+                            used_percent: Some(99),
+                            resets_at: Some(now + chrono::Duration::days(3)),
+                            duration_minutes: Some(10_080),
+                        },
+                    },
+                    AdditionalLimit {
+                        id: ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID.into(),
+                        title: "Claude + GPT weekly".into(),
+                        window: LimitWindow {
+                            used_percent: Some(98),
+                            resets_at: Some(now + chrono::Duration::days(2)),
+                            duration_minutes: Some(10_080),
+                        },
+                    },
+                ],
+                quota_history: vec![Series {
+                    id: "session".into(),
+                    title: None,
+                    cycles: vec![Cycle {
+                        reset: now.timestamp(),
+                        last: now.timestamp(),
+                        points: vec![(now.timestamp(), 25)],
+                    }],
+                    imported: false,
+                }],
+                usage: UsageStatistics {
+                    daily: vec![DailyTokenUsage {
+                        date: now.date_naive(),
+                        usage: TokenUsage {
+                            input_tokens: 1_000,
+                            ..TokenUsage::default()
+                        },
+                    }],
+                    ..UsageStatistics::default()
+                },
+                ..RateLimits::default()
+            },
+        )]);
+
+        let display = raw.clone().for_display();
+        assert_eq!(raw.get(ag).primary.used_percent, Some(25));
+        assert_eq!(display.get(ag).primary.used_percent, Some(100));
+        assert_eq!(display.get(ag).secondary.used_percent, Some(100));
+        assert_eq!(display.clone().for_display(), display);
+        assert_eq!(display.get(ag).quota_history, raw.get(ag).quota_history);
+        assert_eq!(display.get(ag).usage, raw.get(ag).usage);
+
+        // Both cold-start (borrowed raw) and hot-path (owned display) publishers
+        // accept snapshots without starting the taskbar host thread.
+        publish_limits(&raw);
+        publish_display_limits(display);
     }
 }
