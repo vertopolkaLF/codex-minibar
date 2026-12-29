@@ -8,7 +8,9 @@
 use std::sync::Mutex;
 use std::time::Duration as StdDuration;
 use std::{
+    borrow::Cow,
     collections::HashMap,
+    fmt,
     sync::{
         OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -21,6 +23,10 @@ use anyhow::{Context, Result};
 #[cfg(not(test))]
 use chrono::Duration;
 use chrono::{DateTime, Utc};
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
+};
 use serde_json::Value;
 
 use crate::{providers::registry::ProviderKind, store, usage::TokenUsage};
@@ -101,9 +107,7 @@ pub fn initialize() -> Result<()> {
     let fetched_at = DateTime::parse_from_rfc3339(&fetched_at_raw)
         .context("parse cached LiteLLM pricing timestamp")?
         .with_timezone(&Utc);
-    let document: Value =
-        serde_json::from_str(&payload).context("parse cached LiteLLM pricing document")?;
-    let rates = parse_rate_table(&document);
+    let rates = parse_catalog(&payload).context("parse cached LiteLLM pricing document")?;
     if !rates.is_empty() {
         install_catalog(PricingCatalog { fetched_at, rates });
     }
@@ -168,8 +172,7 @@ fn download_catalog() -> Result<()> {
         .context("request LiteLLM pricing table")?
         .into_string()
         .context("read LiteLLM pricing table")?;
-    let document: Value = serde_json::from_str(&payload).context("parse LiteLLM pricing table")?;
-    let rates = parse_rate_table(&document);
+    let rates = parse_catalog(&payload).context("parse LiteLLM pricing table")?;
     if rates.is_empty() {
         bail!("LiteLLM pricing table contains no complete model rates");
     }
@@ -253,6 +256,100 @@ fn price_with(
     ))
 }
 
+const INPUT_COST: &str = "input_cost_per_token";
+const OUTPUT_COST: &str = "output_cost_per_token";
+const CACHE_READ_COST: &str = "cache_read_input_token_cost";
+const CACHE_CREATION_COST: &str = "cache_creation_input_token_cost";
+
+fn parse_catalog(payload: &str) -> serde_json::Result<HashMap<String, ModelRate>> {
+    let mut de = serde_json::Deserializer::from_str(payload);
+    let document = match PricingFields::Catalog.deserialize(&mut de) {
+        Ok(document) => {
+            de.end()?;
+            document
+        }
+        // With raw_value enabled, Value interprets a reserved first key specially.
+        // Let serde_json handle those documents, including escaped keys.
+        Err(error) if error.is_data() => serde_json::from_str(payload)?,
+        Err(error) => return Err(error),
+    };
+    Ok(parse_rate_table(&document))
+}
+
+/// Retain the same JSON maps (including key order and duplicate replacement)
+/// as Value, but only keep pricing fields below the catalog root. Metadata
+/// still goes through deserialize_any: IgnoredAny skips number range, Unicode
+/// and recursion checks that must reject a bad download before it is cached.
+enum PricingFields {
+    Catalog,
+    Model,
+    Metadata,
+}
+
+impl<'de> DeserializeSeed<'de> for PricingFields {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for PricingFields {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        #[derive(Deserialize)]
+        struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
+
+        let mut fields = serde_json::Map::new();
+        while let Some(Key(key)) = map.next_key()? {
+            match (&self, key.as_ref()) {
+                (_, "$serde_json::private::RawValue") => {
+                    return Err(de::Error::custom("reserved serde_json key"));
+                }
+                (Self::Catalog, _) => {
+                    fields.insert(key.into_owned(), map.next_value_seed(Self::Model)?);
+                }
+                (Self::Model, INPUT_COST | OUTPUT_COST | CACHE_READ_COST | CACHE_CREATION_COST) => {
+                    fields.insert(key.into_owned(), map.next_value()?);
+                }
+                _ => {
+                    map.next_value_seed(Self::Metadata)?;
+                }
+            }
+        }
+        Ok(Value::Object(fields))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        while seq.next_element_seed(Self::Metadata)?.is_some() {}
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+}
+
 fn parse_rate_table(document: &Value) -> HashMap<String, ModelRate> {
     let mut table = HashMap::new();
     let Some(entries) = document.as_object() else {
@@ -262,10 +359,10 @@ fn parse_rate_table(document: &Value) -> HashMap<String, ModelRate> {
         let Some(entry) = value.as_object() else {
             continue;
         };
-        let Some(input) = finite_number(entry.get("input_cost_per_token")) else {
+        let Some(input) = finite_number(entry.get(INPUT_COST)) else {
             continue;
         };
-        let Some(output) = finite_number(entry.get("output_cost_per_token")) else {
+        let Some(output) = finite_number(entry.get(OUTPUT_COST)) else {
             continue;
         };
         let key = name.trim().to_ascii_lowercase();
@@ -277,12 +374,9 @@ fn parse_rate_table(document: &Value) -> HashMap<String, ModelRate> {
             ModelRate {
                 input_per_token: input,
                 output_per_token: output,
-                cache_read_per_token: finite_number(entry.get("cache_read_input_token_cost"))
+                cache_read_per_token: finite_number(entry.get(CACHE_READ_COST)).unwrap_or(input),
+                cache_creation_per_token: finite_number(entry.get(CACHE_CREATION_COST))
                     .unwrap_or(input),
-                cache_creation_per_token: finite_number(
-                    entry.get("cache_creation_input_token_cost"),
-                )
-                .unwrap_or(input),
             },
         );
     }
@@ -382,6 +476,79 @@ pub(crate) fn test_pricer(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn catalog_matches_full_json_before_normalization_and_aliasing() {
+        for payload in [
+            "null",
+            "42",
+            "false",
+            r#""text""#,
+            r#"[{"a": 1}]"#,
+            "{}",
+            r#"{
+                " A ": null,
+                "a": {"input_cost_per_token": 2, "output_cost_per_token": 3},
+                " \u0041 ": {"input_cost_per_token": 4, "output_cost_per_token": 5},
+                "B": {"input_cost_per_token": 6, "output_cost_per_token": 7},
+                " b ": {"input_cost_per_token": 8, "output_cost_per_token": 9},
+                " b ": null,
+                "gone": {"input_cost_per_token": 1, "output_cost_per_token": 2},
+                "gone": [],
+                " ": {"input_cost_per_token": 1, "output_cost_per_token": 2}
+            }"#,
+            r#"{
+                "a/x": {"input_cost_per_token": 1, "output_cost_per_token": 2},
+                "b/x": {"input_cost_per_token": 1, "output_cost_per_token": 3},
+                "a/y": {"input_cost_per_token": 1, "output_cost_per_token": 2},
+                "y": {"input_cost_per_token": 3, "output_cost_per_token": 4},
+                "b/z": {"input_cost_per_token": 1, "output_cost_per_token": 2},
+                "a/z": {"input_cost_per_token": 1, "output_cost_per_token": 2}
+            }"#,
+            r#"{
+                "bad": {"input_cost_per_token": 1, "input_cost_per_token": "1", "output_cost_per_token": 2},
+                "partial": {"input_cost_per_token": 1, "extra": {"output_cost_per_token": 2}},
+                "nested": {"input_cost_per_token": [], "output_cost_per_token": 1},
+                "negative": {"input_cost_per_token": -1, "output_cost_per_token": 1},
+                "valid": {
+                    "input_cost_per_token": null, "input_cost_per_t\u006fken": 1.25e-6,
+                    "output_cost_per_token": 18446744073709551615,
+                    "cache_read_input_token_cost": 3, "cache_read_input_token_cost": 0,
+                    "cache_creation_input_token_cost": 4.5
+                },
+                "defaults": {
+                    "input_cost_per_token": 9, "output_cost_per_token": -0.0,
+                    "cache_read_input_token_cost": -1,
+                    "cache_creation_input_token_cost": 0, "cache_creation_input_token_cost": false
+                }
+            }"#,
+            r#"{"m":{"\u0024serde_json::private::RawValue":"{\"input_cost_per_token\":1,\"output_cost_per_token\":2}"}}"#,
+        ] {
+            let expected = parse_rate_table(&serde_json::from_str(payload).unwrap());
+            assert_eq!(parse_catalog(payload).unwrap(), expected, "{payload}");
+        }
+    }
+
+    #[test]
+    fn catalog_validates_metadata_and_the_entire_document() {
+        for invalid in [
+            "1e500",
+            r#""\uD800""#,
+            r#"{"\uDC00": 0}"#,
+            r#"{"$serde_json::private::RawValue":"invalid"}"#,
+            "[1,]",
+            &format!("{}0{}", "[".repeat(128), "]".repeat(128)),
+        ] {
+            let payload = format!(
+                r#"{{"m":{{"input_cost_per_token":1,"output_cost_per_token":2,"extra":[{{"nested":{invalid}}}]}}}}"#
+            );
+            assert!(serde_json::from_str::<Value>(&payload).is_err());
+            assert!(parse_catalog(&payload).is_err(), "{payload}");
+        }
+        for invalid in ["", "{", "{} trailing", "{} {}", "[1e500]"] {
+            assert!(parse_catalog(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn retry_delay_doubles_up_to_the_cap() {
