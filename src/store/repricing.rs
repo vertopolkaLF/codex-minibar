@@ -102,18 +102,23 @@ impl ProviderStore {
                  FROM codex_events e JOIN codex_names n ON n.id = e.model
                  WHERE e.requests > 0 AND e.priced_requests = 0",
             )?;
-            q.query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get::<_, i64>(4)? as u64,
-                    r.get::<_, i64>(5)? as u64,
-                    r.get::<_, i64>(6)? as u64,
-                ))
-            })?
-            .collect::<rusqlite::Result<_>>()?
+            let mut rows = q.query([])?;
+            let mut events = Vec::new();
+            while let Some(r) = rows.next()? {
+                let model: String = r.get(3)?;
+                if can_price(&model) {
+                    events.push((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        model,
+                        r.get::<_, i64>(4)? as u64,
+                        r.get::<_, i64>(5)? as u64,
+                        r.get::<_, i64>(6)? as u64,
+                    ));
+                }
+            }
+            events
         };
         {
             let mut update = tx.prepare(
@@ -121,9 +126,6 @@ impl ProviderStore {
                  WHERE session=?1 AND ts=?2 AND sig=?3 AND priced_requests=0",
             )?;
             for (session, ts, sig, model, input, cached, output) in events {
-                if !can_price(&model) {
-                    continue;
-                }
                 if let Some((cost, savings)) = pricer(
                     ProviderKind::Codex,
                     &model,
@@ -247,21 +249,16 @@ impl ProviderStore {
                 "SELECT provider, path, event_ord, ts, message_id, request_id, input_tokens, output_tokens, model
                  FROM usage_events WHERE requests > 0 AND priced_requests = 0 AND model IS NOT NULL",
             )?;
-            let rows = q.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, String>(8)?,
-                ))
-            })?;
-            for row in rows {
-                let (provider, path, ord, ts, message_id, request_id, input, output, model) = row?;
+            let mut rows = q.query([])?;
+            while let Some(row) = rows.next()? {
+                // Once a valid Claude event has established a missing rate, skip
+                // decoding timestamps and copying log identifiers for that model.
+                let model: String = row.get(8)?;
+                if priceable.get(&model) == Some(&false) {
+                    continue;
+                }
+                let provider: String = row.get(0)?;
+                let ts: String = row.get(3)?;
                 let Ok(ts) = DateTime::parse_from_rfc3339(&ts) else {
                     continue;
                 };
@@ -274,17 +271,18 @@ impl ProviderStore {
                     .entry(model.clone())
                     .or_insert_with(|| pricer(ProviderKind::Claude, &model, PROBE).is_some());
                 if ok {
+                    let path: String = row.get(1)?;
                     by_path.entry(path.clone()).or_default().push(Row {
                         provider,
                         path,
-                        ord,
+                        ord: row.get(2)?,
                         key: (
                             ts.with_timezone(&Utc),
-                            message_id,
-                            request_id,
-                            output as u64,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get::<_, i64>(7)? as u64,
                         ),
-                        input: input as u64,
+                        input: row.get::<_, i64>(6)? as u64,
                         model,
                     });
                 }
@@ -400,6 +398,8 @@ mod tests {
              INSERT INTO usage_model_daily VALUES('codex','2026-09-22','gpt-6-luna',1000,400,100,1,0,0,0);",
             )
             .unwrap();
+        // A missing rate only rules out a model for this catalog pass.
+        assert!(!s.reprice_unpriced_usage(&|_, _, _| None).unwrap());
         let p = pricer();
         assert!(s.reprice_unpriced_usage(&p).unwrap());
         let ev = |ts: i64| -> (i64, i64) {
@@ -450,6 +450,8 @@ mod tests {
                 [&path],
             )
             .unwrap();
+        // A missing rate only rules out a model for this catalog pass.
+        assert!(!s.reprice_unpriced_usage(&|_, _, _| None).unwrap());
         let p = pricer();
         assert!(s.reprice_unpriced_usage(&p).unwrap());
         // 100*3e-6 + 1000*3e-7 + 200*3.75e-6 + 50*1.5e-5 = 0.0021 USD
