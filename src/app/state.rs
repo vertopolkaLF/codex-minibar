@@ -117,6 +117,15 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    /// Clones only one provider's latest snapshot while holding the limits
+    /// lock, dropping the guard before returning.
+    pub(crate) fn current_provider_limits(&self, provider: ProviderId) -> RateLimits {
+        self.limits
+            .lock()
+            .map(|limits| limits.get(provider).clone())
+            .unwrap_or_default()
+    }
+
     /// Overlay locally chosen names onto the live quota snapshot: OpenRouter
     /// account and key names, and OpenCode Go key names. A rename is a
     /// settings-only change and must not wait for the next worker poll or an
@@ -342,7 +351,7 @@ impl AppState {
         if provider.kind() != ProviderKind::Codex {
             return;
         }
-        let previous = self.current_limits().get(provider).clone();
+        let previous = self.current_provider_limits(provider);
         crate::quota::history::filter_codex_replays(&previous, current);
         for limits in [&previous, &*current] {
             if let Some(observation) =
@@ -456,5 +465,143 @@ impl AppState {
         {
             worker.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quota::limits::LimitWindow;
+    use chrono::TimeZone;
+
+    fn empty_state() -> AppState {
+        let (worker_events_tx, worker_events_rx) = std::sync::mpsc::channel();
+        let (usage_actions_tx, usage_actions_rx) = std::sync::mpsc::channel();
+        AppState {
+            settings: Settings::default(),
+            limits: Mutex::new(ProviderLimits::default()),
+            forced_resets: Mutex::new(Vec::new()),
+            provider_statuses: Mutex::new(Vec::new()),
+            changes: Default::default(),
+            commands: Mutex::new(HashMap::new()),
+            workers: Mutex::new(HashMap::new()),
+            worker_events_rx: Mutex::new(Some(worker_events_rx)),
+            worker_events_tx,
+            reset_feed_worker: Mutex::new(None),
+            provider_status_worker: Mutex::new(None),
+            activation_path: PathBuf::new(),
+            startup_provider_errors: Vec::new(),
+            last_activation_at: None,
+            settings_rx: Mutex::new(None),
+            usage_actions_rx: Mutex::new(Some(usage_actions_rx)),
+            usage_actions_tx,
+            updates: crate::update::UpdateController::new(),
+        }
+    }
+
+    fn sample_limits(used_percent: u8, account: &str) -> RateLimits {
+        RateLimits {
+            primary: LimitWindow {
+                used_percent: Some(used_percent),
+                resets_at: Some(Utc.with_ymd_and_hms(2026, 7, 12, 20, 0, 0).unwrap()),
+                duration_minutes: Some(300),
+            },
+            sampled_at: Utc.with_ymd_and_hms(2026, 7, 12, 15, 0, 0).unwrap(),
+            account_name: Some(account.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn current_provider_limits_returns_default_for_missing_provider() {
+        let state = empty_state();
+        let codex = ProviderId::primary(ProviderKind::Codex);
+        let claude = ProviderId::primary(ProviderKind::Claude);
+
+        assert_eq!(state.current_provider_limits(codex), RateLimits::default());
+
+        *state.limits.lock().unwrap().get_mut(claude) = sample_limits(42, "claude-user");
+        assert_eq!(state.current_provider_limits(codex), RateLimits::default());
+        assert_eq!(
+            state.current_provider_limits(ProviderId::new(ProviderKind::Claude, "claude-work")),
+            RateLimits::default()
+        );
+    }
+
+    #[test]
+    fn current_provider_limits_returns_default_when_limits_lock_is_poisoned() {
+        let state = Arc::new(empty_state());
+        let codex = ProviderId::primary(ProviderKind::Codex);
+        *state.limits.lock().unwrap().get_mut(codex) = sample_limits(55, "codex-user");
+
+        let poisoned_state = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_state.limits.lock().unwrap();
+            panic!("poison limits mutex");
+        })
+        .join();
+
+        assert!(state.limits.lock().is_err());
+        assert_eq!(state.current_provider_limits(codex), RateLimits::default());
+    }
+
+    #[test]
+    fn current_provider_limits_isolates_distinct_provider_ids() {
+        let state = empty_state();
+        let codex_primary = ProviderId::primary(ProviderKind::Codex);
+        let codex_work = ProviderId::new(ProviderKind::Codex, "codex-work");
+        let claude_primary = ProviderId::primary(ProviderKind::Claude);
+
+        let primary_snapshot = sample_limits(15, "personal");
+        let work_snapshot = sample_limits(80, "work");
+        let claude_snapshot = sample_limits(33, "claude");
+
+        {
+            let mut limits = state.limits.lock().unwrap();
+            *limits.get_mut(codex_primary) = primary_snapshot.clone();
+            *limits.get_mut(codex_work) = work_snapshot.clone();
+            *limits.get_mut(claude_primary) = claude_snapshot.clone();
+        }
+
+        assert_eq!(
+            state.current_provider_limits(codex_primary),
+            primary_snapshot
+        );
+        assert_eq!(state.current_provider_limits(codex_work), work_snapshot);
+        assert_eq!(
+            state.current_provider_limits(claude_primary),
+            claude_snapshot
+        );
+    }
+
+    #[test]
+    fn current_provider_limits_reflects_updates_and_returns_independent_snapshot() {
+        let state = empty_state();
+        let codex = ProviderId::primary(ProviderKind::Codex);
+        let initial = sample_limits(20, "before");
+        let updated = sample_limits(75, "after");
+
+        *state.limits.lock().unwrap().get_mut(codex) = initial.clone();
+
+        let mut snapshot_before = state.current_provider_limits(codex);
+        // Lock must be dropped before returning to the caller.
+        assert!(state.limits.try_lock().is_ok());
+        assert_eq!(snapshot_before, initial);
+
+        // Mutating the returned snapshot must not affect stored state.
+        snapshot_before.primary.used_percent = Some(99);
+        snapshot_before.account_name = Some("mutated-local".into());
+        assert_eq!(state.current_provider_limits(codex), initial);
+
+        // Updating stored state must be visible on subsequent reads without
+        // altering previously returned snapshots.
+        *state.limits.lock().unwrap().get_mut(codex) = updated.clone();
+        let snapshot_after = state.current_provider_limits(codex);
+        assert_eq!(snapshot_after, updated);
+        assert_eq!(snapshot_before.primary.used_percent, Some(99));
+        assert_eq!(
+            snapshot_before.account_name.as_deref(),
+            Some("mutated-local")
+        );
     }
 }
