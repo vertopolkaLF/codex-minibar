@@ -1,11 +1,11 @@
-//! Give scan allocations back to the OS.
+//! Give unused heap pages back to the OS.
 //!
 //! Usage scans build large temporary graphs, drop them, and keep only the
 //! rollup in SQLite. The process heap keeps those freed pages anyway, so the
 //! working set stays at the high-water mark. Compacting decommits the free
 //! ranges once the scan structs are gone.
 
-/// Release heap pages that usage scans have already freed.
+/// Release free heap pages after a burst of allocations.
 pub fn release_unused_pages() {
     #[cfg(windows)]
     unsafe {
