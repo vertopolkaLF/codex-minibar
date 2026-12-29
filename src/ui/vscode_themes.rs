@@ -96,6 +96,13 @@ pub struct VsCodeTheme {
 }
 
 impl VsCodeTheme {
+    /// Inserting sorted keys from installed JSON leaves B-tree nodes roughly
+    /// half full. Bulk collection packs them more densely, moving the strings.
+    fn compact(mut self) -> Self {
+        self.colors = self.colors.into_iter().collect();
+        self
+    }
+
     /// Dark when the theme's own background is dark. The declared kind is
     /// only a fallback: some light themes ship as `hc-black` (Bearded Theme
     /// Milkshake), which would pick dark-surface logos and glyphs.
@@ -206,7 +213,7 @@ fn load_library() -> Vec<Arc<VsCodeTheme>> {
         .filter_map(|path| {
             let text = std::fs::read_to_string(&path).ok()?;
             match serde_json::from_str::<VsCodeTheme>(&text) {
-                Ok(theme) => Some(Arc::new(theme)),
+                Ok(theme) => Some(Arc::new(theme.compact())),
                 Err(error) => {
                     eprintln!("skipping VS Code theme {}: {error:#}", path.display());
                     None
@@ -231,6 +238,10 @@ fn sort_library(themes: &mut [Arc<VsCodeTheme>]) {
 pub fn install(themes: Vec<VsCodeTheme>) -> Result<Vec<String>> {
     let dir = crate::platform::paths::vscode_themes()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+    let themes = themes
+        .into_iter()
+        .map(VsCodeTheme::compact)
+        .collect::<Vec<_>>();
     for theme in &themes {
         let path = dir.join(format!("{}.json", theme.id));
         let temp = path.with_extension("json.tmp");
@@ -689,6 +700,32 @@ mod tests {
         let mut bare = theme(ThemeKind::Dark, "#fff");
         bare.colors.clear();
         assert!(bare.is_dark());
+    }
+
+    #[test]
+    fn compact_theme_preserves_full_json_and_arbitrary_lookups() {
+        let mut theme: VsCodeTheme = serde_json::from_str(
+            r##"{
+            "id":"test", "label":"Test", "kind":"light",
+            "source":{"type":"file","name":"test.json"},
+            "colors":{"editor.background":"bad", "sideBar.background":"#123",
+                      "custom.цвет":"  #aBcD ", "custom.empty":""}
+        }"##,
+        )
+        .unwrap();
+        for i in 0..600 {
+            theme
+                .colors
+                .insert(format!("custom.{i:03}"), format!("#{i:06x}"));
+        }
+        let json = serde_json::to_vec_pretty(&theme).unwrap();
+        let compact = theme.compact();
+        assert_eq!(serde_json::to_vec_pretty(&compact).unwrap(), json);
+        assert!(compact.is_dark());
+        assert_eq!(compact.color("custom.цвет"), Some([170, 187, 204, 221]));
+        assert_eq!(compact.color("custom.599"), Some([0, 2, 87, 255]));
+        assert_eq!(compact.color("custom.empty"), None);
+        assert_eq!(compact.color("custom.missing"), None);
     }
 
     #[test]
