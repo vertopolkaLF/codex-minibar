@@ -1117,7 +1117,7 @@ fn activation_confirm_gap() -> Duration {
 }
 
 /// A just-started 5-hour window still looks unactivated on one sample
-/// (`0Ã¢â‚¬â€œ1%` used and `reset Ã¢â€°Ë† now + 5h`). Wait, read again, and only then
+/// (`0–1%` used and `reset ≈ now + 5h`). Wait, read again, and only then
 /// decide whether the deadline froze.
 fn confirm_unactivated_session(
     provider: &mut impl LimitProvider,
