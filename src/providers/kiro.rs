@@ -186,136 +186,47 @@ impl KiroClient {
 }
 
 /// Reads and selectively parses only the top-level `USAGE_STATE_KEY` entry from
-/// Kiro's `state.vscdb`, avoiding allocating a full `Value` tree for unrelated
-/// extension state and closing the read-only SQLite connection before any log I/O.
+/// Kiro's `state.vscdb`, closing the read-only SQLite connection before JSON
+/// parsing and any subsequent log I/O.
 fn read_cached_usage_state(path: &Path) -> Result<Option<Value>> {
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .context("Could not open Kiro IDE's local usage cache read-only")?;
     connection
         .busy_timeout(Duration::from_millis(750))
         .context("Could not wait for Kiro IDE's usage cache")?;
-    let parsed = connection
+    let raw: String = connection
         .query_row(
             "SELECT value FROM ItemTable WHERE key = ?1",
             params![STATE_KEY],
-            |row| {
-                let value = row.get_ref(0)?;
-                let raw = value.as_str().map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(0, value.data_type(), Box::new(error))
-                })?;
-                Ok(parse_cached_usage_state(raw))
-            },
+            |row| row.get(0),
         )
         .context("Kiro IDE has not saved its local usage state yet")?;
-    parsed.context("Kiro IDE's local usage state has an unsupported format")
+    drop(connection);
+    parse_cached_usage_state(&raw).context("Kiro IDE's local usage state has an unsupported format")
 }
 
+#[derive(Deserialize)]
+struct CachedAgentState {
+    // Must stay identical to `USAGE_STATE_KEY` (verified by unit tests).
+    #[serde(rename = "kiro.resourceNotifications.usageState")]
+    usage_state: Option<Value>,
+}
+
+/// Fast path avoids building a full `Value` tree for unrelated keys by using
+/// serde's derived unknown-field skipping (`IgnoredAny`, which validates JSON
+/// syntax for ignored fields without `Value` numeric range checks). Falls back
+/// to full `Value` decoding for non-object roots (guarding against positional
+/// array deserialization) and any fast-path error such as duplicate keys.
 fn parse_cached_usage_state(raw: &str) -> serde_json::Result<Option<Value>> {
-    serde_json::from_str::<CachedUsageState>(raw).map(|state| state.0)
-}
-
-struct CachedUsageState(Option<Value>);
-
-impl<'de> Deserialize<'de> for CachedUsageState {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
+    if raw.trim_ascii_start().starts_with('{')
+        && let Ok(state) = serde_json::from_str::<CachedAgentState>(raw)
     {
-        struct RootVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for RootVisitor {
-            type Value = CachedUsageState;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON value")
-            }
-
-            fn visit_bool<E>(self, _value: bool) -> std::result::Result<Self::Value, E> {
-                Ok(CachedUsageState(None))
-            }
-
-            fn visit_i64<E>(self, _value: i64) -> std::result::Result<Self::Value, E> {
-                Ok(CachedUsageState(None))
-            }
-
-            fn visit_u64<E>(self, _value: u64) -> std::result::Result<Self::Value, E> {
-                Ok(CachedUsageState(None))
-            }
-
-            fn visit_f64<E>(self, _value: f64) -> std::result::Result<Self::Value, E> {
-                Ok(CachedUsageState(None))
-            }
-
-            fn visit_str<E>(self, _value: &str) -> std::result::Result<Self::Value, E> {
-                Ok(CachedUsageState(None))
-            }
-
-            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(CachedUsageState(None))
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(CachedUsageState(None))
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                let mut usage_state = None;
-                while let Some(key) = map.next_key::<CachedStateKey>()? {
-                    match key {
-                        CachedStateKey::UsageState => {
-                            // Match serde_json::Value's last-key-wins behavior on duplicate keys.
-                            usage_state = Some(map.next_value::<Value>()?);
-                        }
-                        CachedStateKey::Other => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(CachedUsageState(usage_state))
-            }
-        }
-
-        deserializer.deserialize_any(RootVisitor)
+        return Ok(state.usage_state);
     }
-}
-
-enum CachedStateKey {
-    UsageState,
-    Other,
-}
-
-impl<'de> Deserialize<'de> for CachedStateKey {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct KeyVisitor;
-
-        impl serde::de::Visitor<'_> for KeyVisitor {
-            type Value = CachedStateKey;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON object key")
-            }
-
-            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E> {
-                if value == USAGE_STATE_KEY {
-                    Ok(CachedStateKey::UsageState)
-                } else {
-                    Ok(CachedStateKey::Other)
-                }
-            }
-        }
-
-        deserializer.deserialize_str(KeyVisitor)
-    }
+    let mut state: Value = serde_json::from_str(raw)?;
+    Ok(state
+        .as_object_mut()
+        .and_then(|map| map.remove(USAGE_STATE_KEY)))
 }
 
 /// Kiro CLI can still identify its account after the IDE's older shared token
@@ -1615,6 +1526,17 @@ mod tests {
     }
 
     #[test]
+    fn cached_agent_state_rename_matches_usage_state_key_constant() {
+        let raw = format!(r#"  {{"{USAGE_STATE_KEY}": {{"timestamp": 42}}}}"#);
+        let parsed: CachedAgentState = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed.usage_state,
+            Some(serde_json::json!({"timestamp": 42}))
+        );
+        assert_eq!(parse_cached_usage_state(&raw).unwrap(), parsed.usage_state);
+    }
+
+    #[test]
     fn cached_usage_limits_preserve_errors_for_wrong_root_missing_keys_and_invalid_json() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("state.vscdb");
@@ -1626,6 +1548,7 @@ mod tests {
         // Valid JSON with wrong root type or missing/non-object usageState.
         for raw in [
             "[]",
+            r#"[{"timestamp":1000,"usageBreakdowns":[{"resourceType":"CREDIT","currentUsage":1,"usageLimit":10}]}]"#,
             r#"[{"kiro.resourceNotifications.usageState":{"timestamp":1000,"usageBreakdowns":[{"resourceType":"CREDIT","currentUsage":1,"usageLimit":10}]}}]"#,
             r#""just-a-string""#,
             "42",
