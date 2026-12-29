@@ -2,13 +2,13 @@
   "schema_version": 2,
   "resets": [
     {
-      "id": "forced-2026-12-28T00:00:00Z",
+      "id": "forced-2026-12-30T00:00:00Z",
       "type": "forced",
       "timing": "before",
-      "not_before": "2026-12-27T01:21:52Z",
-      "source_url": "https://x.com/thsottiaux/status/2136995950824673692",
-      "label": "Reset before 4pm PST Dec 27",
-      "reset_at": "2026-12-28T00:00:00Z"
+      "not_before": "2026-12-29T00:58:05Z",
+      "source_url": "https://x.com/thsottiaux/status/2137714741552595054",
+      "label": "Reset before 4pm PST Dec 29",
+      "reset_at": "2026-12-30T00:00:00Z"
     }
   ]
 }
