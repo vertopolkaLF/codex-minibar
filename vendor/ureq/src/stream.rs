@@ -252,6 +252,9 @@ impl Stream {
     }
 
     pub(crate) fn return_to_pool(mut self) -> io::Result<()> {
+        if !self.pool_returner.is_poolable() {
+            return Ok(());
+        }
         // ensure stream can be reused
         self.reset()?;
         self.pool_returner.clone().return_to_pool(self);
@@ -326,7 +329,9 @@ impl Drop for Stream {
 pub(crate) fn connect_http(unit: &Unit, hostname: &str) -> Result<Stream, Error> {
     //
     let port = unit.url.port().unwrap_or(80);
-    let pool_key = PoolKey::from_parts("http", hostname, port);
+    // codex-minibar patch: key returned streams with the exact lookup key
+    // (including configured proxy and credentials).
+    let pool_key = PoolKey::new(&unit.url, unit.agent.config.proxy.clone());
     let pool_returner = PoolReturner::new(&unit.agent, pool_key);
     connect_host(unit, hostname, port).map(|(t, r)| Stream::new(t, r, pool_returner))
 }
@@ -338,7 +343,9 @@ pub(crate) fn connect_https(unit: &Unit, hostname: &str) -> Result<Stream, Error
 
     let tls_conf = &unit.agent.config.tls_config;
     let https_stream = tls_conf.connect(hostname, Box::new(sock))?;
-    let pool_key = PoolKey::from_parts("https", hostname, port);
+    // codex-minibar patch: key returned streams with the exact lookup key
+    // (including configured proxy and credentials).
+    let pool_key = PoolKey::new(&unit.url, unit.agent.config.proxy.clone());
     let pool_returner = PoolReturner::new(&unit.agent, pool_key);
     Ok(Stream::new(https_stream, remote_addr, pool_returner))
 }
@@ -453,9 +460,9 @@ pub(crate) fn connect_host(
             stream.flush()?;
 
             let s = stream.try_clone()?;
-            let pool_key = PoolKey::from_parts(unit.url.scheme(), hostname, port);
-            let pool_returner = PoolReturner::new(&unit.agent, pool_key);
-            let s = Stream::new(s, remote_addr, pool_returner);
+            // codex-minibar patch: never pool the raw CONNECT-handshake socket;
+            // only the TLS-wrapped tunnel created in connect_https is poolable.
+            let s = Stream::new(s, remote_addr, PoolReturner::none());
             let response = Response::do_from_stream(s, unit.clone())?;
             Proxy::verify_response(&response)?;
         }
