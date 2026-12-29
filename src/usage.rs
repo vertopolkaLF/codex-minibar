@@ -6,7 +6,7 @@ pub(crate) mod projects;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
     fs::{self, File},
-    io::{BufRead, BufReader, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -1306,8 +1306,8 @@ fn prune_claude_history(
         .retain(|path, cached| !cached.entries.is_empty() || known_paths.contains(path));
 }
 
-/// True when the stored scan already covers every current Claude log with its
-/// full length incorporated, and holds no log a full refresh would drop.
+/// True when the stored scan covers every complete line in the current Claude
+/// logs and holds no log outside the configured roots.
 fn claude_logs_unchanged(
     provider: ProviderId,
     roots: &[PathBuf],
@@ -1330,8 +1330,31 @@ fn claude_logs_unchanged(
 }
 
 fn claude_log_matches_scan(path: &Path, offset: u64, identity: &Option<String>) -> bool {
-    fs::metadata(path)
-        .is_ok_and(|meta| meta.len() == offset && session_file_identity(&meta) == *identity)
+    const MAX_TAIL: u64 = 16 * 1024;
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() == offset {
+        return session_file_identity(&meta) == *identity;
+    }
+    // The delta scanner consumes only LF-terminated records. Leave the offset
+    // at the start of a short unfinished record until its writer finishes it.
+    let Some(len) = meta.len().checked_sub(offset).filter(|&n| n <= MAX_TAIL) else {
+        return false;
+    };
+    if session_file_identity(&meta) != *identity {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut tail = vec![0; len as usize];
+    file.seek(SeekFrom::Start(offset)).is_ok()
+        && file.read_exact(&mut tail).is_ok()
+        && !tail.contains(&b'\n')
+        && file.metadata().is_ok_and(|current| {
+            current.len() == meta.len() && session_file_identity(&current) == *identity
+        })
 }
 
 /// Folder below `projects` that holds a Claude log. Claude Code derives it
@@ -2626,6 +2649,59 @@ mod tests {
         assert_eq!(cached.entries.len(), 1);
         assert_eq!(cached.entries[0].usage.input_tokens, 20);
         assert_eq!(cached.cwd.as_deref(), Some("/new"));
+    }
+
+    #[test]
+    fn claude_partial_records_resume_once_from_zero_and_nonzero_offsets() {
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("claude.jsonl");
+        let mut file = File::create(&path).unwrap();
+        let mut cached = CachedClaudeSessionFile::default();
+        scan_claude_file_delta(&path, &mut cached).unwrap();
+        let line = r#"{"type":"assistant","cwd":"/first","timestamp":"2026-07-14T10:00:00Z","message":{"id":"m1","model":"claude-test","usage":{"input_tokens":10,"output_tokens":2}}}"#;
+        for (i, record) in [
+            line.to_owned(),
+            line.replace("m1", "m2").replace("/first", "/second"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let offset = cached.offset;
+            let identity = cached.file_identity.clone();
+            file.write_all(&record.as_bytes()[..15]).unwrap();
+            assert!(claude_log_matches_scan(&path, offset, &identity));
+            file.write_all(&record.as_bytes()[15..]).unwrap();
+            assert!(claude_log_matches_scan(&path, offset, &identity));
+            file.write_all(b"\n").unwrap();
+            assert!(!claude_log_matches_scan(&path, offset, &identity));
+            scan_claude_file_delta(&path, &mut cached).unwrap();
+            scan_claude_file_delta(&path, &mut cached).unwrap();
+            assert_eq!(cached.entries.len(), i + 1);
+            assert_eq!(cached.cwd.as_deref(), Some("/first"));
+            assert_eq!(cached.offset, offset + record.len() as u64 + 1);
+            assert!(claude_log_matches_scan(&path, cached.offset, &identity));
+        }
+    }
+
+    #[test]
+    fn claude_tail_probe_falls_back_for_uncertain_or_complete_records() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("claude.jsonl");
+        fs::write(&path, b"{}\npartial").unwrap();
+        let identity = session_file_identity(&fs::metadata(&path).unwrap());
+        assert!(!claude_log_matches_scan(&path, 0, &identity));
+        assert!(!claude_log_matches_scan(
+            &path,
+            3,
+            &Some("different".into())
+        ));
+        assert!(!claude_log_matches_scan(&path, 100, &identity));
+        fs::write(&path, vec![b'a'; 64 * 1024 + 1]).unwrap();
+        assert!(!claude_log_matches_scan(&path, 0, &identity));
+        fs::remove_file(&path).unwrap();
+        assert!(!claude_log_matches_scan(&path, 0, &identity));
     }
 
     #[test]
