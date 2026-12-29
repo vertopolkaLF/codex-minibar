@@ -1220,11 +1220,47 @@ fn prune_claude_history(
     known_paths: &BTreeSet<String>,
     oldest: NaiveDate,
 ) {
+    prune_claude_history_in(cache, known_paths, oldest, &Local);
+}
+
+/// Evaluates whether a UTC timestamp falls on or after `oldest` in `tz`.
+///
+/// Any `chrono::FixedOffset` is strictly within ±24h of UTC (`-86399..=86399`
+/// seconds), so a UTC calendar date more than one day away from `oldest`
+/// cannot cross `oldest` in any local timezone or across any DST transition.
+/// Timestamps within `[oldest - 1 day, oldest + 1 day]` (or when `oldest` is
+/// at `NaiveDate::MIN`/`MAX`) fall back to `with_timezone(tz).date_naive()`.
+#[inline]
+fn claude_entry_retained<Tz: chrono::TimeZone>(
+    timestamp: DateTime<Utc>,
+    oldest: NaiveDate,
+    drop_before: Option<NaiveDate>,
+    keep_after: Option<NaiveDate>,
+    tz: &Tz,
+) -> bool {
+    let utc_date = timestamp.date_naive();
+    if keep_after.is_some_and(|after| utc_date > after) {
+        true
+    } else if drop_before.is_some_and(|before| utc_date < before) {
+        false
+    } else {
+        timestamp.with_timezone(tz).date_naive() >= oldest
+    }
+}
+
+fn prune_claude_history_in<Tz: chrono::TimeZone>(
+    cache: &mut ClaudeUsageCache,
+    known_paths: &BTreeSet<String>,
+    oldest: NaiveDate,
+    tz: &Tz,
+) {
+    let drop_before = oldest.pred_opt();
+    let keep_after = oldest.succ_opt();
     for cached in cache.files.values_mut() {
         let before = cached.entries.len();
-        cached
-            .entries
-            .retain(|entry| entry.timestamp.with_timezone(&Local).date_naive() >= oldest);
+        cached.entries.retain(|entry| {
+            claude_entry_retained(entry.timestamp, oldest, drop_before, keep_after, tz)
+        });
         if cached.entries.len() != before {
             // Event ordinals shift, so the stored rows must be rewritten.
             cached.persisted = None;
@@ -2150,6 +2186,778 @@ mod tests {
         assert!(cache.files[&key(&live)].entries.is_empty());
         assert_eq!(cache.files[&key(&deleted)].entries.len(), 1);
         assert!(!cache.files.contains_key(&key(&expired)));
+    }
+
+    #[derive(Clone)]
+    struct CountingDstTz {
+        transition_utc: chrono::NaiveDateTime,
+        before: chrono::FixedOffset,
+        after: chrono::FixedOffset,
+        lookups: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingDstTz {
+        fn new(
+            transition_utc: DateTime<Utc>,
+            before: chrono::FixedOffset,
+            after: chrono::FixedOffset,
+        ) -> Self {
+            Self {
+                transition_utc: transition_utc.naive_utc(),
+                before,
+                after,
+                lookups: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        fn lookups(&self) -> usize {
+            self.lookups.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn reset_lookups(&self) {
+            self.lookups.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl TimeZone for CountingDstTz {
+        type Offset = chrono::FixedOffset;
+
+        fn from_offset(offset: &Self::Offset) -> Self {
+            Self {
+                transition_utc: DateTime::<Utc>::UNIX_EPOCH.naive_utc(),
+                before: *offset,
+                after: *offset,
+                lookups: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        fn offset_from_local_date(
+            &self,
+            _local: &NaiveDate,
+        ) -> chrono::MappedLocalTime<Self::Offset> {
+            chrono::MappedLocalTime::Single(self.before)
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            _local: &chrono::NaiveDateTime,
+        ) -> chrono::MappedLocalTime<Self::Offset> {
+            chrono::MappedLocalTime::Single(self.before)
+        }
+
+        fn offset_from_utc_date(&self, utc: &NaiveDate) -> Self::Offset {
+            self.offset_from_utc_datetime(&utc.and_hms_opt(0, 0, 0).unwrap())
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> Self::Offset {
+            self.lookups
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if *utc < self.transition_utc {
+                self.before
+            } else {
+                self.after
+            }
+        }
+    }
+
+    fn boundary_probe_timestamps(oldest: NaiveDate) -> Vec<DateTime<Utc>> {
+        let times = [
+            (0, 0, 0, 0),
+            (0, 0, 1, 0),
+            (0, 59, 59, 999_999_999),
+            (1, 0, 0, 0),
+            (9, 59, 59, 999_999_999),
+            (10, 0, 0, 0),
+            (11, 59, 59, 999_999_999),
+            (12, 0, 0, 0),
+            (20, 59, 59, 999_999_999),
+            (21, 0, 0, 0),
+            (23, 59, 58, 0),
+            (23, 59, 59, 999_999_999),
+        ];
+        let mut out = Vec::new();
+        for delta_days in -3..=3 {
+            let Some(day) = oldest.checked_add_signed(Duration::days(delta_days)) else {
+                continue;
+            };
+            for (h, m, s, ns) in times {
+                out.push(day.and_hms_nano_opt(h, m, s, ns).unwrap().and_utc());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn prune_claude_history_matches_direct_timezone_conversion_across_offsets_and_boundaries() {
+        let oldest_dates = [
+            NaiveDate::from_ymd_opt(2024, 2, 29).unwrap(),
+            NaiveDate::from_ymd_opt(2024, 3, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 3, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 3, 8).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 3, 29).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 10, 25).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+        ];
+        let offsets = [
+            -86_399, // chrono lower bound (-23:59:59)
+            -12 * 3600,
+            -8 * 3600,
+            -5 * 3600,
+            -(3 * 3600 + 1800),
+            0,
+            3 * 3600,
+            5 * 3600 + 1800,
+            5 * 3600 + 2700,
+            9 * 3600,
+            12 * 3600 + 2700,
+            13 * 3600,
+            14 * 3600,
+            86_399, // chrono upper bound (+23:59:59)
+        ];
+
+        for oldest in oldest_dates {
+            let probes = boundary_probe_timestamps(oldest);
+
+            // Real Local timezone path through prune_claude_history.
+            let entries: Vec<_> = probes
+                .iter()
+                .enumerate()
+                .map(|(i, ts)| claude_entry_at(*ts, &format!("local-{i}")))
+                .collect();
+            let expected_local: Vec<_> = entries
+                .iter()
+                .filter(|e| e.timestamp.with_timezone(&Local).date_naive() >= oldest)
+                .map(|e| e.message_id.clone())
+                .collect();
+            let mut local_cache = ClaudeUsageCache {
+                version: CLAUDE_CACHE_VERSION,
+                files: BTreeMap::from([("live.jsonl".into(), claude_file(entries.clone()))]),
+            };
+            let known = BTreeSet::from(["live.jsonl".to_owned()]);
+            prune_claude_history(&mut local_cache, &known, oldest);
+            let actual_local: Vec<_> = local_cache.files["live.jsonl"]
+                .entries
+                .iter()
+                .map(|e| e.message_id.clone())
+                .collect();
+            assert_eq!(actual_local, expected_local, "Local mismatch at {oldest}");
+
+            // Every FixedOffset including ±14h / ±12h and chrono's ±23:59:59 limits.
+            for secs in offsets {
+                let tz = chrono::FixedOffset::east_opt(secs).unwrap();
+                let expected: Vec<_> = entries
+                    .iter()
+                    .filter(|e| e.timestamp.with_timezone(&tz).date_naive() >= oldest)
+                    .map(|e| e.message_id.clone())
+                    .collect();
+                let mut cache = ClaudeUsageCache {
+                    version: CLAUDE_CACHE_VERSION,
+                    files: BTreeMap::from([("live.jsonl".into(), claude_file(entries.clone()))]),
+                };
+                prune_claude_history_in(&mut cache, &known, oldest, &tz);
+                let actual: Vec<_> = cache.files["live.jsonl"]
+                    .entries
+                    .iter()
+                    .map(|e| e.message_id.clone())
+                    .collect();
+                assert_eq!(
+                    actual, expected,
+                    "FixedOffset({secs}s) mismatch at {oldest}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prune_claude_history_handles_dst_transitions_day_rollover_and_bypasses_far_dates() {
+        let dst_cases = [
+            // US spring forward (-05:00 -> -04:00)
+            (
+                NaiveDate::from_ymd_opt(2026, 3, 8).unwrap(),
+                Utc.with_ymd_and_hms(2026, 3, 8, 7, 0, 0).unwrap(),
+                chrono::FixedOffset::west_opt(5 * 3600).unwrap(),
+                chrono::FixedOffset::west_opt(4 * 3600).unwrap(),
+            ),
+            // EU fall back (+02:00 -> +01:00)
+            (
+                NaiveDate::from_ymd_opt(2026, 10, 25).unwrap(),
+                Utc.with_ymd_and_hms(2026, 10, 25, 1, 0, 0).unwrap(),
+                chrono::FixedOffset::east_opt(2 * 3600).unwrap(),
+                chrono::FixedOffset::east_opt(3600).unwrap(),
+            ),
+            // Midnight DST jump (-04:00 -> -03:00 right at local 00:00)
+            (
+                NaiveDate::from_ymd_opt(2026, 9, 6).unwrap(),
+                Utc.with_ymd_and_hms(2026, 9, 6, 4, 0, 0).unwrap(),
+                chrono::FixedOffset::west_opt(4 * 3600).unwrap(),
+                chrono::FixedOffset::west_opt(3 * 3600).unwrap(),
+            ),
+            // Samoa-style dateline jump (-11:00 -> +13:00, skipping an entire calendar day)
+            (
+                NaiveDate::from_ymd_opt(2011, 12, 30).unwrap(),
+                Utc.with_ymd_and_hms(2011, 12, 30, 10, 0, 0).unwrap(),
+                chrono::FixedOffset::west_opt(11 * 3600).unwrap(),
+                chrono::FixedOffset::east_opt(13 * 3600).unwrap(),
+            ),
+        ];
+
+        let known = BTreeSet::from(["dst.jsonl".to_owned()]);
+        for (oldest, transition_utc, before, after) in dst_cases {
+            let tz = CountingDstTz::new(transition_utc, before, after);
+            let probes = boundary_probe_timestamps(oldest);
+            let entries: Vec<_> = probes
+                .iter()
+                .enumerate()
+                .map(|(i, ts)| claude_entry_at(*ts, &format!("dst-{i}")))
+                .collect();
+            let expected: Vec<_> = entries
+                .iter()
+                .filter(|e| e.timestamp.with_timezone(&tz).date_naive() >= oldest)
+                .map(|e| e.message_id.clone())
+                .collect();
+
+            tz.reset_lookups();
+            let mut cache = ClaudeUsageCache {
+                version: CLAUDE_CACHE_VERSION,
+                files: BTreeMap::from([("dst.jsonl".into(), claude_file(entries.clone()))]),
+            };
+            prune_claude_history_in(&mut cache, &known, oldest, &tz);
+
+            let actual: Vec<_> = cache.files["dst.jsonl"]
+                .entries
+                .iter()
+                .map(|e| e.message_id.clone())
+                .collect();
+            assert_eq!(actual, expected, "DST mismatch at {oldest}");
+
+            // Only UTC dates within [oldest - 1, oldest + 1] should hit the timezone.
+            let expected_lookups = entries
+                .iter()
+                .filter(|e| {
+                    let d = e.timestamp.date_naive();
+                    d >= oldest.pred_opt().unwrap() && d <= oldest.succ_opt().unwrap()
+                })
+                .count();
+            assert_eq!(
+                tz.lookups(),
+                expected_lookups,
+                "far-from-boundary timestamps must bypass timezone lookup at {oldest}"
+            );
+
+            // Day rollover on the very next refresh must immediately prune the next day
+            // and invalidate `persisted`, with no cached timezone/boundary state.
+            let next_oldest = oldest.succ_opt().unwrap();
+            cache.files.get_mut("dst.jsonl").unwrap().persisted = Some((1, actual.len()));
+            let before_rollover = cache.files["dst.jsonl"].entries.len();
+            let expected_next: Vec<_> = cache.files["dst.jsonl"]
+                .entries
+                .iter()
+                .filter(|e| e.timestamp.with_timezone(&tz).date_naive() >= next_oldest)
+                .map(|e| e.message_id.clone())
+                .collect();
+            prune_claude_history_in(&mut cache, &known, next_oldest, &tz);
+            let actual_next: Vec<_> = cache.files["dst.jsonl"]
+                .entries
+                .iter()
+                .map(|e| e.message_id.clone())
+                .collect();
+            assert_eq!(actual_next, expected_next);
+            if actual_next.len() != before_rollover {
+                assert_eq!(cache.files["dst.jsonl"].persisted, None);
+            }
+        }
+    }
+
+    #[test]
+    fn prune_claude_history_handles_extreme_naive_dates_without_overflow() {
+        let known = BTreeSet::from(["edge.jsonl".to_owned()]);
+        let normal_ts = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let min_plus_one = NaiveDate::MIN
+            .succ_opt()
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc();
+        let max_minus_one_late = NaiveDate::MAX
+            .pred_opt()
+            .unwrap()
+            .and_hms_opt(23, 0, 0)
+            .unwrap()
+            .and_utc();
+
+        // oldest == NaiveDate::MIN: pred_opt() is None, must not underflow.
+        let mut cache = ClaudeUsageCache {
+            version: CLAUDE_CACHE_VERSION,
+            files: BTreeMap::from([(
+                "edge.jsonl".into(),
+                claude_file(vec![
+                    claude_entry_at(min_plus_one, "min+1"),
+                    claude_entry_at(normal_ts, "normal"),
+                ]),
+            )]),
+        };
+        prune_claude_history_in(
+            &mut cache,
+            &known,
+            NaiveDate::MIN,
+            &chrono::FixedOffset::west_opt(5 * 3600).unwrap(),
+        );
+        assert_eq!(cache.files["edge.jsonl"].entries.len(), 2);
+
+        // oldest == NaiveDate::MIN + 1: works cleanly.
+        let mut cache = ClaudeUsageCache {
+            version: CLAUDE_CACHE_VERSION,
+            files: BTreeMap::from([(
+                "edge.jsonl".into(),
+                claude_file(vec![
+                    claude_entry_at(min_plus_one, "min+1"),
+                    claude_entry_at(normal_ts, "normal"),
+                ]),
+            )]),
+        };
+        prune_claude_history_in(
+            &mut cache,
+            &known,
+            NaiveDate::MIN.succ_opt().unwrap(),
+            &chrono::FixedOffset::west_opt(5 * 3600).unwrap(),
+        );
+        assert_eq!(cache.files["edge.jsonl"].entries.len(), 2);
+
+        // oldest == NaiveDate::MAX: succ_opt() is None, must not overflow;
+        // NaiveDate::MAX - 1 at 23:00Z rolls into NaiveDate::MAX in UTC+3 and is kept.
+        let mut cache = ClaudeUsageCache {
+            version: CLAUDE_CACHE_VERSION,
+            files: BTreeMap::from([(
+                "edge.jsonl".into(),
+                claude_file(vec![
+                    claude_entry_at(normal_ts, "normal"),
+                    claude_entry_at(max_minus_one_late, "max-1-late"),
+                ]),
+            )]),
+        };
+        prune_claude_history_in(
+            &mut cache,
+            &known,
+            NaiveDate::MAX,
+            &chrono::FixedOffset::east_opt(3 * 3600).unwrap(),
+        );
+        assert_eq!(cache.files["edge.jsonl"].entries.len(), 1);
+        assert_eq!(
+            cache.files["edge.jsonl"].entries[0].message_id.as_deref(),
+            Some("max-1-late")
+        );
+
+        // oldest == NaiveDate::MAX - 1: works cleanly.
+        let mut cache = ClaudeUsageCache {
+            version: CLAUDE_CACHE_VERSION,
+            files: BTreeMap::from([(
+                "edge.jsonl".into(),
+                claude_file(vec![
+                    claude_entry_at(normal_ts, "normal"),
+                    claude_entry_at(max_minus_one_late, "max-1-late"),
+                ]),
+            )]),
+        };
+        prune_claude_history_in(
+            &mut cache,
+            &known,
+            NaiveDate::MAX.pred_opt().unwrap(),
+            &chrono::FixedOffset::east_opt(3 * 3600).unwrap(),
+        );
+        assert_eq!(cache.files["edge.jsonl"].entries.len(), 1);
+
+        // Extreme UTC timestamps against a normal oldest date do not overflow Local.
+        let oldest = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let mut cache = ClaudeUsageCache {
+            version: CLAUDE_CACHE_VERSION,
+            files: BTreeMap::from([(
+                "edge.jsonl".into(),
+                claude_file(vec![
+                    claude_entry_at(DateTime::<Utc>::MIN_UTC, "min-utc"),
+                    claude_entry_at(DateTime::<Utc>::MAX_UTC, "max-utc"),
+                ]),
+            )]),
+        };
+        prune_claude_history(&mut cache, &known, oldest);
+        assert_eq!(cache.files["edge.jsonl"].entries.len(), 1);
+        assert_eq!(
+            cache.files["edge.jsonl"].entries[0].message_id.as_deref(),
+            Some("max-utc")
+        );
+    }
+
+    #[test]
+    fn prune_claude_history_preserves_persisted_and_deleted_log_semantics() {
+        let oldest = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let tz = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
+        let far_recent = Utc.with_ymd_and_hms(2026, 6, 20, 12, 0, 0).unwrap();
+        let boundary_keep = Utc.with_ymd_and_hms(2026, 6, 14, 21, 0, 0).unwrap(); // 2026-06-15 00:00 +03:00
+        let boundary_drop = Utc.with_ymd_and_hms(2026, 6, 14, 20, 59, 59).unwrap(); // 2026-06-14 23:59:59 +03:00
+        let far_old = Utc.with_ymd_and_hms(2026, 6, 10, 12, 0, 0).unwrap();
+
+        let persisted_file = |offset: u64, entries: Vec<CachedClaudeUsageEntry>| {
+            let len = entries.len();
+            CachedClaudeSessionFile {
+                offset,
+                entries,
+                persisted: Some((offset, len)),
+                ..Default::default()
+            }
+        };
+
+        let mut cache = ClaudeUsageCache {
+            version: CLAUDE_CACHE_VERSION,
+            files: BTreeMap::from([
+                (
+                    "live-unchanged.jsonl".into(),
+                    persisted_file(
+                        100,
+                        vec![
+                            claude_entry_at(far_recent, "k1"),
+                            claude_entry_at(boundary_keep, "k2"),
+                        ],
+                    ),
+                ),
+                (
+                    "live-fast-pruned.jsonl".into(),
+                    persisted_file(
+                        200,
+                        vec![
+                            claude_entry_at(far_old, "d1"),
+                            claude_entry_at(far_recent, "k3"),
+                        ],
+                    ),
+                ),
+                (
+                    "live-boundary-pruned.jsonl".into(),
+                    persisted_file(
+                        300,
+                        vec![
+                            claude_entry_at(boundary_drop, "d2"),
+                            claude_entry_at(boundary_keep, "k4"),
+                        ],
+                    ),
+                ),
+                (
+                    "live-all-pruned.jsonl".into(),
+                    persisted_file(400, vec![claude_entry_at(far_old, "d3")]),
+                ),
+                (
+                    "deleted-unchanged.jsonl".into(),
+                    persisted_file(500, vec![claude_entry_at(far_recent, "k5")]),
+                ),
+                (
+                    "deleted-partial.jsonl".into(),
+                    persisted_file(
+                        600,
+                        vec![
+                            claude_entry_at(boundary_drop, "d4"),
+                            claude_entry_at(far_recent, "k6"),
+                        ],
+                    ),
+                ),
+                (
+                    "deleted-all-fast.jsonl".into(),
+                    persisted_file(700, vec![claude_entry_at(far_old, "d5")]),
+                ),
+                (
+                    "deleted-all-boundary.jsonl".into(),
+                    persisted_file(800, vec![claude_entry_at(boundary_drop, "d6")]),
+                ),
+                (
+                    "deleted-empty.jsonl".into(),
+                    persisted_file(900, Vec::new()),
+                ),
+            ]),
+        };
+        let known = BTreeSet::from([
+            "live-unchanged.jsonl".to_owned(),
+            "live-fast-pruned.jsonl".to_owned(),
+            "live-boundary-pruned.jsonl".to_owned(),
+            "live-all-pruned.jsonl".to_owned(),
+        ]);
+
+        prune_claude_history_in(&mut cache, &known, oldest, &tz);
+
+        assert_eq!(
+            cache.files["live-unchanged.jsonl"].persisted,
+            Some((100, 2))
+        );
+        assert_eq!(cache.files["live-unchanged.jsonl"].entries.len(), 2);
+
+        assert_eq!(cache.files["live-fast-pruned.jsonl"].persisted, None);
+        assert_eq!(cache.files["live-fast-pruned.jsonl"].entries.len(), 1);
+
+        assert_eq!(cache.files["live-boundary-pruned.jsonl"].persisted, None);
+        assert_eq!(cache.files["live-boundary-pruned.jsonl"].entries.len(), 1);
+
+        assert_eq!(cache.files["live-all-pruned.jsonl"].persisted, None);
+        assert!(cache.files["live-all-pruned.jsonl"].entries.is_empty());
+        assert_eq!(cache.files["live-all-pruned.jsonl"].offset, 400);
+
+        assert_eq!(
+            cache.files["deleted-unchanged.jsonl"].persisted,
+            Some((500, 1))
+        );
+        assert_eq!(cache.files["deleted-unchanged.jsonl"].entries.len(), 1);
+
+        assert_eq!(cache.files["deleted-partial.jsonl"].persisted, None);
+        assert_eq!(cache.files["deleted-partial.jsonl"].entries.len(), 1);
+
+        assert!(!cache.files.contains_key("deleted-all-fast.jsonl"));
+        assert!(!cache.files.contains_key("deleted-all-boundary.jsonl"));
+        assert!(!cache.files.contains_key("deleted-empty.jsonl"));
+    }
+
+    #[test]
+    #[ignore = "synthetic performance measurement; run with --ignored --nocapture"]
+    fn benchmark_prune_claude_history() {
+        use std::hint::black_box;
+        use std::time::{Duration as StdDuration, Instant};
+
+        // Verbatim pre-optimization implementation for apples-to-apples comparison.
+        #[inline(never)]
+        fn prune_claude_history_baseline(
+            cache: &mut ClaudeUsageCache,
+            known_paths: &BTreeSet<String>,
+            oldest: NaiveDate,
+        ) {
+            for cached in cache.files.values_mut() {
+                let before = cached.entries.len();
+                cached
+                    .entries
+                    .retain(|entry| entry.timestamp.with_timezone(&Local).date_naive() >= oldest);
+                if cached.entries.len() != before {
+                    cached.persisted = None;
+                }
+            }
+            cache
+                .files
+                .retain(|path, cached| !cached.entries.is_empty() || known_paths.contains(path));
+        }
+
+        fn build_cache(
+            files: usize,
+            total_events: usize,
+            live_files: usize,
+            mut ts_for: impl FnMut(usize) -> DateTime<Utc>,
+        ) -> (ClaudeUsageCache, BTreeSet<String>) {
+            let mut map = BTreeMap::new();
+            let mut known = BTreeSet::new();
+            let per_file = total_events / files;
+            let extra = total_events % files;
+            let mut index = 0usize;
+            for file_idx in 0..files {
+                let count = per_file + usize::from(file_idx < extra);
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    entries.push(CachedClaudeUsageEntry {
+                        timestamp: ts_for(index),
+                        message_id: None,
+                        request_id: None,
+                        is_sidechain: false,
+                        has_speed: false,
+                        usage: TokenUsage {
+                            input_tokens: 100,
+                            output_tokens: 20,
+                            requests: 1,
+                            ..Default::default()
+                        },
+                        model: None,
+                    });
+                    index += 1;
+                }
+                let path = format!("C:\\Users\\me\\.claude\\projects\\p\\file-{file_idx:04}.jsonl");
+                if file_idx < live_files {
+                    known.insert(path.clone());
+                }
+                map.insert(
+                    path,
+                    CachedClaudeSessionFile {
+                        offset: 4096,
+                        persisted: Some((4096, count)),
+                        entries,
+                        ..Default::default()
+                    },
+                );
+            }
+            (
+                ClaudeUsageCache {
+                    version: CLAUDE_CACHE_VERSION,
+                    files: map,
+                },
+                known,
+            )
+        }
+
+        fn assert_same_cache(a: &ClaudeUsageCache, b: &ClaudeUsageCache) {
+            assert_eq!(a.files.len(), b.files.len());
+            for ((ka, fa), (kb, fb)) in a.files.iter().zip(b.files.iter()) {
+                assert_eq!(ka, kb);
+                assert_eq!(fa.persisted, fb.persisted);
+                assert_eq!(fa.entries.len(), fb.entries.len());
+                for (ea, eb) in fa.entries.iter().zip(fb.entries.iter()) {
+                    assert_eq!(ea.timestamp, eb.timestamp);
+                }
+            }
+        }
+
+        fn stats(samples: &mut [StdDuration]) -> (f64, f64, f64) {
+            samples.sort();
+            let ms = |d: StdDuration| d.as_secs_f64() * 1000.0;
+            let median = ms(samples[samples.len() / 2]);
+            let min = ms(samples[0]);
+            let mean = samples.iter().map(|d| ms(*d)).sum::<f64>() / samples.len() as f64;
+            (median, mean, min)
+        }
+
+        let now = Utc::now();
+        let oldest = Local::now().date_naive() - Duration::days(i64::from(RETENTION_DAYS) - 1);
+        let boundary_base = oldest
+            .pred_opt()
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let far_old_base = oldest
+            .checked_sub_signed(Duration::days(30))
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc();
+
+        let scenarios = [
+            (
+                "small_recent_1k (10 files, 30d window)",
+                5,
+                51,
+                build_cache(10, 1_000, 10, |i| {
+                    now - Duration::seconds((i as i64 * 2_592) % (30 * 86_400))
+                }),
+            ),
+            (
+                "large_recent_100k (500 files, 30d window)",
+                3,
+                15,
+                build_cache(500, 100_000, 500, |i| {
+                    now - Duration::seconds((i as i64 * 25) % (30 * 86_400))
+                }),
+            ),
+            (
+                "large_recent_250k (500 files, 30d window)",
+                3,
+                15,
+                build_cache(500, 250_000, 500, |i| {
+                    now - Duration::seconds((i as i64 * 10) % (30 * 86_400))
+                }),
+            ),
+            (
+                "mixed_100k (recent/expired/boundary mix, 400 live + 100 deleted incl. 50 expiring)",
+                3,
+                15,
+                build_cache(500, 100_000, 400, |i| {
+                    if (80_000..90_000).contains(&i) {
+                        far_old_base - Duration::seconds((i as i64 * 25) % (60 * 86_400))
+                    } else {
+                        match i % 20 {
+                            0..=8 => now - Duration::seconds((i as i64 * 25) % (30 * 86_400)),
+                            9..=17 => {
+                                far_old_base - Duration::seconds((i as i64 * 25) % (60 * 86_400))
+                            }
+                            _ => boundary_base + Duration::seconds((i as i64 * 13) % (3 * 86_400)),
+                        }
+                    }
+                }),
+            ),
+            (
+                "near_boundary_100k (500 files, 100% within +-1d of oldest)",
+                3,
+                15,
+                build_cache(500, 100_000, 500, |i| {
+                    boundary_base + Duration::seconds((i as i64 * 7) % (3 * 86_400))
+                }),
+            ),
+            (
+                "far_expired_100k (250 live + 250 deleted, 100% >2d older than oldest)",
+                3,
+                15,
+                build_cache(500, 100_000, 250, |i| {
+                    far_old_base - Duration::seconds((i as i64 * 25) % (60 * 86_400))
+                }),
+            ),
+        ];
+
+        for (name, warmup, runs, (template, known)) in scenarios {
+            // Verify identical behavior before timing.
+            let mut check_base = template.clone();
+            let mut check_opt = template.clone();
+            prune_claude_history_baseline(&mut check_base, &known, oldest);
+            prune_claude_history(&mut check_opt, &known, oldest);
+            assert_same_cache(&check_base, &check_opt);
+            let kept_files = check_opt.files.len();
+            let kept_events: usize = check_opt.files.values().map(|f| f.entries.len()).sum();
+
+            for _ in 0..warmup {
+                let mut a = template.clone();
+                prune_claude_history_baseline(
+                    black_box(&mut a),
+                    black_box(&known),
+                    black_box(oldest),
+                );
+                black_box(&a);
+                let mut b = template.clone();
+                prune_claude_history(black_box(&mut b), black_box(&known), black_box(oldest));
+                black_box(&b);
+            }
+
+            let mut base_times = Vec::with_capacity(runs);
+            let mut opt_times = Vec::with_capacity(runs);
+            for iter in 0..runs {
+                if iter % 2 == 0 {
+                    let mut a = template.clone();
+                    let started = Instant::now();
+                    prune_claude_history_baseline(
+                        black_box(&mut a),
+                        black_box(&known),
+                        black_box(oldest),
+                    );
+                    base_times.push(started.elapsed());
+                    black_box(a);
+
+                    let mut b = template.clone();
+                    let started = Instant::now();
+                    prune_claude_history(black_box(&mut b), black_box(&known), black_box(oldest));
+                    opt_times.push(started.elapsed());
+                    black_box(b);
+                } else {
+                    let mut b = template.clone();
+                    let started = Instant::now();
+                    prune_claude_history(black_box(&mut b), black_box(&known), black_box(oldest));
+                    opt_times.push(started.elapsed());
+                    black_box(b);
+
+                    let mut a = template.clone();
+                    let started = Instant::now();
+                    prune_claude_history_baseline(
+                        black_box(&mut a),
+                        black_box(&known),
+                        black_box(oldest),
+                    );
+                    base_times.push(started.elapsed());
+                    black_box(a);
+                }
+            }
+
+            let (b_med, b_mean, b_min) = stats(&mut base_times);
+            let (o_med, o_mean, o_min) = stats(&mut opt_times);
+            let speedup = b_med / o_med.max(1e-9);
+            eprintln!(
+                "{name}\n  kept: {kept_files} files, {kept_events} events\n  baseline:  median={b_med:.3} ms  mean={b_mean:.3} ms  min={b_min:.3} ms\n  optimized: median={o_med:.3} ms  mean={o_mean:.3} ms  min={o_min:.3} ms\n  speedup:   {speedup:.2}x"
+            );
+        }
     }
 
     #[test]
