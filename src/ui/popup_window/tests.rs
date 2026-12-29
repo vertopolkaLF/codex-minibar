@@ -2530,3 +2530,71 @@ fn provider_tab_views_cover_all_providers_pairs_inline_spill_and_resorting() {
         );
     }
 }
+
+#[test]
+fn provider_tab_views_deduplicates_duplicate_provider_ids() {
+    let dup = |driver: ProviderKind, id: &str, standalone: bool, group: &str| {
+        let mut instance = ProviderInstance::new(driver, id);
+        instance.id = id.into();
+        instance.standalone = standalone;
+        instance.account_group = group.into();
+        instance
+    };
+
+    // Small-slice path (<= 16 instances, linear duplicate detection).
+    let duplicate_standalone = vec![
+        dup(ProviderKind::Codex, "dup-s", true, ""),
+        dup(ProviderKind::Codex, "dup-s", true, ""),
+    ];
+    assert_tabs_and_groups_match_reference(&duplicate_standalone, "dup_standalone");
+
+    let duplicate_shared = vec![
+        dup(ProviderKind::Codex, "dup-sh", false, ""),
+        dup(ProviderKind::Codex, "dup-sh", false, ""),
+    ];
+    assert_tabs_and_groups_match_reference(&duplicate_shared, "dup_shared_pair");
+
+    let standalone_then_solo_shared = vec![
+        dup(ProviderKind::Codex, "dup-x", true, ""),
+        dup(ProviderKind::Codex, "dup-x", false, ""),
+    ];
+    assert_tabs_and_groups_match_reference(&standalone_then_solo_shared, "standalone_solo_shared");
+
+    let standalone_then_shared_pair = vec![
+        dup(ProviderKind::Codex, "dup-x", true, ""),
+        dup(ProviderKind::Codex, "dup-x", false, ""),
+        dup(ProviderKind::Codex, "dup-y", false, ""),
+    ];
+    assert_tabs_and_groups_match_reference(&standalone_then_shared_pair, "standalone_shared_pair");
+
+    let shared_pair_then_standalone = vec![
+        dup(ProviderKind::Codex, "dup-x", false, ""),
+        dup(ProviderKind::Codex, "dup-y", false, ""),
+        dup(ProviderKind::Codex, "dup-x", true, ""),
+    ];
+    assert_tabs_and_groups_match_reference(&shared_pair_then_standalone, "shared_pair_standalone");
+
+    let duplicate_named_solo = vec![
+        dup(ProviderKind::Codex, "dup-n", false, "Team A"),
+        dup(ProviderKind::Codex, "dup-n", false, "Team B"),
+    ];
+    assert_tabs_and_groups_match_reference(&duplicate_named_solo, "dup_named_solo");
+
+    let duplicate_named_anchors = vec![
+        dup(ProviderKind::Codex, "dup-anchor", false, "Team A"),
+        dup(ProviderKind::Codex, "other-a", false, "Team A"),
+        dup(ProviderKind::Codex, "dup-anchor", false, "Team B"),
+        dup(ProviderKind::Codex, "other-b", false, "Team B"),
+    ];
+    assert_tabs_and_groups_match_reference(&duplicate_named_anchors, "dup_named_anchors");
+
+    // Large-slice path (> 16 instances, HashSet duplicate detection).
+    let mut large_with_dups: Vec<_> = (0..20)
+        .map(|i| dup(ProviderKind::Claude, &format!("claude-{i}"), true, ""))
+        .collect();
+    large_with_dups.push(dup(ProviderKind::Claude, "claude-3", true, ""));
+    large_with_dups.extend(shared_pair_then_standalone);
+    large_with_dups.extend(duplicate_named_anchors);
+    large_with_dups.push(dup(ProviderKind::Codex, "dup-x", true, ""));
+    assert_tabs_and_groups_match_reference(&large_with_dups, "large_with_dups");
+}
