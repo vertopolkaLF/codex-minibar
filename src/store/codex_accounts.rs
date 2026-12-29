@@ -711,26 +711,36 @@ impl ProviderStore {
     ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         let mut previous = std::collections::BTreeSet::new();
-        for source in rebuilt_sources {
-            let source_id = intern(&tx, source)?;
-            if let Some(alias) = archive_alias(source)
-                && let Some(alias_id) = name_id(&tx, &alias)?
-            {
-                tx.execute("INSERT OR IGNORE INTO codex_event_links SELECT ?1,session,ts,sig FROM codex_event_links WHERE source=?2",params![source_id,alias_id])?;
-                tx.execute("DELETE FROM codex_event_links WHERE source=?1", [alias_id])?;
-            }
-            let mut query =
+        if !rebuilt_sources.is_empty() {
+            let mut move_alias_links = None;
+            let mut source_links =
                 tx.prepare("SELECT session,ts,sig FROM codex_event_links WHERE source=?1")?;
-            for row in query.query_map([source_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })? {
-                previous.insert(row?);
+            let mut delete_links = tx.prepare("DELETE FROM codex_event_links WHERE source=?1")?;
+            for source in rebuilt_sources {
+                let source_id = intern(&tx, source)?;
+                if let Some(alias) = archive_alias(source)
+                    && let Some(alias_id) = name_id(&tx, &alias)?
+                {
+                    let move_links = match move_alias_links.as_mut() {
+                        Some(stmt) => stmt,
+                        None => move_alias_links.insert(tx.prepare(
+                            "INSERT OR IGNORE INTO codex_event_links SELECT ?1,session,ts,sig FROM codex_event_links WHERE source=?2",
+                        )?),
+                    };
+                    move_links.execute(params![source_id, alias_id])?;
+                    delete_links.execute([alias_id])?;
+                }
+                for row in source_links.query_map([source_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })? {
+                    previous.insert(row?);
+                }
+                delete_links.execute([source_id])?;
             }
-            tx.execute("DELETE FROM codex_event_links WHERE source=?1", [source_id])?;
         }
 
         if !events.is_empty() {
@@ -825,10 +835,14 @@ impl ProviderStore {
         }
         // Delete only obsolete events after replay, preserving both ownership
         // of surviving events and copies still present in another rollout.
-        for (session, at, sig) in previous {
-            tx.execute("DELETE FROM codex_events WHERE session=?1 AND ts=?2 AND sig=?3
+        if !previous.is_empty() {
+            let mut delete_obsolete = tx.prepare(
+                "DELETE FROM codex_events WHERE session=?1 AND ts=?2 AND sig=?3
                 AND NOT EXISTS(SELECT 1 FROM codex_event_links WHERE session=?1 AND ts=?2 AND sig=?3)",
-                params![session,at,sig])?;
+            )?;
+            for (session, at, sig) in previous {
+                delete_obsolete.execute(params![session, at, sig])?;
+            }
         }
         let mut updated = state.clone();
         updated.advance(before, after, end);
@@ -2900,5 +2914,148 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn multi_source_rebuild_handles_multiple_aliases_duplicates_and_mixed_obsolete_events() {
+        let db = store();
+        let s = state();
+        let obs = s.observed.clone();
+
+        // Source A was archived, now rebuilt as active: 1 surviving (replayed), 1 obsolete.
+        let mut a_surviving = event(115, 10);
+        a_surviving.source = "archived_sessions/day/a.jsonl".into();
+        a_surviving.session = "sess-a".into();
+        a_surviving.offset = 100;
+        let mut a_obsolete = event(116, 20);
+        a_obsolete.source = "archived_sessions/day/a.jsonl".into();
+        a_obsolete.session = "sess-a".into();
+        a_obsolete.offset = 200;
+
+        // Source B was active, now rebuilt as archived: 1 shared with untouched source D, 1 obsolete.
+        let mut b_shared = event(117, 30);
+        b_shared.source = "sessions/day/b.jsonl".into();
+        b_shared.session = "sess-b".into();
+        b_shared.offset = 100;
+        let mut d_shared_copy = b_shared.clone();
+        d_shared_copy.source = "sessions/day/d-untouched.jsonl".into();
+        let mut b_obsolete = event(118, 40);
+        b_obsolete.source = "sessions/day/b.jsonl".into();
+        b_obsolete.session = "sess-b".into();
+        b_obsolete.offset = 200;
+
+        // Source C has no archive alias: 1 obsolete, 1 newly added during rebuild.
+        let mut c_obsolete = event(119, 50);
+        c_obsolete.source = "sessions/day/c.jsonl".into();
+        c_obsolete.session = "sess-c".into();
+        c_obsolete.offset = 100;
+
+        // Untouched source D also has its own independent event.
+        let mut d_own = event(120, 60);
+        d_own.source = "sessions/day/d-untouched.jsonl".into();
+        d_own.session = "sess-d".into();
+        d_own.offset = 100;
+
+        db.save_account_events(
+            &[
+                a_surviving.clone(),
+                a_obsolete,
+                b_shared,
+                d_shared_copy,
+                b_obsolete,
+                c_obsolete,
+                d_own,
+            ],
+            &s,
+            &obs,
+            &obs,
+            at(125),
+        )
+        .unwrap();
+
+        let s = db.codex_attribution().unwrap().unwrap();
+        let mut a_replayed = a_surviving;
+        a_replayed.source = "sessions/day/a.jsonl".into();
+        let mut c_new = event(126, 7);
+        c_new.source = "sessions/day/c.jsonl".into();
+        c_new.session = "sess-c".into();
+        c_new.offset = 300;
+
+        // Rebuild across multiple sources in one scan: two archive aliases (in opposite directions),
+        // a normal source, a duplicate source entry, and a never-seen source with no prior links.
+        let rebuilt = vec![
+            "sessions/day/a.jsonl".into(),
+            "archived_sessions/day/b.jsonl".into(),
+            "sessions/day/c.jsonl".into(),
+            "sessions/day/c.jsonl".into(),
+            "sessions/day/empty-new.jsonl".into(),
+        ];
+        // Pass None/None so surviving events must retain original "new" ownership, while c_new
+        // becomes UNKNOWN.
+        db.save_account_scan(&[a_replayed, c_new], &rebuilt, &s, &None, &None, at(130))
+            .unwrap();
+
+        // Surviving "new" events: a_surviving (10) + b_shared via d (30) + d_own (60) = 100.
+        let new_tokens: u64 = db
+            .account_daily_for("new", at(0).date_naive(), at(200).date_naive())
+            .unwrap()
+            .iter()
+            .map(|r| r.2.input_tokens)
+            .sum();
+        assert_eq!(new_tokens, 100);
+
+        // Newly added c_new (7) attributed to UNKNOWN.
+        let unknown_tokens: u64 = db
+            .account_daily_for(UNKNOWN, at(0).date_naive(), at(200).date_naive())
+            .unwrap()
+            .iter()
+            .map(|r| r.2.input_tokens)
+            .sum();
+        assert_eq!(unknown_tokens, 7);
+
+        // Total events: a_surviving, b_shared, d_own, c_new = 4 (3 obsolete events removed).
+        assert_eq!(
+            db.conn
+                .query_row("SELECT COUNT(*) FROM codex_events", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        // Old archive alias links must have been moved/deleted, leaving only active links:
+        // sessions/day/a.jsonl -> a_surviving, sessions/day/c.jsonl -> c_new,
+        // sessions/day/d-untouched.jsonl -> b_shared & d_own.
+        assert_eq!(
+            db.conn
+                .query_row("SELECT COUNT(*) FROM codex_event_links", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+
+        // Rebuilding sources that have no prior links (`previous.is_empty()`) keeps existing rows.
+        let s = db.codex_attribution().unwrap().unwrap();
+        db.save_account_scan(
+            &[],
+            &[
+                "sessions/day/empty-new.jsonl".into(),
+                "sessions/day/never-seen.jsonl".into(),
+            ],
+            &s,
+            &None,
+            &None,
+            at(135),
+        )
+        .unwrap();
+        assert_eq!(
+            db.conn
+                .query_row("SELECT COUNT(*) FROM codex_events", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            db.codex_attribution().unwrap().unwrap().observed_at,
+            at(135)
+        );
     }
 }
