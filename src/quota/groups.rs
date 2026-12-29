@@ -247,241 +247,103 @@ fn member_used_at(series: &Series, t: i64) -> Option<u8> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct SweepEvent {
-    ts: i64,
-    delta_sum: i16,
-    delta_count: i8,
-    is_sample: bool,
+enum MemberCursor<'a> {
+    Sorted {
+        cycles: &'a [Cycle],
+        first_ts: i64,
+        last_end: i64,
+        cycle_idx: usize,
+        point_idx: usize,
+    },
+    Fallback(&'a Series),
 }
 
-#[inline]
-fn push_sample_timestamps(series: &Series, events: &mut Vec<SweepEvent>) {
-    for cycle in &series.cycles {
-        for &(ts, _) in &cycle.points {
-            events.push(SweepEvent {
-                ts,
-                delta_sum: 0,
-                delta_count: 0,
-                is_sample: true,
-            });
+impl<'a> MemberCursor<'a> {
+    fn new(series: &'a Series) -> Self {
+        let (Some(first_cycle), Some(last_cycle)) = (series.cycles.first(), series.cycles.last())
+        else {
+            return Self::Fallback(series);
+        };
+        let sorted = series
+            .cycles
+            .iter()
+            .all(|c| !c.points.is_empty() && c.points.windows(2).all(|w| w[0].0 <= w[1].0))
+            && series
+                .cycles
+                .windows(2)
+                .all(|w| w[0].points[0].0 <= w[1].points[0].0);
+        if !sorted {
+            return Self::Fallback(series);
+        }
+        Self::Sorted {
+            cycles: &series.cycles,
+            first_ts: first_cycle.points[0].0,
+            last_end: last_cycle.reset.max(last_cycle.last),
+            cycle_idx: 0,
+            point_idx: 0,
         }
     }
-}
 
-#[inline]
-fn push_transition(
-    events: &mut Vec<SweepEvent>,
-    ts: i64,
-    cur: &mut Option<u8>,
-    next: Option<u8>,
-    is_sample: bool,
-) {
-    let old = *cur;
-    if old == next {
-        if is_sample {
-            events.push(SweepEvent {
-                ts,
-                delta_sum: 0,
-                delta_count: 0,
-                is_sample: true,
-            });
-        }
-        return;
-    }
-    *cur = next;
-    let old_val = old.map_or(0i16, i16::from);
-    let new_val = next.map_or(0i16, i16::from);
-    let old_cnt = i8::from(old.is_some());
-    let new_cnt = i8::from(next.is_some());
-    events.push(SweepEvent {
-        ts,
-        delta_sum: new_val - old_val,
-        delta_count: new_cnt - old_cnt,
-        is_sample,
-    });
-}
-
-/// Emits exact piecewise-constant state transitions for a monotonically sorted
-/// series matching `member_used_at`. Returns `false` (rolling back any pushed
-/// events) if cycles or points are out of order so the caller can fall back to
-/// `member_used_at`.
-fn try_emit_sorted_series_events(series: &Series, events: &mut Vec<SweepEvent>) -> bool {
-    let first_ts = series
-        .cycles
-        .first()
-        .and_then(|c| c.points.first())
-        .map(|&(t, _)| t);
-    let last_end = series.cycles.last().map(|c| c.reset.max(c.last));
-    let (Some(first_ts), Some(last_end)) = (first_ts, last_end) else {
-        push_sample_timestamps(series, events);
-        return true;
-    };
-    if first_ts > last_end {
-        push_sample_timestamps(series, events);
-        return true;
-    }
-
-    let start_len = events.len();
-    let cycles = &series.cycles;
-    let mut cur: Option<u8> = None;
-    let mut idx = 0usize;
-    while idx < cycles.len() {
-        let cycle = &cycles[idx];
-        if cycle.points.is_empty() {
-            idx += 1;
-            continue;
-        }
-        let mut next_idx = idx + 1;
-        while next_idx < cycles.len() && cycles[next_idx].points.is_empty() {
-            next_idx += 1;
-        }
-        let next_start = cycles.get(next_idx).map(|c| c.points[0].0);
-        let cycle_start = cycle.points[0].0;
-        if next_start.is_some_and(|ns| ns < cycle_start) {
-            events.truncate(start_len);
-            return false;
-        }
-
-        // Cycles starting past `last_end` or shadowed by a later cycle with
-        // the same first timestamp are never selected by `member_used_at`, but
-        // their points still contribute sample timestamps for other members.
-        if cycle_start > last_end || next_start == Some(cycle_start) {
-            for &(ts, _) in &cycle.points {
-                events.push(SweepEvent {
-                    ts,
-                    delta_sum: 0,
-                    delta_count: 0,
-                    is_sample: true,
-                });
-            }
-            idx = next_idx;
-            continue;
-        }
-
-        let cycle_end = cycle.reset.max(cycle.last);
-        let active_end = next_start.map_or(last_end, |ns| last_end.min(ns.saturating_sub(1)));
-        let data_end = cycle_end.min(active_end);
-
-        if cycle_start > cycle_end {
-            push_transition(events, cycle_start, &mut cur, Some(0), false);
-            for &(ts, _) in &cycle.points {
-                events.push(SweepEvent {
-                    ts,
-                    delta_sum: 0,
-                    delta_count: 0,
-                    is_sample: true,
-                });
-            }
-        } else {
-            let pts = &cycle.points;
-            let mut p = 0;
-            let mut prev_pt = pts[0].0;
-            while p < pts.len() {
-                let pt = pts[p].0;
-                if pt < prev_pt {
-                    events.truncate(start_len);
-                    return false;
+    /// Evaluates `member_used_at` across monotonically non-decreasing `t`.
+    fn used_at(&mut self, t: i64) -> Option<u8> {
+        match self {
+            Self::Fallback(series) => member_used_at(series, t),
+            Self::Sorted {
+                cycles,
+                first_ts,
+                last_end,
+                cycle_idx,
+                point_idx,
+            } => {
+                if t < *first_ts || t > *last_end {
+                    return None;
                 }
-                prev_pt = pt;
-                // Keep the last entry for duplicate timestamps to match reverse search.
-                let mut used = pts[p].1;
-                while p + 1 < pts.len() && pts[p + 1].0 == pt {
-                    p += 1;
-                    used = pts[p].1;
+                while *cycle_idx + 1 < cycles.len() && cycles[*cycle_idx + 1].points[0].0 <= t {
+                    *cycle_idx += 1;
+                    *point_idx = 0;
                 }
-                if pt <= data_end {
-                    push_transition(events, pt, &mut cur, Some(used), true);
+                let cycle = &cycles[*cycle_idx];
+                if t <= cycle.reset.max(cycle.last) {
+                    while *point_idx + 1 < cycle.points.len() && cycle.points[*point_idx + 1].0 <= t
+                    {
+                        *point_idx += 1;
+                    }
+                    Some(cycle.points[*point_idx].1)
                 } else {
-                    events.push(SweepEvent {
-                        ts: pt,
-                        delta_sum: 0,
-                        delta_count: 0,
-                        is_sample: true,
-                    });
+                    Some(0)
                 }
-                p += 1;
-            }
-            if let Some(gap_start) = cycle_end.checked_add(1).filter(|_| cycle_end < active_end) {
-                push_transition(events, gap_start, &mut cur, Some(0), false);
             }
         }
-
-        idx = next_idx;
     }
-
-    if let Some(after_last) = last_end.checked_add(1) {
-        push_transition(events, after_last, &mut cur, None, false);
-    }
-    true
-}
-
-#[inline]
-fn bucket_reset(ts: i64, anchor_reset: i64, period_secs: i64) -> i64 {
-    let bucket_index = if ts >= anchor_reset {
-        0
-    } else {
-        (anchor_reset - ts - 1) / period_secs
-    };
-    anchor_reset - bucket_index * period_secs
 }
 
 fn merge_history_series(id: &str, sources: &[&Series]) -> Option<Series> {
-    let mut total_points = 0usize;
-    let mut total_cycles = 0usize;
-    let mut anchor_reset: Option<i64> = None;
-    for series in sources {
-        total_cycles += series.cycles.len();
-        for cycle in &series.cycles {
-            total_points += cycle.points.len();
-            anchor_reset = Some(anchor_reset.map_or(cycle.reset, |max| max.max(cycle.reset)));
-        }
-    }
-    if total_points == 0 {
+    let mut timestamps: Vec<i64> = sources
+        .iter()
+        .flat_map(|s| s.cycles.iter())
+        .flat_map(|c| c.points.iter().map(|&(t, _)| t))
+        .collect();
+    timestamps.sort_unstable();
+    timestamps.dedup();
+    if timestamps.is_empty() {
         return None;
     }
 
-    let anchor_reset = anchor_reset?;
+    let anchor_reset = sources
+        .iter()
+        .flat_map(|s| s.cycles.iter().map(|c| c.reset))
+        .max()?;
     let period_secs = infer_period_secs(id, sources).max(3_600);
 
-    let mut events = Vec::with_capacity(total_points + total_cycles + sources.len());
-    let mut unsorted_sources = Vec::new();
-    for &series in sources {
-        if !try_emit_sorted_series_events(series, &mut events) {
-            push_sample_timestamps(series, &mut events);
-            unsorted_sources.push(series);
-        }
-    }
-
-    events.sort_unstable_by_key(|e| e.ts);
-
-    let mut running_sum = 0i64;
-    let mut running_count = 0i64;
-    let mut cycles: Vec<Cycle> = Vec::new();
-    let mut current_reset = 0i64;
-    let mut current_points: Vec<(i64, u8)> = Vec::new();
-    let mut last_point = (0i64, 0u8);
-    let mut has_bucket = false;
-
-    let mut i = 0;
-    while i < events.len() {
-        let ts = events[i].ts;
-        let mut is_sample = false;
-        while i < events.len() && events[i].ts == ts {
-            let e = events[i];
-            running_sum += i64::from(e.delta_sum);
-            running_count += i64::from(e.delta_count);
-            is_sample |= e.is_sample;
-            i += 1;
-        }
-        if !is_sample {
-            continue;
-        }
-        debug_assert!(running_sum >= 0 && running_count >= 0);
-        let mut sum = running_sum as u64;
-        let mut count = running_count as u64;
-        for series in &unsorted_sources {
-            if let Some(used) = member_used_at(series, ts) {
+    let mut cursors: Vec<MemberCursor<'_>> =
+        sources.iter().map(|&s| MemberCursor::new(s)).collect();
+    // `timestamps` is strictly increasing, so computed `reset` buckets are non-decreasing.
+    let mut buckets: Vec<(i64, Vec<(i64, u8)>)> = Vec::new();
+    for t in timestamps {
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for cursor in &mut cursors {
+            if let Some(used) = cursor.used_at(t) {
                 sum += u64::from(used);
                 count += 1;
             }
@@ -490,44 +352,37 @@ fn merge_history_series(id: &str, sources: &[&Series]) -> Option<Series> {
             continue;
         }
         let avg = ((sum + count / 2) / count).min(100) as u8;
-        // Buckets cover half-open intervals `[reset - period, reset)` for
-        // `reset < anchor_reset`, while `anchor_reset` absorbs all `ts >= anchor_reset`.
-        if !has_bucket {
-            current_reset = bucket_reset(ts, anchor_reset, period_secs);
-            has_bucket = true;
-            current_points.push((ts, avg));
-            last_point = (ts, avg);
-        } else if current_reset < anchor_reset && ts >= current_reset {
-            if current_points.last() != Some(&last_point) {
-                current_points.push(last_point);
-            }
-            cycles.push(Cycle {
-                reset: current_reset,
-                last: last_point.0,
-                points: std::mem::take(&mut current_points),
-            });
-            current_reset = bucket_reset(ts, anchor_reset, period_secs);
-            current_points.push((ts, avg));
-            last_point = (ts, avg);
+        let bucket_index = if t >= anchor_reset {
+            0
         } else {
-            if current_points.last().is_none_or(|&(_, prev)| prev != avg) {
-                current_points.push((ts, avg));
+            (anchor_reset - t - 1) / period_secs
+        };
+        let reset = anchor_reset - bucket_index * period_secs;
+        if let Some((_, pts)) = buckets.last_mut().filter(|(r, _)| *r == reset) {
+            pts.push((t, avg));
+        } else {
+            buckets.push((reset, vec![(t, avg)]));
+        }
+    }
+
+    let cycles: Vec<Cycle> = buckets
+        .into_iter()
+        .filter_map(|(reset, raw_points)| {
+            let last = raw_points.last()?.0;
+            let mut points: Vec<(i64, u8)> = Vec::with_capacity(raw_points.len());
+            for (index, &(t, used)) in raw_points.iter().enumerate() {
+                let is_last = index + 1 == raw_points.len();
+                if points.last().is_none_or(|&(_, prev)| prev != used) || is_last {
+                    points.push((t, used));
+                }
             }
-            last_point = (ts, avg);
-        }
-    }
-
-    if has_bucket {
-        if current_points.last() != Some(&last_point) {
-            current_points.push(last_point);
-        }
-        cycles.push(Cycle {
-            reset: current_reset,
-            last: last_point.0,
-            points: current_points,
-        });
-    }
-
+            Some(Cycle {
+                reset,
+                last,
+                points,
+            })
+        })
+        .collect();
     if cycles.is_empty() {
         return None;
     }
