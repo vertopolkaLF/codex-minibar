@@ -332,46 +332,24 @@ impl ProviderStore {
         if known.is_empty() {
             return Ok(());
         }
+        let known_ids: BTreeSet<&str> = known.iter().map(|provider| provider.id()).collect();
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS known_providers(id TEXT PRIMARY KEY NOT NULL);
-             DELETE FROM known_providers;",
-        )?;
-        {
-            let mut insert =
-                tx.prepare("INSERT OR IGNORE INTO temp.known_providers(id) VALUES(?1)")?;
-            for provider in known {
-                insert.execute(params![provider.id()])?;
+        for table in PRUNE_TABLES {
+            let unknown = unknown_providers_in_table(&tx, table, &known_ids)?;
+            if !unknown.is_empty() {
+                let mut delete = tx.prepare(&format!("DELETE FROM {table} WHERE provider = ?1"))?;
+                for provider in &unknown {
+                    delete.execute([provider])?;
+                }
             }
         }
-        for table in [
-            "limits",
-            "usage_daily",
-            "usage_hourly",
-            "usage_model_daily",
-            "usage_project_daily",
-            "usage_file_daily",
-            "usage_file_model_daily",
-            "usage_source_cwd",
-            "usage_events",
-            "scan_files",
-            "provider_meta",
-        ] {
-            tx.execute(
-                &format!(
-                    "DELETE FROM {table} WHERE provider NOT IN (SELECT id FROM temp.known_providers)"
-                ),
-                [],
-            )?;
+        let unknown_meta_keys = unknown_openrouter_meta_keys(&tx, &known_ids)?;
+        if !unknown_meta_keys.is_empty() {
+            let mut delete = tx.prepare("DELETE FROM meta WHERE key = ?1")?;
+            for key in &unknown_meta_keys {
+                delete.execute(params![key])?;
+            }
         }
-        const PREFIX: &str = "openrouter.analytics.v3.";
-        tx.execute(
-            "DELETE FROM meta
-             WHERE substr(key, 1, ?1) = ?2
-               AND substr(key, ?1 + 1) NOT IN (SELECT id FROM temp.known_providers)",
-            params![PREFIX.len() as i64, PREFIX],
-        )?;
-        tx.execute("DELETE FROM temp.known_providers", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -1988,6 +1966,87 @@ struct LegacyCursorUsageCache {
     daily: Vec<DailyTokenUsage>,
 }
 
+const PRUNE_TABLES: [&str; 11] = [
+    "limits",
+    "usage_daily",
+    "usage_hourly",
+    "usage_model_daily",
+    "usage_project_daily",
+    "usage_file_daily",
+    "usage_file_model_daily",
+    "usage_source_cwd",
+    "usage_events",
+    "scan_files",
+    "provider_meta",
+];
+
+const OPENROUTER_ANALYTICS_PREFIX: &str = "openrouter.analytics.v3.";
+// ASCII '/' (0x2F) immediately follows '.' (0x2E) under SQLite's BINARY
+// collation, bounding an index range scan to the exact prefix.
+const OPENROUTER_ANALYTICS_PREFIX_END: &str = "openrouter.analytics.v3/";
+
+/// Discovers distinct unknown `provider` values in `table` using loose index
+/// scans over the primary key's leading `provider` column, avoiding full table
+/// scans when tables hold hundreds of thousands of rows.
+fn unknown_providers_in_table(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    known: &BTreeSet<&str>,
+) -> Result<Vec<rusqlite::types::Value>> {
+    let first: Option<rusqlite::types::Value> = tx
+        .query_row(
+            &format!("SELECT provider FROM {table} ORDER BY provider LIMIT 1"),
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(mut cursor) = first else {
+        return Ok(Vec::new());
+    };
+    let mut next_stmt = tx.prepare(&format!(
+        "SELECT provider FROM {table} WHERE provider > ?1 ORDER BY provider LIMIT 1"
+    ))?;
+    let mut unknown = Vec::new();
+    loop {
+        let is_known = matches!(
+            &cursor,
+            rusqlite::types::Value::Text(id) if known.contains(id.as_str())
+        );
+        if !is_known {
+            unknown.push(cursor.clone());
+        }
+        match next_stmt
+            .query_row([&cursor], |row| row.get::<_, rusqlite::types::Value>(0))
+            .optional()?
+        {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    Ok(unknown)
+}
+
+fn unknown_openrouter_meta_keys(
+    tx: &rusqlite::Transaction<'_>,
+    known: &BTreeSet<&str>,
+) -> Result<Vec<String>> {
+    let mut select = tx.prepare("SELECT key FROM meta WHERE key >= ?1 AND key < ?2")?;
+    let rows = select.query_map(
+        params![OPENROUTER_ANALYTICS_PREFIX, OPENROUTER_ANALYTICS_PREFIX_END],
+        |row| row.get::<_, String>(0),
+    )?;
+    let mut unknown = Vec::new();
+    for key in rows {
+        let key = key?;
+        if let Some(provider_id) = key.strip_prefix(OPENROUTER_ANALYTICS_PREFIX)
+            && !known.contains(provider_id)
+        {
+            unknown.push(key);
+        }
+    }
+    Ok(unknown)
+}
+
 const HOURLY_RETENTION_HOURS: i64 = 4 * HOURLY_WINDOW_HOURS;
 
 /// Canonical UTC key for `usage_hourly.hour`; lexical order equals time order.
@@ -2323,6 +2382,271 @@ mod tests {
                 "openrouter.analytics.v3".to_owned(),
                 openrouter_analytics_key(router),
             ]
+        );
+    }
+
+    #[test]
+    fn prune_unknown_providers_handles_all_tables_disabled_sparse_boundaries_and_noop() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("prune_all.sqlite"));
+        let enabled = id(ProviderKind::Claude);
+        // Configured but disabled instances are still passed in `known` and must keep their rows.
+        let disabled = ProviderId::new(ProviderKind::Claude, "claude-disabled");
+        let router_keep = ProviderId::new(ProviderKind::OpenRouter, "openrouter-keep");
+        let known = [enabled, disabled, router_keep];
+
+        // Unknown providers sorting before, between, and after known ids, including empty string.
+        let unknown_providers = ["", "aaa-stale", "claude-gone", "zzz-stale"];
+        for provider in [enabled.id(), disabled.id(), router_keep.id()]
+            .into_iter()
+            .chain(unknown_providers)
+        {
+            seed_provider_rows(&store, provider, 2, 3, true);
+        }
+        // Leave one table sparse (only unknown) and one empty to exercise all skip-scan paths.
+        store
+            .conn
+            .execute(
+                "DELETE FROM usage_hourly WHERE provider IN (?1, ?2, ?3)",
+                params![enabled.id(), disabled.id(), router_keep.id()],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute("DELETE FROM usage_project_daily", [])
+            .unwrap();
+
+        // Meta boundary keys: primary key (no dot), exact prefix with empty suffix,
+        // right-after-prefix '/' and '0', plus unrelated keys and non-pruned catalog rows.
+        store
+            .set_meta("openrouter.analytics.v3", "primary")
+            .unwrap();
+        store
+            .set_meta("openrouter.analytics.v3.", "empty-suffix")
+            .unwrap();
+        store
+            .set_meta("openrouter.analytics.v3/", "slash-boundary")
+            .unwrap();
+        store
+            .set_meta("openrouter.analytics.v30", "digit-boundary")
+            .unwrap();
+        store.set_meta("custom.unrelated.key", "stay").unwrap();
+        store
+            .save_pricing_catalog("litellm", Utc::now(), "{}")
+            .unwrap();
+
+        // Empty known list must be a complete no-op with zero SQLite changes.
+        let before_empty = store.conn.total_changes();
+        store.prune_unknown_providers(&[]).unwrap();
+        assert_eq!(store.conn.total_changes(), before_empty);
+
+        store.prune_unknown_providers(&known).unwrap();
+
+        let expected_known: BTreeSet<String> = known.iter().map(|p| p.id().to_owned()).collect();
+        for table in PRUNE_TABLES {
+            let mut stmt = store
+                .conn
+                .prepare(&format!("SELECT DISTINCT provider FROM {table}"))
+                .unwrap();
+            let remaining: BTreeSet<String> = stmt
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            match table {
+                "usage_hourly" | "usage_project_daily" => {
+                    assert!(remaining.is_empty(), "{table}: {remaining:?}");
+                }
+                _ => {
+                    assert_eq!(remaining, expected_known, "{table}");
+                }
+            }
+        }
+
+        // Verify meta kept primary, known instances, boundary keys, and unrelated keys,
+        // while removing unknown instance keys including empty-suffix `openrouter.analytics.v3.`.
+        let mut meta_stmt = store
+            .conn
+            .prepare("SELECT key FROM meta WHERE key LIKE 'openrouter.analytics.%' OR key = 'custom.unrelated.key'")
+            .unwrap();
+        let remaining_meta: BTreeSet<String> = meta_stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            remaining_meta,
+            BTreeSet::from([
+                "custom.unrelated.key".to_owned(),
+                "openrouter.analytics.v3".to_owned(),
+                "openrouter.analytics.v3/".to_owned(),
+                "openrouter.analytics.v30".to_owned(),
+                format!("openrouter.analytics.v3.{}", enabled.id()),
+                format!("openrouter.analytics.v3.{}", disabled.id()),
+                format!("openrouter.analytics.v3.{}", router_keep.id()),
+            ])
+        );
+        assert!(store.load_pricing_catalog("litellm").unwrap().is_some());
+
+        // Second prune with nothing unknown must perform zero writes.
+        let before_noop = store.conn.total_changes();
+        store.prune_unknown_providers(&known).unwrap();
+        assert_eq!(store.conn.total_changes(), before_noop);
+    }
+
+    #[test]
+    fn prune_unknown_providers_rolls_back_atomically_on_error() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("prune_rollback.sqlite"));
+        let keep = id(ProviderKind::Claude);
+        let stale = "stale-rollback";
+        seed_provider_rows(&store, keep.id(), 2, 5, true);
+        seed_provider_rows(&store, stale, 2, 5, true);
+
+        let count_for = |table: &str, provider: &str| -> i64 {
+            store
+                .conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE provider = ?1"),
+                    params![provider],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let meta_exists = |key: &str| -> bool {
+            store
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+
+        // Fail mid-transaction on the last provider table (provider_meta).
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_provider_meta_delete
+                 BEFORE DELETE ON provider_meta
+                 BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+            )
+            .unwrap();
+        assert!(store.prune_unknown_providers(&[keep]).is_err());
+
+        for table in PRUNE_TABLES {
+            assert!(
+                count_for(table, stale) > 0,
+                "rollback must preserve stale rows in {table}"
+            );
+            assert!(
+                count_for(table, keep.id()) > 0,
+                "rollback must preserve known rows in {table}"
+            );
+        }
+        let stale_meta = format!("openrouter.analytics.v3.{stale}");
+        assert!(meta_exists(&stale_meta));
+
+        // Now allow provider_meta deletes but fail on the final meta delete.
+        store
+            .conn
+            .execute_batch(
+                "DROP TRIGGER reject_provider_meta_delete;
+                 CREATE TRIGGER reject_meta_delete
+                 BEFORE DELETE ON meta
+                 BEGIN SELECT RAISE(ABORT, 'simulated meta failure'); END;",
+            )
+            .unwrap();
+        assert!(store.prune_unknown_providers(&[keep]).is_err());
+        for table in PRUNE_TABLES {
+            assert!(
+                count_for(table, stale) > 0,
+                "meta failure must roll back deletes in {table}"
+            );
+        }
+        assert!(meta_exists(&stale_meta));
+
+        // Dropping the fault trigger lets the prune commit cleanly.
+        store
+            .conn
+            .execute("DROP TRIGGER reject_meta_delete", [])
+            .unwrap();
+        store.prune_unknown_providers(&[keep]).unwrap();
+        for table in PRUNE_TABLES {
+            assert_eq!(count_for(table, stale), 0, "{table} should be pruned");
+            assert!(
+                count_for(table, keep.id()) > 0,
+                "{table} should keep known rows"
+            );
+        }
+        assert!(!meta_exists(&stale_meta));
+    }
+
+    #[test]
+    fn prune_unknown_providers_uses_index_seeks_without_table_scans() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("prune_plan.sqlite"));
+        seed_provider_rows(&store, "claude", 5, 10, true);
+
+        let explain = |sql: &str| -> Vec<String> {
+            let mut stmt = store
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+
+        for table in PRUNE_TABLES {
+            let first_plan = explain(&format!(
+                "SELECT provider FROM {table} ORDER BY provider LIMIT 1"
+            ));
+            assert!(
+                first_plan
+                    .iter()
+                    .any(|detail| detail.contains("USING COVERING INDEX")),
+                "{table} first-provider query must use covering index: {first_plan:?}"
+            );
+
+            let next_plan = explain(&format!(
+                "SELECT provider FROM {table} WHERE provider > 'claude' ORDER BY provider LIMIT 1"
+            ));
+            assert!(
+                next_plan
+                    .iter()
+                    .any(|detail| detail.contains("SEARCH")
+                        && detail.contains("USING COVERING INDEX")),
+                "{table} next-provider query must seek covering index: {next_plan:?}"
+            );
+
+            let delete_plan = explain(&format!("DELETE FROM {table} WHERE provider = 'stale'"));
+            assert!(
+                delete_plan
+                    .iter()
+                    .any(|detail| detail.contains("SEARCH") && detail.contains("USING")),
+                "{table} equality delete must use index seek: {delete_plan:?}"
+            );
+        }
+
+        let meta_select_plan = explain(&format!(
+            "SELECT key FROM meta WHERE key >= '{OPENROUTER_ANALYTICS_PREFIX}' AND key < '{OPENROUTER_ANALYTICS_PREFIX_END}'"
+        ));
+        assert!(
+            meta_select_plan
+                .iter()
+                .any(|detail| detail.contains("SEARCH meta USING COVERING INDEX")),
+            "meta prefix query must seek covering index: {meta_select_plan:?}"
+        );
+        let meta_delete_plan =
+            explain("DELETE FROM meta WHERE key = 'openrouter.analytics.v3.stale'");
+        assert!(
+            meta_delete_plan
+                .iter()
+                .any(|detail| detail.contains("SEARCH meta USING")),
+            "meta delete must use index seek: {meta_delete_plan:?}"
         );
     }
 
@@ -3218,5 +3542,268 @@ mod tests {
                 .unwrap(),
             vec![("C:\\Dev\\app".to_owned(), usage)]
         );
+    }
+
+    fn seed_provider_rows(
+        store: &ProviderStore,
+        provider: &str,
+        files: usize,
+        events_per_file: usize,
+        include_other_tables: bool,
+    ) {
+        let tx = store.conn.unchecked_transaction().unwrap();
+        if include_other_tables {
+            tx.execute(
+                "INSERT OR REPLACE INTO limits(provider, fetched_at, payload_json, stale)
+                 VALUES(?1, '2026-09-10T00:00:00Z', '{}', 0)",
+                params![provider],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT OR REPLACE INTO usage_daily(
+                    provider, date, input_tokens, cached_input_tokens, output_tokens,
+                    requests, estimated_cost_microusd, priced_requests, cache_savings_microusd
+                 ) VALUES(?1, '2026-09-10', 100, 10, 50, 1, 1000, 1, 0)",
+                params![provider],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT OR REPLACE INTO usage_hourly(
+                    provider, hour, input_tokens, cached_input_tokens, output_tokens,
+                    requests, estimated_cost_microusd, priced_requests, cache_savings_microusd
+                 ) VALUES(?1, '2026-09-10T12:00:00Z', 100, 10, 50, 1, 1000, 1, 0)",
+                params![provider],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT OR REPLACE INTO usage_model_daily(
+                    provider, date, model, input_tokens, cached_input_tokens, output_tokens,
+                    requests, estimated_cost_microusd, priced_requests, cache_savings_microusd
+                 ) VALUES(?1, '2026-09-10', 'claude-sonnet-4', 100, 10, 50, 1, 1000, 1, 0)",
+                params![provider],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT OR REPLACE INTO usage_project_daily(
+                    provider, date, project, input_tokens, cached_input_tokens, output_tokens,
+                    requests, estimated_cost_microusd, priced_requests, cache_savings_microusd
+                 ) VALUES(?1, '2026-09-10', '/work/app', 100, 10, 50, 1, 1000, 1, 0)",
+                params![provider],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT OR REPLACE INTO usage_file_daily(
+                    provider, path, date, input_tokens, cached_input_tokens, output_tokens,
+                    requests, estimated_cost_microusd, priced_requests, cache_savings_microusd
+                 ) VALUES(?1, '/work/session-0.jsonl', '2026-09-10', 100, 10, 50, 1, 1000, 1, 0)",
+                params![provider],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT OR REPLACE INTO usage_file_model_daily(
+                    provider, path, date, model, input_tokens, cached_input_tokens, output_tokens,
+                    requests, estimated_cost_microusd, priced_requests, cache_savings_microusd
+                 ) VALUES(?1, '/work/session-0.jsonl', '2026-09-10', 'claude-sonnet-4', 100, 10, 50, 1, 1000, 1, 0)",
+                params![provider],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT OR REPLACE INTO provider_meta(provider, usage_fetched_at, schema_version, flags_json)
+                 VALUES(?1, '2026-09-10T00:00:00Z', 1, '{}')",
+                params![provider],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, '{}')",
+                params![format!("openrouter.analytics.v3.{provider}")],
+            )
+            .unwrap();
+        }
+        {
+            let mut scan_stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO scan_files(provider, path, offset, meta_json)
+                     VALUES(?1, ?2, 1024, '{}')",
+                )
+                .unwrap();
+            let mut cwd_stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO usage_source_cwd(provider, path, session, cwd)
+                     VALUES(?1, ?2, ?3, '/work/app')",
+                )
+                .unwrap();
+            let mut event_stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO usage_events(
+                        provider, path, event_ord, ts, message_id, request_id,
+                        is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                        output_tokens, requests, estimated_cost_microusd, priced_requests,
+                        model, cache_savings_microusd
+                     ) VALUES(
+                        ?1, ?2, ?3, '2026-09-10T12:00:00Z', ?4, ?5,
+                        0, 0, 100, 10, 50, 1, 1000, 1, 'claude-sonnet-4', 0
+                     )",
+                )
+                .unwrap();
+            for file_idx in 0..files {
+                let path = format!("/home/user/.claude/projects/app/session-{file_idx:05}.jsonl");
+                let session = format!("session-{file_idx:05}");
+                scan_stmt.execute(params![provider, &path]).unwrap();
+                if include_other_tables {
+                    cwd_stmt
+                        .execute(params![provider, &path, &session])
+                        .unwrap();
+                }
+                for ord in 0..events_per_file {
+                    let msg = format!("m-{file_idx}-{ord}");
+                    let req = format!("r-{file_idx}-{ord}");
+                    event_stmt
+                        .execute(params![provider, &path, ord as i64, &msg, &req])
+                        .unwrap();
+                }
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    fn bench_store(path: &Path) -> ProviderStore {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA journal_size_limit=8388608;",
+        )
+        .unwrap();
+        let store = ProviderStore { conn };
+        store.migrate().unwrap();
+        store
+    }
+
+    fn report_timings(label: &str, mut samples_us: Vec<u128>) {
+        samples_us.sort_unstable();
+        let n = samples_us.len();
+        let min = samples_us[0] as f64 / 1000.0;
+        let median = samples_us[n / 2] as f64 / 1000.0;
+        let p95 = samples_us[((n - 1) * 95) / 100] as f64 / 1000.0;
+        let max = samples_us[n - 1] as f64 / 1000.0;
+        println!(
+            "[bench] {label}: n={n} min={min:.3}ms median={median:.3}ms p95={p95:.3}ms max={max:.3}ms"
+        );
+    }
+
+    /// Reproducible benchmark for `prune_unknown_providers`.
+    /// Run with:
+    /// `.\cargo-worktree.ps1 test --lib --locked store::tests::bench_prune_unknown_providers '--' --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_prune_unknown_providers() {
+        use std::time::Instant;
+
+        let dir = tempdir().unwrap();
+        let claude = id(ProviderKind::Claude);
+        let codex = id(ProviderKind::Codex);
+        let cursor = id(ProviderKind::Cursor);
+        let antigravity = id(ProviderKind::Antigravity);
+        let claude_work = ProviderId::new(ProviderKind::Claude, "claude-work");
+        let stale = ProviderId::new(ProviderKind::Cursor, "stale-provider");
+
+        // 1. Small DB (no-op: 1,000 events, 10 files x 100 events, 1 known provider)
+        {
+            let store = bench_store(&dir.path().join("small.sqlite"));
+            let sqlite_ver: String = store
+                .conn
+                .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+                .unwrap();
+            println!("[bench] sqlite_version={sqlite_ver}");
+            seed_provider_rows(&store, claude.id(), 10, 100, true);
+            store.checkpoint_wal().unwrap();
+            for _ in 0..3 {
+                store.prune_unknown_providers(&[claude]).unwrap();
+            }
+            let mut samples = Vec::with_capacity(25);
+            for _ in 0..25 {
+                let start = Instant::now();
+                store.prune_unknown_providers(&[claude]).unwrap();
+                samples.push(start.elapsed().as_micros());
+            }
+            report_timings("small_1k_noop", samples);
+        }
+
+        // 2. Large DB (no-op: 500,000 events, 5,000 files x 100 events, 1 known Claude, WAL)
+        let large_path = dir.path().join("large_500k.sqlite");
+        {
+            let store = bench_store(&large_path);
+            seed_provider_rows(&store, claude.id(), 5_000, 100, true);
+            store.checkpoint_wal().unwrap();
+            for _ in 0..2 {
+                store.prune_unknown_providers(&[claude]).unwrap();
+            }
+            let mut samples = Vec::with_capacity(15);
+            for _ in 0..15 {
+                let start = Instant::now();
+                store.prune_unknown_providers(&[claude]).unwrap();
+                samples.push(start.elapsed().as_micros());
+            }
+            report_timings("large_500k_noop", samples);
+
+            // 3. Large DB with deletion: 500k known Claude + unknown provider rows in all tables + meta
+            let mut del_samples = Vec::with_capacity(11);
+            for iter in 0..13 {
+                seed_provider_rows(&store, stale.id(), 5, 100, true);
+                let start = Instant::now();
+                store.prune_unknown_providers(&[claude]).unwrap();
+                let elapsed = start.elapsed().as_micros();
+                let remaining_stale: i64 = store
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM usage_events WHERE provider = ?1",
+                        params![stale.id()],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(remaining_stale, 0);
+                if iter >= 2 {
+                    del_samples.push(elapsed);
+                }
+            }
+            let remaining_claude: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM usage_events WHERE provider = ?1",
+                    params![claude.id()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(remaining_claude, 500_000);
+            report_timings("large_500k_delete_500_unknown", del_samples);
+        }
+
+        // 4. Sparse DB: 500k events across 5 known providers, sparse tables (some empty, some partial)
+        {
+            let store = bench_store(&dir.path().join("sparse_500k.sqlite"));
+            let known = [claude, codex, cursor, antigravity, claude_work];
+            // Only populate usage_events/scan_files across all 5 providers; leave other tables sparse.
+            for (idx, provider) in known.iter().enumerate() {
+                seed_provider_rows(&store, provider.id(), 1_000, 100, idx == 0);
+            }
+            // Clear a couple of tables completely to simulate sparse startup state.
+            store.conn.execute("DELETE FROM usage_hourly", []).unwrap();
+            store
+                .conn
+                .execute("DELETE FROM usage_project_daily", [])
+                .unwrap();
+            store.checkpoint_wal().unwrap();
+            for _ in 0..2 {
+                store.prune_unknown_providers(&known).unwrap();
+            }
+            let mut samples = Vec::with_capacity(15);
+            for _ in 0..15 {
+                let start = Instant::now();
+                store.prune_unknown_providers(&known).unwrap();
+                samples.push(start.elapsed().as_micros());
+            }
+            report_timings("sparse_500k_5providers_noop", samples);
+        }
     }
 }
