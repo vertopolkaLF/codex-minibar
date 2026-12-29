@@ -988,7 +988,33 @@ impl ProviderStore {
         start: NaiveDate,
         end: NaiveDate,
     ) -> Result<u64> {
-        Ok(self.conn.query_row("SELECT COUNT(DISTINCT session) FROM (SELECT n.name AS session FROM codex_events e JOIN codex_names n ON n.id=e.session WHERE e.account=(SELECT id FROM codex_names WHERE name=?1) AND e.date>=?2 AND e.date<=?3 AND e.covered=0 UNION SELECT session FROM codex_legacy_sessions WHERE account=?1 AND date>=?2 AND date<=?3)",params![account,start.to_string(),end.to_string()], |r| r.get::<_,i64>(0))? as u64)
+        // Group in covering index order, then visit sessions in primary key order.
+        // Unary + keeps the newest-first probe on the primary key. If one stored
+        // date spans more than 24h, use the date index to avoid scanning other days.
+        Ok(self.conn.query_row(
+            "WITH sessions AS (
+                SELECT account, date, session, MIN(ts) AS first_ts, MAX(ts) AS last_ts
+                FROM codex_events
+                WHERE account=(SELECT id FROM codex_names WHERE name=?1) AND date BETWEEN ?2 AND ?3
+                GROUP BY account, date, session
+                ORDER BY session
+            )
+            SELECT COUNT(*) FROM (
+                SELECT n.name FROM sessions s JOIN codex_names n ON n.id=s.session
+                WHERE CASE WHEN s.last_ts-s.first_ts > 24*60*60*1000 THEN EXISTS (
+                    SELECT 1 FROM codex_events e INDEXED BY codex_events_date
+                    WHERE e.account=s.account AND e.date=s.date AND e.session=s.session AND e.covered=0
+                ) ELSE (
+                    SELECT 1 FROM codex_events e
+                    WHERE e.session=s.session AND e.ts BETWEEN s.first_ts AND s.last_ts
+                      AND +e.account=s.account AND e.date=s.date AND e.covered=0
+                    ORDER BY e.ts DESC LIMIT 1
+                ) IS NOT NULL END
+                UNION SELECT session FROM codex_legacy_sessions WHERE account=?1 AND date BETWEEN ?2 AND ?3
+            )",
+            params![account, start.to_string(), end.to_string()],
+            |r| r.get::<_, i64>(0),
+        )? as u64)
     }
 }
 
@@ -1803,6 +1829,53 @@ mod tests {
             .initialize_codex_attribution_at(identity_for("second-account", 2), at(130))
             .unwrap();
         assert_eq!(later.historical_owner, "first-account");
+    }
+
+    #[test]
+    fn account_sessions_for_counts_distinct_live_and_legacy_names_in_range() {
+        let db = store();
+        // Session 4 has uncovered events inside its covered bounds for another account
+        // and another date. Session 6 has two signatures at the same negative timestamp.
+        db.conn
+            .execute_batch(
+                "INSERT INTO codex_names(id,name) VALUES
+                    (1,'a'),(2,'b'),(3,''),(4,'shared'),(5,'mixed'),(6,'rollout-no-id.jsonl'),
+                    (7,'covered');
+                 INSERT INTO codex_legacy_sessions VALUES
+                    ('a','mixed','2026-01-02'),('a','','2026-01-02'),
+                    ('a','legacy','2026-01-02'),('legacy-only','','2026-01-01');
+                 WITH events(session,ts,sig,account,date,covered) AS (VALUES
+                    (4,-20,1,1,'2026-01-01',1),
+                    (4,-10,2,2,'2026-01-01',0),
+                    (4,0,3,1,'2026-01-02',0),
+                    (4,10,4,1,'2026-01-01',1),
+                    (5,-5,5,1,'2026-01-01',0),
+                    (5,5,6,1,'2026-01-01',1),
+                    (3,0,7,1,'2026-01-01',0),
+                    (6,-1,8,1,'2026-01-01',0),
+                    (6,-1,9,1,'2026-01-01',1),
+                    (6,-2,10,1,'2026-01-02',0),
+                    (999,0,11,1,'2026-01-01',0),
+                    (4,0,12,999,'2026-01-01',0),
+                    (7,-9223372036854775808,13,1,'2026-01-02',1),
+                    (7,9223372036854775807,14,1,'2026-01-02',1),
+                    (4,-100000000,15,2,'2026-01-01',1)
+                 )
+                 INSERT INTO codex_events
+                 SELECT session,ts,sig,account,date,99,0,0,0,1,0,0,0,covered FROM events;",
+            )
+            .unwrap();
+        let first = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let second = first.succ_opt().unwrap();
+        let count =
+            |account: &str, start, end| db.account_sessions_for(account, start, end).unwrap();
+        assert_eq!(count("a", first, first), 3);
+        assert_eq!(count("a", second, second), 5);
+        assert_eq!(count("a", first, second), 5);
+        assert_eq!(count("b", first, second), 1);
+        assert_eq!(count("legacy-only", first, second), 1);
+        assert_eq!(count("missing", first, second), 0);
+        assert_eq!(count("a", second, first), 0);
     }
 
     #[test]
