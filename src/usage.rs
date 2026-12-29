@@ -185,7 +185,7 @@ impl RolloutFilter {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct RolloutFilters {
     active: RolloutFilter,
     archived: RolloutFilter,
@@ -205,29 +205,63 @@ impl RolloutFilters {
                 )
             })
             .collect();
+        Self::load_with_plans(provider, root, &homes, |ids| {
+            store::with_store(|store| {
+                ids.iter()
+                    .map(|id| Ok((*id, store.load_limits(*id)?.and_then(|l| l.plan_type))))
+                    .collect()
+            })
+        })
+    }
+
+    fn load_with_plans<F>(
+        provider: ProviderId,
+        root: &Path,
+        homes: &[(ProviderId, PathBuf)],
+        load_plans: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(&BTreeSet<ProviderId>) -> Result<BTreeMap<ProviderId, Option<String>>>,
+    {
         if homes.len() < 2 {
             return Ok(Self::default());
         }
-        let plans = store::with_store(|store| {
+        let matching_peers = |dir: &str| {
+            let Ok(target) = root.join(dir).canonicalize() else {
+                return Vec::new();
+            };
             homes
                 .iter()
-                .map(|(id, _)| Ok((*id, store.load_limits(*id)?.and_then(|l| l.plan_type))))
-                .collect::<Result<BTreeMap<_, _>>>()
-        })?;
-        let filter = |dir: &str| {
-            let Ok(target) = root.join(dir).canonicalize() else {
-                return RolloutFilter::All;
-            };
-            let peers = homes
-                .iter()
                 .filter(|(_, home)| home.join(dir).canonicalize().as_ref().ok() == Some(&target))
-                .map(|(id, _)| (*id, plans[id].clone()))
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>()
+        };
+        let active_peers = matching_peers("sessions");
+        let archived_peers = matching_peers("archived_sessions");
+        let mut needed = BTreeSet::new();
+        if active_peers.len() >= 2 {
+            needed.extend(active_peers.iter().copied());
+        }
+        if archived_peers.len() >= 2 {
+            needed.extend(archived_peers.iter().copied());
+        }
+        if needed.is_empty() {
+            return Ok(Self::default());
+        }
+        let plans = load_plans(&needed)?;
+        let filter = |peers: &[ProviderId]| {
+            if peers.len() < 2 {
+                return RolloutFilter::All;
+            }
+            let with_plans = peers
+                .iter()
+                .map(|id| (*id, plans.get(id).cloned().flatten()))
                 .collect::<Vec<_>>();
-            RolloutFilter::partition(provider, &peers)
+            RolloutFilter::partition(provider, &with_plans)
         };
         Ok(Self {
-            active: filter("sessions"),
-            archived: filter("archived_sessions"),
+            active: filter(&active_peers),
+            archived: filter(&archived_peers),
         })
     }
 
@@ -1761,6 +1795,359 @@ mod tests {
                 RolloutFilter::All
             );
         }
+    }
+
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_err() {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "mklink /J failed");
+            }
+        }
+    }
+
+    #[test]
+    fn rollout_filters_skips_store_when_no_directory_is_shared() {
+        let root = tempfile::tempdir().unwrap();
+        let main = ProviderId::primary(ProviderKind::Codex);
+        let second = ProviderId::new(ProviderKind::Codex, "codex-two");
+        let third = ProviderId::new(ProviderKind::Codex, "codex-three");
+
+        let home_a = root.path().join("home-a");
+        let home_b = root.path().join("home-b");
+        let home_c = root.path().join("home-c");
+        for home in [&home_a, &home_b, &home_c] {
+            fs::create_dir_all(home.join("sessions")).unwrap();
+            fs::create_dir_all(home.join("archived_sessions")).unwrap();
+        }
+
+        // Single home returns All without querying plans.
+        let mut calls = 0usize;
+        let single =
+            RolloutFilters::load_with_plans(main, &home_a, &[(main, home_a.clone())], |_| {
+                calls += 1;
+                Ok(BTreeMap::new())
+            })
+            .unwrap();
+        assert_eq!(calls, 0);
+        assert_eq!(single, RolloutFilters::default());
+
+        // Multiple distinct homes return All without querying plans.
+        let homes = vec![
+            (main, home_a.clone()),
+            (second, home_b.clone()),
+            (third, home_c.clone()),
+        ];
+        for (id, home) in &homes {
+            let filters = RolloutFilters::load_with_plans(*id, home, &homes, |_| {
+                calls += 1;
+                Ok(BTreeMap::new())
+            })
+            .unwrap();
+            assert_eq!(filters, RolloutFilters::default());
+        }
+        assert_eq!(calls, 0);
+
+        // Even when two homes share a parent path, absent session dirs skip the store.
+        let empty = root.path().join("empty-home");
+        fs::create_dir_all(&empty).unwrap();
+        let filters = RolloutFilters::load_with_plans(
+            main,
+            &empty,
+            &[(main, empty.clone()), (second, empty.clone())],
+            |_| {
+                calls += 1;
+                Ok(BTreeMap::new())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 0);
+        assert_eq!(filters, RolloutFilters::default());
+    }
+
+    #[test]
+    fn rollout_filters_loads_only_peers_sharing_selected_roots_in_one_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let main = ProviderId::primary(ProviderKind::Codex);
+        let active_peer = ProviderId::new(ProviderKind::Codex, "codex-active");
+        let archived_peer = ProviderId::new(ProviderKind::Codex, "codex-archived");
+        let unrelated = ProviderId::new(ProviderKind::Codex, "codex-unrelated");
+
+        let home_main = root.path().join("main");
+        let home_active = root.path().join("active-peer");
+        let home_archived = root.path().join("archived-peer");
+        let home_unrelated = root.path().join("unrelated");
+        fs::create_dir_all(home_main.join("sessions")).unwrap();
+        fs::create_dir_all(home_main.join("archived_sessions")).unwrap();
+        fs::create_dir_all(&home_active).unwrap();
+        fs::create_dir_all(&home_archived).unwrap();
+        fs::create_dir_all(home_unrelated.join("sessions")).unwrap();
+        fs::create_dir_all(home_unrelated.join("archived_sessions")).unwrap();
+
+        // active_peer links sessions -> main/sessions, has no archived_sessions dir.
+        link_dir(&home_main.join("sessions"), &home_active.join("sessions"));
+        // archived_peer has its own sessions dir, links archived_sessions -> main/archived_sessions.
+        fs::create_dir_all(home_archived.join("sessions")).unwrap();
+        link_dir(
+            &home_main.join("archived_sessions"),
+            &home_archived.join("archived_sessions"),
+        );
+
+        let homes = vec![
+            (main, home_main.clone()),
+            (active_peer, home_active.clone()),
+            (archived_peer, home_archived.clone()),
+            (unrelated, home_unrelated.clone()),
+        ];
+        let all_plans = BTreeMap::from([
+            (main, Some("Pro".to_owned())),
+            (active_peer, Some("Plus".to_owned())),
+            (archived_peer, Some("Team".to_owned())),
+        ]);
+
+        // Main shares active with active_peer and archived with archived_peer:
+        // one snapshot loads exactly those 3 ids and skips unrelated.
+        let mut snapshots = Vec::new();
+        let filters = RolloutFilters::load_with_plans(main, &home_main, &homes, |ids| {
+            snapshots.push(ids.clone());
+            Ok(ids
+                .iter()
+                .map(|id| (*id, all_plans.get(id).cloned().flatten()))
+                .collect())
+        })
+        .unwrap();
+        assert_eq!(
+            snapshots,
+            vec![BTreeSet::from([main, active_peer, archived_peer])]
+        );
+        assert_eq!(
+            filters.active,
+            RolloutFilter::Except(BTreeSet::from(["plus".to_owned()]))
+        );
+        assert_eq!(
+            filters.archived,
+            RolloutFilter::Except(BTreeSet::from(["team".to_owned()]))
+        );
+
+        // active_peer only shares sessions (archived_sessions is absent):
+        // one snapshot loads only {main, active_peer}.
+        snapshots.clear();
+        let filters = RolloutFilters::load_with_plans(active_peer, &home_active, &homes, |ids| {
+            snapshots.push(ids.clone());
+            Ok(ids
+                .iter()
+                .map(|id| (*id, all_plans.get(id).cloned().flatten()))
+                .collect())
+        })
+        .unwrap();
+        assert_eq!(snapshots, vec![BTreeSet::from([main, active_peer])]);
+        assert_eq!(filters.active, RolloutFilter::Only("plus".to_owned()));
+        assert_eq!(filters.archived, RolloutFilter::All);
+
+        // archived_peer only shares archived_sessions (its sessions dir is unshared):
+        // one snapshot loads only {main, archived_peer}.
+        snapshots.clear();
+        let filters =
+            RolloutFilters::load_with_plans(archived_peer, &home_archived, &homes, |ids| {
+                snapshots.push(ids.clone());
+                Ok(ids
+                    .iter()
+                    .map(|id| (*id, all_plans.get(id).cloned().flatten()))
+                    .collect())
+            })
+            .unwrap();
+        assert_eq!(snapshots, vec![BTreeSet::from([main, archived_peer])]);
+        assert_eq!(filters.active, RolloutFilter::All);
+        assert_eq!(filters.archived, RolloutFilter::Only("team".to_owned()));
+
+        // unrelated shares nothing: store is never touched.
+        snapshots.clear();
+        let filters = RolloutFilters::load_with_plans(unrelated, &home_unrelated, &homes, |ids| {
+            snapshots.push(ids.clone());
+            Ok(BTreeMap::new())
+        })
+        .unwrap();
+        assert!(snapshots.is_empty());
+        assert_eq!(filters, RolloutFilters::default());
+    }
+
+    #[test]
+    fn rollout_filters_preserves_owner_missing_duplicate_and_non_member_semantics() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("shared");
+        fs::create_dir_all(shared.join("sessions")).unwrap();
+
+        let main = ProviderId::primary(ProviderKind::Codex);
+        let alpha = ProviderId::new(ProviderKind::Codex, "a-second");
+        let zeta = ProviderId::new(ProviderKind::Codex, "z-second");
+        let outsider = ProviderId::new(ProviderKind::Codex, "outsider");
+
+        // Primary beats lexicographically smaller secondary id ("a-second" < "codex").
+        let homes = vec![(alpha, shared.clone()), (main, shared.clone())];
+        let plans = BTreeMap::from([
+            (main, Some("Pro".to_owned())),
+            (alpha, Some("Plus".to_owned())),
+        ]);
+        let main_filters =
+            RolloutFilters::load_with_plans(main, &shared, &homes, |_| Ok(plans.clone())).unwrap();
+        let alpha_filters =
+            RolloutFilters::load_with_plans(alpha, &shared, &homes, |_| Ok(plans.clone())).unwrap();
+        assert_eq!(
+            main_filters.active,
+            RolloutFilter::Except(BTreeSet::from(["plus".to_owned()]))
+        );
+        assert_eq!(alpha_filters.active, RolloutFilter::Only("plus".to_owned()));
+
+        // Without primary, lexicographically smallest id owns ambiguous records.
+        let secondary_homes = vec![(zeta, shared.clone()), (alpha, shared.clone())];
+        let sec_plans = BTreeMap::from([
+            (zeta, Some("Pro".to_owned())),
+            (alpha, Some("Plus".to_owned())),
+        ]);
+        let alpha_owner = RolloutFilters::load_with_plans(alpha, &shared, &secondary_homes, |_| {
+            Ok(sec_plans.clone())
+        })
+        .unwrap();
+        let zeta_peer = RolloutFilters::load_with_plans(zeta, &shared, &secondary_homes, |_| {
+            Ok(sec_plans.clone())
+        })
+        .unwrap();
+        assert_eq!(
+            alpha_owner.active,
+            RolloutFilter::Except(BTreeSet::from(["pro".to_owned()]))
+        );
+        assert_eq!(zeta_peer.active, RolloutFilter::Only("pro".to_owned()));
+
+        // Missing or blank plan keeps everything on owner and None on secondary.
+        for missing in [None, Some("   ".to_owned())] {
+            let partial = BTreeMap::from([(main, Some("plus".to_owned())), (alpha, missing)]);
+            assert_eq!(
+                RolloutFilters::load_with_plans(main, &shared, &homes, |_| Ok(partial.clone()))
+                    .unwrap()
+                    .active,
+                RolloutFilter::All
+            );
+            assert_eq!(
+                RolloutFilters::load_with_plans(alpha, &shared, &homes, |_| Ok(partial.clone()))
+                    .unwrap()
+                    .active,
+                RolloutFilter::None
+            );
+        }
+
+        // Duplicated plans stay on owner while a third unique plan still partitions out.
+        let three_homes = vec![
+            (alpha, shared.clone()),
+            (main, shared.clone()),
+            (zeta, shared.clone()),
+        ];
+        let dup_plans = BTreeMap::from([
+            (main, Some("plus".to_owned())),
+            (alpha, Some(" Plus ".to_owned())),
+            (zeta, Some("Team".to_owned())),
+        ]);
+        assert_eq!(
+            RolloutFilters::load_with_plans(main, &shared, &three_homes, |_| Ok(dup_plans.clone()))
+                .unwrap()
+                .active,
+            RolloutFilter::Except(BTreeSet::from(["team".to_owned()]))
+        );
+        assert_eq!(
+            RolloutFilters::load_with_plans(alpha, &shared, &three_homes, |_| {
+                Ok(dup_plans.clone())
+            })
+            .unwrap()
+            .active,
+            RolloutFilter::None
+        );
+        assert_eq!(
+            RolloutFilters::load_with_plans(zeta, &shared, &three_homes, |_| Ok(dup_plans.clone()))
+                .unwrap()
+                .active,
+            RolloutFilter::Only("team".to_owned())
+        );
+
+        // Provider not in shared peers receives None.
+        assert_eq!(
+            RolloutFilters::load_with_plans(outsider, &shared, &homes, |_| Ok(plans.clone()))
+                .unwrap()
+                .active,
+            RolloutFilter::None
+        );
+
+        // Duplicate entries for the same ProviderId deduplicate the store lookup
+        // while keeping the peer slice multiplicity intact.
+        let dup_id_homes = vec![(main, shared.clone()), (main, shared.clone())];
+        let mut seen = BTreeSet::new();
+        let dup_main = RolloutFilters::load_with_plans(main, &shared, &dup_id_homes, |ids| {
+            seen = ids.clone();
+            Ok(BTreeMap::from([(main, Some("plus".to_owned()))]))
+        })
+        .unwrap();
+        assert_eq!(seen, BTreeSet::from([main]));
+        assert_eq!(dup_main.active, RolloutFilter::All);
+        assert_eq!(
+            RolloutFilters::load_with_plans(outsider, &shared, &dup_id_homes, |_| {
+                Ok(BTreeMap::from([(main, Some("plus".to_owned()))]))
+            })
+            .unwrap()
+            .active,
+            RolloutFilter::None
+        );
+    }
+
+    #[test]
+    fn rollout_filters_propagates_related_errors_and_skips_unrelated_malformed_plans() {
+        let root = tempfile::tempdir().unwrap();
+        let main = ProviderId::primary(ProviderKind::Codex);
+        let shared_peer = ProviderId::new(ProviderKind::Codex, "codex-shared");
+        let broken_unrelated = ProviderId::new(ProviderKind::Codex, "codex-broken");
+
+        let shared_home = root.path().join("shared");
+        let broken_home = root.path().join("broken");
+        fs::create_dir_all(shared_home.join("sessions")).unwrap();
+        fs::create_dir_all(broken_home.join("sessions")).unwrap();
+
+        let homes = vec![
+            (main, shared_home.clone()),
+            (shared_peer, shared_home.clone()),
+            (broken_unrelated, broken_home.clone()),
+        ];
+
+        // A DB/parse error on a related peer sharing the root is propagated.
+        let err = RolloutFilters::load_with_plans(main, &shared_home, &homes, |ids| {
+            if ids.contains(&shared_peer) {
+                anyhow::bail!("parse persisted rate limits for {shared_peer:?}");
+            }
+            Ok(BTreeMap::new())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("parse persisted rate limits"));
+
+        // A malformed limits payload on an unrelated instance is never read and
+        // does not break scanning homes that do not share directories with it.
+        let ok = RolloutFilters::load_with_plans(main, &shared_home, &homes, |ids| {
+            assert!(!ids.contains(&broken_unrelated));
+            Ok(BTreeMap::from([
+                (main, Some("pro".to_owned())),
+                (shared_peer, Some("plus".to_owned())),
+            ]))
+        })
+        .unwrap();
+        assert_eq!(
+            ok.active,
+            RolloutFilter::Except(BTreeSet::from(["plus".to_owned()]))
+        );
     }
 
     #[test]
