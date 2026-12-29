@@ -1441,9 +1441,10 @@ impl Host {
         };
         let scale = geometry.scale;
         let stamp = Utc::now();
-        let Ok((width_dip, height_dip)) = renderer.card_size(&slot.view, scale, stamp) else {
+        let Ok(layout) = renderer.layout_card(&slot.view, scale, stamp) else {
             return;
         };
+        let (width_dip, height_dip) = layout.size();
         let width = (width_dip * scale).ceil() as i32;
         let height = (height_dip * scale).ceil() as i32;
         let mut strip = std::mem::MaybeUninit::<RECT>::zeroed();
@@ -1481,7 +1482,6 @@ impl Host {
                 }
             }
         };
-        let view = slot.view.clone();
         let appearance = self.appearance;
         let Some(card) = self.card.as_mut() else {
             return;
@@ -1496,19 +1496,14 @@ impl Host {
         let Some(surface) = card.surface.as_ref() else {
             return;
         };
-        let Some(renderer) = self.renderer.as_mut() else {
-            return;
-        };
         if renderer
             .paint_card(
                 surface.dc,
                 (width, height),
-                scale,
                 appearance,
-                &view,
+                layout,
                 opacity,
                 rise,
-                stamp,
             )
             .is_err()
         {

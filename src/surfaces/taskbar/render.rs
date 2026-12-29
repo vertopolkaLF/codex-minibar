@@ -1908,6 +1908,24 @@ const CARD_WIDTH: f32 = 272.0;
 const CARD_PAD: f32 = 14.0;
 const CARD_RADIUS: f32 = 8.0;
 
+/// Laid-out hover card shared between measurement and painting within one frame.
+pub(crate) struct CardLayout {
+    scale: f32,
+    height: f32,
+    prims: Vec<Prim>,
+    progress: Vec<Option<f32>>,
+}
+
+impl CardLayout {
+    /// Size of the hover card window in DIPs, shadow margin included.
+    pub(crate) fn size(&self) -> (f32, f32) {
+        (
+            CARD_WIDTH + CARD_MARGIN * 2.0,
+            self.height + CARD_MARGIN * 2.0,
+        )
+    }
+}
+
 impl Renderer {
     /// The right-aligned quota and the detail lines below its bar.
     fn card_row_text(
@@ -1959,8 +1977,9 @@ impl Renderer {
         &mut self,
         view: &WidgetView,
         now: DateTime<Utc>,
-    ) -> windows::core::Result<(f32, Vec<Prim>)> {
+    ) -> windows::core::Result<(f32, Vec<Prim>, Vec<Option<f32>>)> {
         let mut prims = Vec::new();
+        let mut progress = Vec::new();
         let inner = CARD_WIDTH - CARD_PAD * 2.0;
         let mut y = CARD_PAD;
         let mut bar = 0;
@@ -2061,6 +2080,7 @@ impl Renderer {
                         color: row.segments.get(i).map_or(row.color, |s| s.1),
                         pace: row.pace_marker(),
                     });
+                    progress.push(row.segments.get(i).map_or(row.progress, |s| Some(s.0)));
                     bar += 1;
                 }
                 y += BAR_THICKNESS + 6.0;
@@ -2111,47 +2131,45 @@ impl Renderer {
             }
         }
         y += CARD_PAD;
-        Ok((y, prims))
+        Ok((y, prims, progress))
     }
 
-    /// Size of the hover card window in DIPs, shadow margin included.
-    pub(crate) fn card_size(
+    /// Lays out the hover card once so measurement and painting share the same
+    /// geometry and text layouts within one frame.
+    pub(crate) fn layout_card(
         &mut self,
         view: &WidgetView,
         scale: f32,
         now: DateTime<Utc>,
-    ) -> windows::core::Result<(f32, f32)> {
+    ) -> windows::core::Result<CardLayout> {
         self.set_dpi(scale)?;
-        let (height, _) = self.card_content(view, now)?;
-        Ok((CARD_WIDTH + CARD_MARGIN * 2.0, height + CARD_MARGIN * 2.0))
+        let (height, prims, progress) = self.card_content(view, now)?;
+        Ok(CardLayout {
+            scale,
+            height,
+            prims,
+            progress,
+        })
     }
 
-    /// Paints the hover card: a Fluent flyout surface with a soft shadow.
+    /// Paints a laid-out hover card: a Fluent flyout surface with a soft shadow.
     /// `rise` lifts the card for its entrance, in DIPs.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_card(
         &mut self,
         hdc: *mut core::ffi::c_void,
         size: (i32, i32),
-        scale: f32,
         appearance: Appearance,
-        view: &WidgetView,
+        layout: CardLayout,
         opacity: f32,
         rise: f32,
-        now: DateTime<Utc>,
     ) -> windows::core::Result<()> {
+        let CardLayout {
+            scale,
+            height,
+            prims,
+            progress,
+        } = layout;
         self.set_dpi(scale)?;
-        let (height, prims) = self.card_content(view, now)?;
-        let progress = view
-            .card
-            .iter()
-            .flat_map(|section| &section.rows)
-            .flat_map(|row| {
-                std::iter::once(row.progress)
-                    .take(usize::from(row.segments.is_empty()))
-                    .chain(row.segments.iter().map(|s| Some(s.0)))
-            })
-            .collect::<Vec<_>>();
         let bounds = RECT {
             left: 0,
             top: 0,
@@ -2489,6 +2507,222 @@ mod tests {
                                 .any(|prim| matches!(prim, Prim::Icon { .. }))
                         );
                         view.icon = Some(view.rows[0].icon.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn card_layout_reused_for_measure_and_paint_matches_separate_passes() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
+        };
+
+        struct TestDib {
+            dc: windows_sys::Win32::Graphics::Gdi::HDC,
+            bitmap: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+            previous: windows_sys::Win32::Graphics::Gdi::HGDIOBJ,
+            bits: *const u8,
+            len: usize,
+        }
+
+        impl TestDib {
+            fn new(width: i32, height: i32) -> Self {
+                unsafe {
+                    let dc = CreateCompatibleDC(std::ptr::null_mut());
+                    assert!(!dc.is_null());
+                    let mut info: BITMAPINFO = std::mem::zeroed();
+                    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+                    info.bmiHeader.biWidth = width;
+                    info.bmiHeader.biHeight = -height;
+                    info.bmiHeader.biPlanes = 1;
+                    info.bmiHeader.biBitCount = 32;
+                    info.bmiHeader.biCompression = BI_RGB;
+                    let mut bits = std::ptr::null_mut();
+                    let bitmap = CreateDIBSection(
+                        dc,
+                        &info,
+                        DIB_RGB_COLORS,
+                        &mut bits,
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                    assert!(!bitmap.is_null() && !bits.is_null());
+                    let previous = SelectObject(dc, bitmap);
+                    Self {
+                        dc,
+                        bitmap,
+                        previous,
+                        bits: bits as *const u8,
+                        len: (width * height * 4) as usize,
+                    }
+                }
+            }
+
+            fn bytes(&self) -> &[u8] {
+                unsafe { std::slice::from_raw_parts(self.bits, self.len) }
+            }
+        }
+
+        impl Drop for TestDib {
+            fn drop(&mut self) {
+                unsafe {
+                    SelectObject(self.dc, self.previous);
+                    DeleteObject(self.bitmap);
+                    DeleteDC(self.dc);
+                }
+            }
+        }
+
+        let now = DateTime::from_timestamp(1_767_000_000, 0).unwrap();
+        let codex = ProviderId::primary(ProviderKind::Codex);
+        let claude = ProviderId::primary(ProviderKind::Claude);
+        let limits = ProviderLimits::from_entries([
+            (
+                codex,
+                crate::quota::limits::RateLimits {
+                    primary: crate::quota::limits::LimitWindow {
+                        used_percent: Some(42),
+                        resets_at: Some(now + chrono::Duration::minutes(135)),
+                        duration_minutes: Some(300),
+                    },
+                    secondary: crate::quota::limits::LimitWindow {
+                        used_percent: Some(68),
+                        resets_at: Some(now + chrono::Duration::days(3)),
+                        duration_minutes: Some(10_080),
+                    },
+                    plan_type: Some("pro".into()),
+                    ..crate::quota::limits::RateLimits::default()
+                },
+            ),
+            (
+                claude,
+                crate::quota::limits::RateLimits {
+                    primary: crate::quota::limits::LimitWindow {
+                        used_percent: Some(77),
+                        resets_at: Some(now + chrono::Duration::minutes(50)),
+                        duration_minutes: Some(300),
+                    },
+                    secondary: crate::quota::limits::LimitWindow {
+                        used_percent: Some(31),
+                        resets_at: Some(now + chrono::Duration::days(4)),
+                        duration_minutes: Some(10_080),
+                    },
+                    plan_type: Some("max".into()),
+                    ..crate::quota::limits::RateLimits::default()
+                },
+            ),
+        ]);
+
+        let small_widget = TaskbarWidget::for_provider(codex);
+        let mut large_widget = TaskbarWidget::for_provider(codex);
+        large_widget.indicators.truncate(1);
+        large_widget
+            .indicators
+            .push(TaskbarWidget::for_provider(claude).indicators.remove(0));
+
+        let mut renderer = Renderer::new().unwrap();
+        for light in [false, true] {
+            let appearance = Appearance {
+                light,
+                colored_icons: true,
+                accent: [0, 120, 212],
+            };
+            let small = resolve(&small_widget, &limits, appearance);
+            let mut large = resolve(&large_widget, &limits, appearance);
+            // Exercise segmented bars, wrapped details, pace notes, and error text.
+            if let Some(section) = large.card.first_mut() {
+                section.key_masked = Some("sk-...9a0b".into());
+                section.details.push((
+                    "Long wrapped detail label".into(),
+                    "123.4M tokens / $42.50 today".into(),
+                ));
+                if let Some(row) = section.rows.first_mut() {
+                    row.segments = vec![(0.35, [0, 120, 212]), (0.82, [216, 59, 1])];
+                    row.pace = Some(crate::quota::limits::PaceTip {
+                        percent: 55.0,
+                        delta_percent: 13.0,
+                    });
+                    row.notes = vec!["13% in deficit".into()];
+                }
+            }
+            if let Some(section) = large.card.last_mut() {
+                section.error = Some("Sample error line for wrapped layout coverage".into());
+            }
+
+            for (name, view) in [("small", &small), ("large", &large)] {
+                assert!(!view.card.is_empty());
+                for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+                    for (opacity, rise) in [(0.72_f32, 2.24_f32), (1.0, 0.0)] {
+                        // Separate measure pass followed by a fresh paint pass.
+                        renderer.set_dpi(scale).unwrap();
+                        let (separate_height, _, _) = renderer.card_content(view, now).unwrap();
+                        let separate_size = (
+                            CARD_WIDTH + CARD_MARGIN * 2.0,
+                            separate_height + CARD_MARGIN * 2.0,
+                        );
+                        let (height, prims, _) = renderer.card_content(view, now).unwrap();
+                        let separate_progress = view
+                            .card
+                            .iter()
+                            .flat_map(|section| &section.rows)
+                            .flat_map(|row| {
+                                std::iter::once(row.progress)
+                                    .take(usize::from(row.segments.is_empty()))
+                                    .chain(row.segments.iter().map(|s| Some(s.0)))
+                            })
+                            .collect::<Vec<_>>();
+                        let separate_layout = CardLayout {
+                            scale,
+                            height,
+                            prims,
+                            progress: separate_progress,
+                        };
+
+                        // Single-pass layout shared between measure and paint.
+                        let shared_layout = renderer.layout_card(view, scale, now).unwrap();
+                        assert_eq!(
+                            shared_layout.size(),
+                            separate_size,
+                            "{name} light={light} scale={scale}"
+                        );
+                        let px_w = (separate_size.0 * scale).ceil() as i32;
+                        let px_h = (separate_size.1 * scale).ceil() as i32;
+                        let separate_dib = TestDib::new(px_w, px_h);
+                        let shared_dib = TestDib::new(px_w, px_h);
+
+                        renderer
+                            .paint_card(
+                                separate_dib.dc,
+                                (px_w, px_h),
+                                appearance,
+                                separate_layout,
+                                opacity,
+                                rise,
+                            )
+                            .unwrap();
+                        renderer
+                            .paint_card(
+                                shared_dib.dc,
+                                (px_w, px_h),
+                                appearance,
+                                shared_layout,
+                                opacity,
+                                rise,
+                            )
+                            .unwrap();
+
+                        assert!(
+                            shared_dib.bytes().iter().any(|&b| b != 0),
+                            "rendered DIB should not be blank"
+                        );
+                        assert_eq!(
+                            shared_dib.bytes(),
+                            separate_dib.bytes(),
+                            "pixel mismatch for {name} light={light} scale={scale} opacity={opacity} rise={rise}"
+                        );
                     }
                 }
             }
