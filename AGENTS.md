@@ -4,7 +4,9 @@ Always run `cargo check` after changes related to the app to ensure the code is 
 
 Always run `cargo fmt` after changing Rust code, including tests, and before every commit. CI rejects unformatted code (`cargo fmt --package codex-minibar --check`).
 
-Never launch the app on LF-PC (check `hostname`). Linux has no restrictions: it's a dev box, so launching and driving the app there is fine.
+Prioritize Windows performance on LF-PC (check `hostname`). You may launch Codex Minibar there for performance measurements. Use an isolated test instance and profile, keep the user's running app and data intact, and avoid visible windows, focus changes, and input automation on the user's desktop. Measure Windows improvements on Windows. Linux is a dev box where launching and driving the app is fine.
+
+On LF-PC, the first Windows popup must display its content within 150 ms of the open request. When evaluating startup or popup optimizations, measure the first opening separately from repeat openings across fresh launches. Report any runs over 150 ms. Memory savings do not justify exceeding this limit.
 
 ## Worktree builds
 
@@ -38,7 +40,7 @@ as routine cleanup, and never delete it when removing a worktree.
 The shared EXE belongs to the last build, not necessarily the main checkout's
 branch. Do not infer its source worktree from its path. If a branch-specific
 artifact or truly parallel build is required, explicitly use a separate
-`CARGO_TARGET_DIR`. Never launch the app for verification on LF-PC. The wrapper does not
+`CARGO_TARGET_DIR`. Follow the launch rules above for performance measurements. The wrapper does not
 support `run` or `clean`. Release packaging continues to use `build.ps1`.
 
 All settings must take effect immediately in the running application. The user must never need to relaunch the app for a setting change to be applied. Keep every open UI surface and affected background component synchronized with the updated settings.
