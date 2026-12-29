@@ -885,6 +885,19 @@ fn collect_session_files(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     collect_session_files_in(root, files, &mut BTreeSet::new())
 }
 
+#[derive(Clone, Copy)]
+enum SessionEntryKind {
+    Dir,
+    JsonlFile,
+    FollowMetadata,
+}
+
+fn is_jsonl_file_name(file_name: &std::ffi::OsStr) -> bool {
+    Path::new(file_name)
+        .extension()
+        .is_some_and(|extension| extension == "jsonl")
+}
+
 fn collect_session_files_in(
     root: &Path,
     files: &mut Vec<PathBuf>,
@@ -901,18 +914,42 @@ fn collect_session_files_in(
     };
     // Stable ordering keeps the chosen path deterministic when several
     // directory symlinks point to the same logs.
-    let mut entries = entries.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|entry| entry.path());
+    let mut pending = Vec::new();
     for entry in entries {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_session_files_in(&path, files, visited)?;
-        } else if path
-            .extension()
-            .is_some_and(|extension| extension == "jsonl")
-            && path.is_file()
-        {
-            files.push(path);
+        let entry = entry?;
+        let file_name = entry.file_name();
+        match entry.file_type() {
+            Ok(file_type) if file_type.is_dir() => {
+                pending.push((file_name, SessionEntryKind::Dir));
+            }
+            Ok(file_type) if file_type.is_file() => {
+                if is_jsonl_file_name(&file_name) {
+                    pending.push((file_name, SessionEntryKind::JsonlFile));
+                }
+            }
+            // Symlinks, Windows junctions/reparse points, special files, and
+            // filesystems without d_type fall back to target metadata.
+            Ok(_) | Err(_) => {
+                pending.push((file_name, SessionEntryKind::FollowMetadata));
+            }
+        }
+    }
+    pending.sort_by(|a, b| a.0.cmp(&b.0));
+    for (file_name, kind) in pending {
+        let path = root.join(&file_name);
+        match kind {
+            SessionEntryKind::Dir => collect_session_files_in(&path, files, visited)?,
+            SessionEntryKind::JsonlFile => files.push(path),
+            SessionEntryKind::FollowMetadata => {
+                let Ok(metadata) = fs::metadata(&path) else {
+                    continue;
+                };
+                if metadata.is_dir() {
+                    collect_session_files_in(&path, files, visited)?;
+                } else if metadata.is_file() && is_jsonl_file_name(&file_name) {
+                    files.push(path);
+                }
+            }
         }
     }
     Ok(())
@@ -1855,6 +1892,93 @@ mod tests {
         eprintln!("hourly: one appended event refresh={appended:?}");
     }
 
+    fn collect_session_files_legacy(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+        collect_session_files_legacy_in(root, files, &mut BTreeSet::new())
+    }
+
+    fn collect_session_files_legacy_in(
+        root: &Path,
+        files: &mut Vec<PathBuf>,
+        visited: &mut BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        let Ok(identity) = root.canonicalize() else {
+            return Ok(());
+        };
+        if !visited.insert(identity) {
+            return Ok(());
+        }
+        let Ok(entries) = fs::read_dir(root) else {
+            return Ok(());
+        };
+        let mut entries = entries.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| entry.path());
+        for entry in entries {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_session_files_legacy_in(&path, files, visited)?;
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+                && path.is_file()
+            {
+                files.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn session_scan_matches_legacy_order_and_filtering() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+
+        // Missing path and a file passed as root both yield no files without error.
+        let mut missing_files = Vec::new();
+        collect_session_files(&base.join("does-not-exist"), &mut missing_files).unwrap();
+        assert!(missing_files.is_empty());
+
+        let single_file = base.join("top.jsonl");
+        fs::write(&single_file, "fixture").unwrap();
+        let mut file_as_root = Vec::new();
+        collect_session_files(&single_file, &mut file_as_root).unwrap();
+        assert!(file_as_root.is_empty());
+
+        fs::create_dir_all(base.join("a/sub")).unwrap();
+        fs::create_dir_all(base.join("dir.jsonl")).unwrap();
+        fs::create_dir_all(base.join("z")).unwrap();
+        fs::write(base.join(".jsonl"), "hidden without stem").unwrap();
+        fs::write(base.join("a/10.jsonl"), "fixture").unwrap();
+        fs::write(base.join("a/2.jsonl"), "fixture").unwrap();
+        fs::write(base.join("a/ignore.json"), "fixture").unwrap();
+        fs::write(base.join("a/ignore.JSONL"), "fixture").unwrap();
+        fs::write(base.join("a/ignore.jsonl.bak"), "fixture").unwrap();
+        fs::write(base.join("a/sub/nested.2026.jsonl"), "fixture").unwrap();
+        fs::write(base.join("dir.jsonl/inside.jsonl"), "fixture").unwrap();
+        fs::write(base.join("z/notes.txt"), "fixture").unwrap();
+        fs::write(base.join("z/сессия.jsonl"), "fixture").unwrap();
+
+        let mut legacy = Vec::new();
+        collect_session_files_legacy(base, &mut legacy).unwrap();
+        let mut first = Vec::new();
+        collect_session_files(base, &mut first).unwrap();
+        let mut second = Vec::new();
+        collect_session_files(base, &mut second).unwrap();
+
+        assert_eq!(first, legacy);
+        assert_eq!(second, legacy);
+        assert_eq!(
+            first,
+            vec![
+                base.join("a/10.jsonl"),
+                base.join("a/2.jsonl"),
+                base.join("a/sub/nested.2026.jsonl"),
+                base.join("dir.jsonl/inside.jsonl"),
+                base.join("top.jsonl"),
+                base.join("z/сессия.jsonl"),
+            ]
+        );
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn session_scan_only_collects_regular_logs_including_linked_files() {
@@ -1876,6 +2000,9 @@ mod tests {
         let _socket = UnixListener::bind(root.path().join("socket.jsonl")).unwrap();
         let mut files = Vec::new();
         collect_session_files(root.path(), &mut files).unwrap();
+        let mut legacy = Vec::new();
+        collect_session_files_legacy(root.path(), &mut legacy).unwrap();
+        assert_eq!(files, legacy);
         assert_eq!(files, vec![linked, file]);
     }
 
@@ -1894,7 +2021,195 @@ mod tests {
         symlink(&logs, external.join("cycle")).unwrap();
         let mut files = Vec::new();
         collect_session_files(&logs, &mut files).unwrap();
+        let mut legacy = Vec::new();
+        collect_session_files_legacy(&logs, &mut legacy).unwrap();
+        assert_eq!(files, legacy);
         assert_eq!(files, vec![logs.join("a-link/session.jsonl")]);
+    }
+
+    #[cfg(windows)]
+    fn create_windows_junction(link: &Path, target: &Path) {
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("invoke cmd mklink /J");
+        assert!(
+            output.status.success(),
+            "mklink /J failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn session_scan_windows_follows_junctions_symlinks_and_stops_cycles() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("logs");
+        let external = root.path().join("external");
+        let external_extra = root.path().join("external_extra");
+        let doomed = root.path().join("doomed");
+        fs::create_dir_all(logs.join("dir.jsonl")).unwrap();
+        fs::create_dir(&external).unwrap();
+        fs::create_dir(&external_extra).unwrap();
+        fs::create_dir(&doomed).unwrap();
+
+        let regular = logs.join("regular.jsonl");
+        let note = logs.join("note.txt");
+        let real_subdir = logs.join("z-real");
+        fs::create_dir(&real_subdir).unwrap();
+        fs::write(&regular, "fixture").unwrap();
+        fs::write(&note, "fixture").unwrap();
+        fs::write(logs.join("dir.jsonl/inside.jsonl"), "fixture").unwrap();
+        fs::write(real_subdir.join("real.jsonl"), "fixture").unwrap();
+        fs::write(external.join("session.jsonl"), "fixture").unwrap();
+        fs::write(external.join("ignored.txt"), "fixture").unwrap();
+        fs::write(external_extra.join("extra.jsonl"), "fixture").unwrap();
+
+        // Directory junctions work without elevation on Windows.
+        create_windows_junction(&logs.join("a-junction"), &external);
+        create_windows_junction(&logs.join("a-real-junction"), &real_subdir);
+        create_windows_junction(&logs.join("b-junction"), &external);
+        create_windows_junction(&external.join("cycle"), &logs);
+        create_windows_junction(&logs.join("broken-junction"), &doomed);
+        fs::remove_dir(&doomed).unwrap();
+
+        let mut expected = vec![
+            logs.join("a-junction").join("session.jsonl"),
+            logs.join("a-real-junction").join("real.jsonl"),
+            logs.join("dir.jsonl").join("inside.jsonl"),
+            regular.clone(),
+        ];
+
+        // Also cover native Windows file and directory symlinks when permitted.
+        match symlink_file(&regular, logs.join("linked.jsonl")) {
+            Ok(()) => {
+                symlink_file(&note, logs.join("aliased.jsonl")).unwrap();
+                symlink_file(&regular, logs.join("ignored.txt")).unwrap();
+                symlink_file(logs.join("missing.jsonl"), logs.join("broken.jsonl")).unwrap();
+                symlink_dir(&external, logs.join("c-dir-symlink")).unwrap();
+                symlink_dir(&external_extra, logs.join("d-dir-symlink")).unwrap();
+                symlink_dir(logs.join("missing-dir"), logs.join("broken-dir-symlink")).unwrap();
+
+                expected.push(logs.join("aliased.jsonl"));
+                expected.push(logs.join("d-dir-symlink").join("extra.jsonl"));
+                expected.push(logs.join("linked.jsonl"));
+                expected.sort();
+            }
+            Err(err) if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {}
+            Err(err) => panic!("unexpected symlink_file error: {err}"),
+        }
+
+        let mut files = Vec::new();
+        collect_session_files(&logs, &mut files).unwrap();
+        let mut legacy = Vec::new();
+        collect_session_files_legacy(&logs, &mut legacy).unwrap();
+
+        assert_eq!(files, legacy);
+        assert_eq!(files, expected);
+
+        root.close().unwrap();
+    }
+
+    #[test]
+    #[ignore = "synthetic performance measurement; run with --ignored --nocapture"]
+    fn benchmark_collect_session_files() {
+        use std::time::{Duration as StdDuration, Instant};
+
+        fn median(samples: &mut [StdDuration]) -> StdDuration {
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        }
+
+        let cases = [
+            ("small_12_nested", 3usize, 4usize, 2usize, 15usize),
+            ("medium_100_nested", 10, 10, 5, 11),
+            ("large_500_nested", 20, 25, 5, 9),
+            ("large_500_flat", 1, 500, 0, 9),
+            ("xlarge_2000_nested", 40, 50, 10, 5),
+        ];
+
+        for (label, dirs, jsonl_per_dir, other_per_dir, iterations) in cases {
+            let root = tempfile::tempdir().unwrap();
+            for d in 0..dirs {
+                let dir = if dirs == 1 {
+                    root.path().to_path_buf()
+                } else {
+                    let sub = root.path().join(format!("2026/12/day-{d:03}"));
+                    fs::create_dir_all(&sub).unwrap();
+                    sub
+                };
+                for f in 0..jsonl_per_dir {
+                    fs::write(
+                        dir.join(format!("rollout-2026-12-29-{d:03}-{f:04}.jsonl")),
+                        "{\"type\":\"session_meta\"}\n",
+                    )
+                    .unwrap();
+                }
+                for f in 0..other_per_dir {
+                    fs::write(dir.join(format!("artifact-{d:03}-{f:04}.tmp")), "tmp").unwrap();
+                }
+            }
+
+            let expected_count = dirs * jsonl_per_dir;
+            let mut legacy_check = Vec::new();
+            collect_session_files_legacy(root.path(), &mut legacy_check).unwrap();
+            let mut fast_check = Vec::new();
+            collect_session_files(root.path(), &mut fast_check).unwrap();
+            assert_eq!(legacy_check.len(), expected_count);
+            assert_eq!(fast_check, legacy_check);
+
+            // Warmup both paths.
+            for _ in 0..2 {
+                let mut tmp = Vec::new();
+                collect_session_files_legacy(root.path(), &mut tmp).unwrap();
+                tmp.clear();
+                collect_session_files(root.path(), &mut tmp).unwrap();
+            }
+
+            let mut legacy_times = Vec::with_capacity(iterations);
+            let mut fast_times = Vec::with_capacity(iterations);
+            for _ in 0..iterations {
+                let start = Instant::now();
+                let mut out = Vec::new();
+                collect_session_files_legacy(root.path(), &mut out).unwrap();
+                std::hint::black_box(&out);
+                legacy_times.push(start.elapsed());
+
+                let start = Instant::now();
+                let mut out = Vec::new();
+                collect_session_files(root.path(), &mut out).unwrap();
+                std::hint::black_box(&out);
+                fast_times.push(start.elapsed());
+            }
+
+            let legacy_med = median(&mut legacy_times);
+            let fast_med = median(&mut fast_times);
+            let legacy_min = *legacy_times.first().unwrap();
+            let fast_min = *fast_times.first().unwrap();
+            let legacy_max = *legacy_times.last().unwrap();
+            let fast_max = *fast_times.last().unwrap();
+            let speedup = legacy_med.as_secs_f64() / fast_med.as_secs_f64();
+
+            eprintln!(
+                "collect_session_files [{label}] ({expected_count} jsonl, {} total): \
+                 before med={:.2}ms (min={:.2}, max={:.2}) -> \
+                 after med={:.2}ms (min={:.2}, max={:.2}) | speedup={speedup:.2}x",
+                dirs * (jsonl_per_dir + other_per_dir),
+                legacy_med.as_secs_f64() * 1000.0,
+                legacy_min.as_secs_f64() * 1000.0,
+                legacy_max.as_secs_f64() * 1000.0,
+                fast_med.as_secs_f64() * 1000.0,
+                fast_min.as_secs_f64() * 1000.0,
+                fast_max.as_secs_f64() * 1000.0,
+            );
+        }
     }
 
     #[cfg(not(windows))]
