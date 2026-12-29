@@ -230,6 +230,8 @@ impl ProviderStore {
             );
             CREATE INDEX IF NOT EXISTS usage_source_cwd_session
                 ON usage_source_cwd(provider, session);
+            CREATE INDEX IF NOT EXISTS usage_events_provider_ts
+                ON usage_events(provider, ts);
             CREATE TABLE IF NOT EXISTS usage_project_daily (
                 provider TEXT NOT NULL,
                 date TEXT NOT NULL,
@@ -1544,12 +1546,54 @@ impl ProviderStore {
         let end_ts = start_of_local_day(end + Duration::days(1))
             .with_timezone(&Utc)
             .to_rfc3339();
-        let from_events: i64 = self.conn.query_row(
-            "SELECT COUNT(DISTINCT path) FROM usage_events
-             WHERE provider = ?1 AND ts >= ?2 AND ts < ?3",
-            params![provider.id(), start_ts, end_ts],
-            |row| row.get(0),
-        )?;
+        self.count_event_session_paths(provider.id(), &start_ts, &end_ts)
+    }
+
+    fn count_event_session_paths(
+        &self,
+        provider: &str,
+        start_ts: &str,
+        end_ts: &str,
+    ) -> Result<u64> {
+        if start_ts >= end_ts {
+            return Ok(0);
+        }
+        let (min_ts, max_ts): (Option<String>, Option<String>) =
+            self.conn
+                .query_row(SQL_EVENT_TS_BOUNDS, params![provider], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+        let (Some(min_ts), Some(max_ts)) = (min_ts, max_ts) else {
+            return Ok(0);
+        };
+        if end_ts <= min_ts.as_str() || start_ts > max_ts.as_str() {
+            return Ok(0);
+        }
+        let from_events: i64 = if start_ts <= min_ts.as_str() && end_ts > max_ts.as_str() {
+            // Every stored event for this provider falls in [start_ts, end_ts);
+            // skip-scan distinct paths directly from the covering PK index.
+            self.conn
+                .query_row(SQL_COUNT_ALL_EVENT_PATHS, params![provider], |row| {
+                    row.get(0)
+                })?
+        } else if covers_most_of_span(start_ts, end_ts, &min_ts, &max_ts) {
+            // Wide windows touch most of the history; skip-scan distinct paths
+            // via the PK and short-circuit on the first in-range event per path.
+            self.conn.query_row(
+                SQL_COUNT_WIDE_EVENT_PATHS,
+                params![provider, start_ts, end_ts],
+                |row| row.get(0),
+            )?
+        } else {
+            // Narrow and medium windows: range-scan the narrow (provider, ts)
+            // index and visit table rows in ascending rowid order to avoid
+            // random page thrashing when sessions span many days.
+            self.conn.query_row(
+                SQL_COUNT_WINDOW_EVENT_PATHS,
+                params![provider, start_ts, end_ts],
+                |row| row.get(0),
+            )?
+        };
         Ok(from_events.max(0) as u64)
     }
 
@@ -1989,6 +2033,86 @@ struct LegacyCursorUsageCache {
 }
 
 const HOURLY_RETENTION_HOURS: i64 = 4 * HOURLY_WINDOW_HOURS;
+
+/// Narrow-index O(log N) bounds probe for `usage_events`.
+const SQL_EVENT_TS_BOUNDS: &str = "
+    SELECT
+        (SELECT ts FROM usage_events WHERE provider = ?1 ORDER BY ts ASC LIMIT 1),
+        (SELECT ts FROM usage_events WHERE provider = ?1 ORDER BY ts DESC LIMIT 1)
+";
+
+/// Covering loose-index scan on the primary key `(provider, path, event_ord)`
+/// when `[start_ts, end_ts)` spans every stored event for `provider`.
+const SQL_COUNT_ALL_EVENT_PATHS: &str = "
+    WITH RECURSIVE paths(path) AS (
+        SELECT MIN(path) FROM usage_events WHERE provider = ?1
+        UNION ALL
+        SELECT (
+            SELECT MIN(path) FROM usage_events
+            WHERE provider = ?1 AND path > paths.path
+        )
+        FROM paths
+        WHERE paths.path IS NOT NULL
+    )
+    SELECT COUNT(*) FROM paths WHERE path IS NOT NULL
+";
+
+/// Loose-index scan over distinct `path` values on the primary key with an
+/// early-exit `EXISTS` check (`+e.ts` forces the PK seek per path instead of
+/// `usage_events_provider_ts`) for wide windows covering most of the history.
+const SQL_COUNT_WIDE_EVENT_PATHS: &str = "
+    WITH RECURSIVE paths(path) AS (
+        SELECT MIN(path) FROM usage_events WHERE provider = ?1
+        UNION ALL
+        SELECT (
+            SELECT MIN(path) FROM usage_events
+            WHERE provider = ?1 AND path > paths.path
+        )
+        FROM paths
+        WHERE paths.path IS NOT NULL
+    )
+    SELECT COUNT(*) FROM paths
+    WHERE path IS NOT NULL
+      AND EXISTS (
+          SELECT 1 FROM usage_events e
+          WHERE e.provider = ?1 AND e.path = paths.path
+            AND +e.ts >= ?2 AND +e.ts < ?3
+      )
+";
+
+/// Range scan on the narrow `usage_events_provider_ts(provider, ts)` index
+/// followed by ascending `rowid` table lookups to preserve page locality when
+/// sessions span multiple days.
+const SQL_COUNT_WINDOW_EVENT_PATHS: &str = "
+    WITH matched AS MATERIALIZED (
+        SELECT rowid AS id FROM usage_events
+        WHERE provider = ?1 AND ts >= ?2 AND ts < ?3
+        ORDER BY rowid
+    )
+    SELECT COUNT(DISTINCT u.path)
+    FROM matched m
+    JOIN usage_events u ON u.rowid = m.id
+";
+
+/// True when `[start_ts, end_ts)` overlaps at least half of `[min_ts, max_ts]`.
+fn covers_most_of_span(start_ts: &str, end_ts: &str, min_ts: &str, max_ts: &str) -> bool {
+    let (Some(start), Some(end), Some(min), Some(max)) = (
+        parse_datetime_option(start_ts),
+        parse_datetime_option(end_ts),
+        parse_datetime_option(min_ts),
+        parse_datetime_option(max_ts),
+    ) else {
+        return false;
+    };
+    let total = (max - min).num_milliseconds();
+    if total <= 0 {
+        return false;
+    }
+    let overlap_start = start.max(min);
+    let overlap_end = end.min(max);
+    let overlap = (overlap_end - overlap_start).num_milliseconds().max(0);
+    overlap.saturating_mul(2) >= total
+}
 
 /// Canonical UTC key for `usage_hourly.hour`; lexical order equals time order.
 fn hour_key<Tz: TimeZone>(at: DateTime<Tz>) -> String {
@@ -3218,5 +3342,469 @@ mod tests {
                 .unwrap(),
             vec![("C:\\Dev\\app".to_owned(), usage)]
         );
+    }
+
+    #[test]
+    fn claude_count_session_paths_exact_boundaries_and_distinct() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("claude-sessions.sqlite"));
+        let claude = id(ProviderKind::Claude);
+        let claude_alt = ProviderId::new(ProviderKind::Claude, "claude-2");
+        let day = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+
+        // Empty store returns 0 across every range shape.
+        assert_eq!(store.count_session_paths(claude, day, day).unwrap(), 0);
+        assert_eq!(
+            store
+                .count_session_paths(claude, day - Duration::days(364), day)
+                .unwrap(),
+            0
+        );
+
+        let insert_event = |provider: ProviderId, path: &str, ord: i64, ts: DateTime<Utc>| {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO usage_events(
+                        provider, path, event_ord, ts, message_id, request_id,
+                        is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                        output_tokens, requests, estimated_cost_microusd, priced_requests,
+                        cache_savings_microusd, model
+                     ) VALUES(?1, ?2, ?3, ?4, NULL, NULL, 0, 0, 1, 0, 1, 1, 1, 1, 0, 'claude-sonnet-4-20250514')",
+                    params![provider.id(), path, ord, ts.to_rfc3339()],
+                )
+                .unwrap();
+        };
+
+        let d0_start = start_of_local_day(day).with_timezone(&Utc);
+        let d1_start = start_of_local_day(day + Duration::days(1)).with_timezone(&Utc);
+        let d2_start = start_of_local_day(day + Duration::days(2)).with_timezone(&Utc);
+        let d10_start = start_of_local_day(day + Duration::days(10)).with_timezone(&Utc);
+
+        // Single-event path right before day 0 (must be excluded from [day, day]).
+        insert_event(
+            claude,
+            "/p/before.jsonl",
+            0,
+            d0_start - Duration::milliseconds(1),
+        );
+        // Exact lower boundary (inclusive) + duplicate events on same path.
+        insert_event(claude, "/p/exact-start.jsonl", 0, d0_start);
+        insert_event(
+            claude,
+            "/p/exact-start.jsonl",
+            1,
+            d0_start + Duration::milliseconds(1),
+        );
+        // Fractional-second timestamp inside day 0.
+        insert_event(
+            claude,
+            "/p/frac.jsonl",
+            0,
+            d0_start + Duration::milliseconds(500),
+        );
+        // Path spanning day 0 and day 2 with a gap on day 1.
+        insert_event(claude, "/p/gap.jsonl", 0, d0_start + Duration::hours(12));
+        insert_event(claude, "/p/gap.jsonl", 1, d2_start + Duration::hours(1));
+        // Exact upper boundary of day 0 (= start of day 1): excluded from day 0, included in day 1.
+        insert_event(claude, "/p/exact-end.jsonl", 0, d1_start);
+        // Empty-string path edge case inside day 10 (also widens total span to exercise all 3 SQL branches).
+        insert_event(claude, "", 0, d10_start + Duration::minutes(5));
+        // Another Claude instance with overlapping paths & timestamps must stay isolated.
+        insert_event(claude_alt, "/p/exact-start.jsonl", 0, d0_start);
+        insert_event(claude_alt, "/p/other-provider.jsonl", 0, d1_start);
+
+        let reference_count = |provider: ProviderId, start: NaiveDate, end: NaiveDate| -> u64 {
+            let start_ts = start_of_local_day(start).with_timezone(&Utc).to_rfc3339();
+            let end_ts = start_of_local_day(end + Duration::days(1))
+                .with_timezone(&Utc)
+                .to_rfc3339();
+            store
+                .conn
+                .query_row(
+                    "SELECT COUNT(DISTINCT path) FROM usage_events
+                     WHERE provider = ?1 AND +ts >= ?2 AND +ts < ?3",
+                    params![provider.id(), start_ts, end_ts],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap() as u64
+        };
+
+        let cases = [
+            // Disjoint before / after history
+            (day - Duration::days(5), day - Duration::days(2), 0),
+            (day + Duration::days(11), day + Duration::days(20), 0),
+            // Inverted range
+            (day + Duration::days(2), day, 0),
+            // Narrow single-day windows (exact lower/upper boundaries, DISTINCT, gap)
+            (day - Duration::days(1), day - Duration::days(1), 1),
+            (day, day, 3),
+            (day + Duration::days(1), day + Duration::days(1), 1),
+            (day + Duration::days(2), day + Duration::days(2), 1),
+            (day + Duration::days(10), day + Duration::days(10), 1),
+            // Medium window (< 50% of 11-day span)
+            (day, day + Duration::days(2), 4),
+            // Wide partial window (>= 50% of 11-day span, excludes before.jsonl or "")
+            (day, day + Duration::days(9), 4),
+            (day, day + Duration::days(10), 5),
+            (day - Duration::days(1), day + Duration::days(9), 5),
+            // Full-history covering window (includes every stored event)
+            (day - Duration::days(1), day + Duration::days(10), 6),
+            (day - Duration::days(30), day + Duration::days(30), 6),
+        ];
+
+        for (start, end, expected) in cases {
+            let actual = store.count_session_paths(claude, start, end).unwrap();
+            let naive = reference_count(claude, start, end);
+            assert_eq!(actual, expected, "range {start}..={end}");
+            assert_eq!(actual, naive, "mismatch vs naive SQL on {start}..={end}");
+        }
+
+        // Provider isolation checks.
+        assert_eq!(store.count_session_paths(claude_alt, day, day).unwrap(), 1);
+        assert_eq!(
+            store
+                .count_session_paths(claude_alt, day, day + Duration::days(1))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .count_session_paths(
+                    id(ProviderKind::Cursor),
+                    day - Duration::days(10),
+                    day + Duration::days(10)
+                )
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn claude_count_session_paths_query_plans_and_index() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("plans.sqlite"));
+        // Migration must be idempotent.
+        store.migrate().unwrap();
+
+        // Verify narrow index columns: (provider, ts) only — never duplicating wide `path`.
+        let mut idx_stmt = store
+            .conn
+            .prepare("PRAGMA index_info('usage_events_provider_ts')")
+            .unwrap();
+        let cols: Vec<String> = idx_stmt
+            .query_map([], |row| row.get::<_, String>(2))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(cols, vec!["provider".to_owned(), "ts".to_owned()]);
+
+        let explain = |sql: &str, bind: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            let mut stmt = store
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            stmt.query_map(bind, |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+
+        let p = "claude";
+        let s = "2026-12-28T00:00:00+00:00";
+        let e = "2026-12-29T00:00:00+00:00";
+
+        let bounds_plan = explain(SQL_EVENT_TS_BOUNDS, &[&p]);
+        assert!(
+            bounds_plan
+                .iter()
+                .filter(|line| line.contains("COVERING INDEX usage_events_provider_ts"))
+                .count()
+                == 2,
+            "expected two covering index seeks for MIN/MAX ts, got: {bounds_plan:?}"
+        );
+
+        let window_plan = explain(SQL_COUNT_WINDOW_EVENT_PATHS, &[&p, &s, &e]);
+        assert!(
+            window_plan.iter().any(|line| line.contains(
+                "COVERING INDEX usage_events_provider_ts (provider=? AND ts>? AND ts<?)"
+            )),
+            "expected narrow covering range scan in window query, got: {window_plan:?}"
+        );
+        assert!(
+            window_plan
+                .iter()
+                .any(|line| line.contains("INTEGER PRIMARY KEY (rowid=?)")),
+            "expected rowid lookup after ORDER BY rowid, got: {window_plan:?}"
+        );
+
+        let all_plan = explain(SQL_COUNT_ALL_EVENT_PATHS, &[&p]);
+        assert!(
+            all_plan
+                .iter()
+                .all(|line| !line.contains("usage_events_provider_ts")),
+            "full-history skip-scan should use PK, got: {all_plan:?}"
+        );
+        assert!(
+            all_plan
+                .iter()
+                .any(|line| line.contains("COVERING INDEX sqlite_autoindex_usage_events_1")),
+            "expected covering PK skip-scan, got: {all_plan:?}"
+        );
+
+        let wide_plan = explain(SQL_COUNT_WIDE_EVENT_PATHS, &[&p, &s, &e]);
+        assert!(
+            wide_plan.iter().any(
+                |line| line.contains("sqlite_autoindex_usage_events_1 (provider=? AND path=?)")
+            ),
+            "expected per-path PK seek in wide EXISTS subquery, got: {wide_plan:?}"
+        );
+
+        // Bonus check: claude_rollup_missing recent-events probe also uses the narrow covering index.
+        let rollup_plan = explain(
+            "SELECT EXISTS(SELECT 1 FROM usage_events WHERE provider = ?1 AND ts >= ?2)",
+            &[&p, &s],
+        );
+        assert!(
+            rollup_plan.iter().any(|line| line
+                .contains("COVERING INDEX usage_events_provider_ts (provider=? AND ts>?)")),
+            "expected covering narrow index on recent-events EXISTS, got: {rollup_plan:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "reproducible on-disk WAL benchmark for count_session_paths (100k/500k events)"]
+    fn bench_count_session_paths_claude_500k() {
+        use std::time::Instant;
+
+        fn open_existing(path: &Path) -> ProviderStore {
+            let conn = Connection::open(path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA synchronous=NORMAL;
+                 PRAGMA foreign_keys=ON;
+                 PRAGMA journal_size_limit=8388608;",
+            )
+            .unwrap();
+            ProviderStore { conn }
+        }
+
+        fn open_wal(path: &Path, with_index: bool) -> ProviderStore {
+            let store = open_existing(path);
+            store.migrate().unwrap();
+            if !with_index {
+                store
+                    .conn
+                    .execute_batch("DROP INDEX IF EXISTS usage_events_provider_ts;")
+                    .unwrap();
+            }
+            store
+        }
+
+        fn make_path_90(i: usize) -> String {
+            let prefix = format!("/Users/dev/.claude/projects/workspace-alpha/sess-{i:05}-");
+            let suffix = ".jsonl";
+            let pad = "a".repeat(90 - prefix.len() - suffix.len());
+            let path = format!("{prefix}{pad}{suffix}");
+            assert_eq!(path.len(), 90);
+            path
+        }
+
+        fn seed_events(
+            store: &ProviderStore,
+            provider: ProviderId,
+            num_paths: usize,
+            events_per_path: usize,
+            anchor_day: NaiveDate,
+            scattered: bool,
+        ) -> std::time::Duration {
+            let t0 = Instant::now();
+            let tx = store.conn.unchecked_transaction().unwrap();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO usage_events(
+                            provider, path, event_ord, ts, message_id, request_id,
+                            is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                            output_tokens, requests, estimated_cost_microusd, priced_requests,
+                            cache_savings_microusd, model
+                         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0, 0, 100, 20, 50, 1, 500, 1, 10, 'claude-sonnet-4-20250514')",
+                    )
+                    .unwrap();
+                for p in 0..num_paths {
+                    let path = make_path_90(p);
+                    let base_day_offset = ((p * 131 + 17) % 365) as i64;
+                    for ord in 0..events_per_path {
+                        let day_offset = if scattered {
+                            ((p * 131 + ord * 37) % 365) as i64
+                        } else {
+                            base_day_offset
+                        };
+                        let day = anchor_day - Duration::days(day_offset);
+                        let base = start_of_local_day(day).with_timezone(&Utc);
+                        let ts = (base + Duration::seconds((ord as i64) * 60 + (p % 60) as i64))
+                            .to_rfc3339();
+                        stmt.execute(params![
+                            provider.id(),
+                            path,
+                            ord as i64,
+                            ts,
+                            format!("msg_{p}_{ord}"),
+                            format!("req_{p}_{ord}"),
+                        ])
+                        .unwrap();
+                    }
+                }
+            }
+            tx.commit().unwrap();
+            t0.elapsed()
+        }
+
+        fn baseline_count(
+            store: &ProviderStore,
+            provider: ProviderId,
+            start: NaiveDate,
+            end: NaiveDate,
+        ) -> u64 {
+            let start_ts = start_of_local_day(start).with_timezone(&Utc).to_rfc3339();
+            let end_ts = start_of_local_day(end + Duration::days(1))
+                .with_timezone(&Utc)
+                .to_rfc3339();
+            store
+                .conn
+                .query_row(
+                    "SELECT COUNT(DISTINCT path) FROM usage_events
+                     WHERE provider = ?1 AND ts >= ?2 AND ts < ?3",
+                    params![provider.id(), start_ts, end_ts],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap() as u64
+        }
+
+        fn median_ms(mut f: impl FnMut() -> u64, iters: usize) -> (u64, f64) {
+            let mut times = Vec::with_capacity(iters);
+            let mut value = 0;
+            for _ in 0..iters {
+                let t = Instant::now();
+                value = f();
+                times.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            (value, times[times.len() / 2])
+        }
+
+        let dir = tempdir().unwrap();
+        let claude = id(ProviderKind::Claude);
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+
+        let empty_base = open_wal(&dir.path().join("empty_base.sqlite"), false);
+        let empty_opt = open_wal(&dir.path().join("empty_opt.sqlite"), true);
+        let sqlite_ver: String = empty_opt
+            .conn
+            .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+            .unwrap();
+        let (v0, base_empty_ms) =
+            median_ms(|| baseline_count(&empty_base, claude, anchor, anchor), 9);
+        let (v1, opt_empty_ms) = median_ms(
+            || {
+                empty_opt
+                    .count_session_paths(claude, anchor, anchor)
+                    .unwrap()
+            },
+            9,
+        );
+        assert_eq!(v0, 0);
+        assert_eq!(v1, 0);
+        println!(
+            "SQLite {sqlite_ver} | empty: baseline={base_empty_ms:.3} ms, optimized={opt_empty_ms:.3} ms"
+        );
+
+        for &(label, num_paths, scattered) in &[
+            ("100k clustered", 1_000usize, false),
+            ("500k clustered", 5_000usize, false),
+            ("500k scattered", 5_000usize, true),
+        ] {
+            println!("\n=== {label} ({num_paths} paths x 100 events, len=90, 365d) ===");
+            let base_path = dir
+                .path()
+                .join(format!("base_{}.sqlite", label.replace(' ', "_")));
+            let opt_path = dir
+                .path()
+                .join(format!("opt_{}.sqlite", label.replace(' ', "_")));
+
+            let base_store = open_wal(&base_path, false);
+            let base_insert = seed_events(&base_store, claude, num_paths, 100, anchor, scattered);
+            base_store.checkpoint_wal().unwrap();
+            let base_bytes = fs::metadata(&base_path).unwrap().len();
+
+            let opt_store = open_wal(&opt_path, true);
+            let opt_insert = seed_events(&opt_store, claude, num_paths, 100, anchor, scattered);
+            opt_store.checkpoint_wal().unwrap();
+            let opt_bytes = fs::metadata(&opt_path).unwrap().len();
+
+            println!(
+                "  DB size: {:.2} MB -> {:.2} MB (+{:.2} MB, +{:.1}%) | bulk insert: {:.0} ms -> {:.0} ms",
+                base_bytes as f64 / (1024.0 * 1024.0),
+                opt_bytes as f64 / (1024.0 * 1024.0),
+                (opt_bytes.saturating_sub(base_bytes)) as f64 / (1024.0 * 1024.0),
+                ((opt_bytes as f64 - base_bytes as f64) / base_bytes as f64) * 100.0,
+                base_insert.as_secs_f64() * 1000.0,
+                opt_insert.as_secs_f64() * 1000.0,
+            );
+
+            for days in [1i64, 7, 30, 90, 300, 365] {
+                let start = anchor - Duration::days(days - 1);
+                let cold_base = open_existing(&base_path);
+                let t = Instant::now();
+                let b_cold_val = baseline_count(&cold_base, claude, start, anchor);
+                let b_cold_ms = t.elapsed().as_secs_f64() * 1000.0;
+                drop(cold_base);
+
+                let cold_opt = open_existing(&opt_path);
+                let t = Instant::now();
+                let o_cold_val = cold_opt.count_session_paths(claude, start, anchor).unwrap();
+                let o_cold_ms = t.elapsed().as_secs_f64() * 1000.0;
+                drop(cold_opt);
+
+                let (b_val, b_warm_ms) =
+                    median_ms(|| baseline_count(&base_store, claude, start, anchor), 5);
+                let (o_val, o_warm_ms) = median_ms(
+                    || {
+                        opt_store
+                            .count_session_paths(claude, start, anchor)
+                            .unwrap()
+                    },
+                    5,
+                );
+                assert_eq!(b_cold_val, b_val);
+                assert_eq!(o_cold_val, o_val);
+                assert_eq!(b_val, o_val, "exact count mismatch on {label} {days}d");
+                println!(
+                    "  {days:>3}d (count={o_val:>4}): baseline cold={b_cold_ms:>6.2} warm={b_warm_ms:>6.2} ms | opt cold={o_cold_ms:>6.2} warm={o_warm_ms:>6.2} ms | speedup={:.1}x (warm)",
+                    b_warm_ms / o_warm_ms.max(0.001)
+                );
+            }
+
+            // Migration measurement on populated baseline DB (for 500k clustered).
+            if label == "500k clustered" {
+                let before_bytes = fs::metadata(&base_path).unwrap().len();
+                let t_mig = Instant::now();
+                base_store.migrate().unwrap();
+                let mig_ms = t_mig.elapsed().as_secs_f64() * 1000.0;
+                let wal_bytes = fs::metadata(base_path.with_extension("sqlite-wal"))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                base_store.checkpoint_wal().unwrap();
+                let after_bytes = fs::metadata(&base_path).unwrap().len();
+                println!(
+                    "  migration on populated 500k DB: {mig_ms:.0} ms | size {:.2} -> {:.2} MB (+{:.2} MB, +{:.1}%) | wal={:.2} MB",
+                    before_bytes as f64 / (1024.0 * 1024.0),
+                    after_bytes as f64 / (1024.0 * 1024.0),
+                    (after_bytes.saturating_sub(before_bytes)) as f64 / (1024.0 * 1024.0),
+                    ((after_bytes as f64 - before_bytes as f64) / before_bytes as f64) * 100.0,
+                    wal_bytes as f64 / (1024.0 * 1024.0),
+                );
+            }
+        }
     }
 }
