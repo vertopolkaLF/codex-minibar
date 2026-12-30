@@ -481,7 +481,6 @@ fn font_candidates() -> Vec<PathBuf> {
             "/usr/share/fonts/noto/NotoSans-Bold.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
             "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
-            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
         ]
         .map(PathBuf::from),
     );
@@ -599,10 +598,10 @@ mod platform {
         /// HICONs on every provider poll — that churn was a GDI/handle tax.
         last_pixels: Vec<Vec<u8>>,
         last_tooltips: Vec<String>,
-        update_available: bool,
+        pub(super) update_available: bool,
         language: crate::i18n::Language,
-        uses_light_theme: bool,
-        next_theme_check: Instant,
+        pub(super) uses_light_theme: bool,
+        pub(super) next_theme_check: Instant,
     }
 
     impl TrayManager {
@@ -625,7 +624,7 @@ mod platform {
             update_available: bool,
         ) -> Result<()> {
             self.uses_light_theme = crate::platform::win32::shell_uses_light_theme();
-            self.next_theme_check = Instant::now() + Duration::from_millis(250);
+            self.next_theme_check = Instant::now() + Self::THEME_CHECK_INTERVAL;
             let language = crate::i18n::current_language();
             let menu_changed =
                 self.update_available != update_available || self.language != language;
@@ -640,9 +639,7 @@ mod platform {
                 let index = self.icons.len();
                 let widget = widget_for_icon(index, widgets);
                 let pixels = icon_pixels(widget, limits);
-                let tooltip = widget
-                    .map(|widget| widget_tooltip(widget, limits))
-                    .unwrap_or_else(|| "Codex Minibar".into());
+                let tooltip = tooltip_for(widget, limits);
                 let tray = TrayIconBuilder::new()
                     .with_icon(icon_from_pixels(&pixels)?)
                     .with_menu(Box::new(make_menu(update_available)?))
@@ -657,24 +654,14 @@ mod platform {
             for (index, tray) in self.icons.iter().enumerate() {
                 let widget = widget_for_icon(index, widgets);
                 let pixels = icon_pixels(widget, limits);
-                if self.last_pixels.get(index) != Some(&pixels) {
+                if self.last_pixels[index] != pixels {
                     tray.set_icon(Some(icon_from_pixels(&pixels)?))?;
-                    if index < self.last_pixels.len() {
-                        self.last_pixels[index] = pixels;
-                    } else {
-                        self.last_pixels.push(pixels);
-                    }
+                    self.last_pixels[index] = pixels;
                 }
-                let tooltip = widget
-                    .map(|widget| widget_tooltip(widget, limits))
-                    .unwrap_or_else(|| "Codex Minibar".into());
-                if self.last_tooltips.get(index) != Some(&tooltip) {
+                let tooltip = tooltip_for(widget, limits);
+                if self.last_tooltips[index] != tooltip {
                     tray.set_tooltip(Some(&tooltip))?;
-                    if index < self.last_tooltips.len() {
-                        self.last_tooltips[index] = tooltip;
-                    } else {
-                        self.last_tooltips.push(tooltip);
-                    }
+                    self.last_tooltips[index] = tooltip;
                 }
                 if menu_changed {
                     tray.set_menu(Some(Box::new(make_menu(update_available)?)));
@@ -683,45 +670,7 @@ mod platform {
             Ok(())
         }
 
-        const THEME_CHECK_INTERVAL: Duration = Duration::from_millis(250);
-
-        /// Refresh only when Windows changes between light and dark. The
-        /// polling guard keeps registry reads cheap while repainting existing
-        /// icons in place within a quarter second of a theme switch.
-        pub fn refresh_system_theme(
-            &mut self,
-            widgets: &[TrayWidget],
-            limits: &ProviderLimits,
-        ) -> Result<()> {
-            if !self.theme_changed() {
-                return Ok(());
-            }
-            self.sync(widgets, limits, self.update_available)
-        }
-
-        /// Same as [`Self::refresh_system_theme`], computing `limits` only
-        /// when a theme change triggers a sync.
-        pub(crate) fn refresh_system_theme_lazy(
-            &mut self,
-            widgets: &[TrayWidget],
-            limits: impl FnOnce() -> ProviderLimits,
-        ) -> Result<()> {
-            if !self.theme_changed() {
-                return Ok(());
-            }
-            let limits = limits();
-            self.sync(widgets, &limits, self.update_available)
-        }
-
-        fn theme_changed(&mut self) -> bool {
-            system_theme_changed(
-                &mut self.next_theme_check,
-                self.uses_light_theme,
-                Self::THEME_CHECK_INTERVAL,
-                Instant::now(),
-                crate::platform::win32::shell_uses_light_theme,
-            )
-        }
+        pub(super) const THEME_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
         /// Recreate after an order change: Windows assigns the newest icon next
         /// to the clock, so creation is intentionally reversed below.
@@ -768,19 +717,6 @@ mod platform {
         } else {
             widgets.get(widgets.len() - 1 - index)
         }
-    }
-
-    impl Default for TrayManager {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
-    fn icon_pixels(widget: Option<&TrayWidget>, limits: &ProviderLimits) -> Vec<u8> {
-        widget.map_or_else(
-            || app_icon_pixels().to_vec(),
-            |widget| render_widget(widget, limits),
-        )
     }
 
     fn icon_from_pixels(pixels: &[u8]) -> Result<Icon> {
@@ -927,10 +863,10 @@ mod platform {
         items: Vec<Handle<Item>>,
         last_pixels: Vec<Vec<u8>>,
         last_tooltips: Vec<String>,
-        update_available: bool,
+        pub(super) update_available: bool,
         language: crate::i18n::Language,
-        uses_light_theme: bool,
-        next_theme_check: Instant,
+        pub(super) uses_light_theme: bool,
+        pub(super) next_theme_check: Instant,
         host_checked: bool,
     }
 
@@ -955,7 +891,7 @@ mod platform {
             update_available: bool,
         ) -> Result<()> {
             self.uses_light_theme = crate::platform::win32::shell_uses_light_theme();
-            self.next_theme_check = Instant::now() + Duration::from_secs(1);
+            self.next_theme_check = Instant::now() + Self::THEME_CHECK_INTERVAL;
             let language = crate::i18n::current_language();
             let menu_changed =
                 self.update_available != update_available || self.language != language;
@@ -1017,43 +953,7 @@ mod platform {
             Ok(())
         }
 
-        const THEME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-
-        /// Repaints when the panel switches between light and dark.
-        pub fn refresh_system_theme(
-            &mut self,
-            widgets: &[TrayWidget],
-            limits: &ProviderLimits,
-        ) -> Result<()> {
-            if !self.theme_changed() {
-                return Ok(());
-            }
-            self.sync(widgets, limits, self.update_available)
-        }
-
-        /// Same as [`Self::refresh_system_theme`], computing `limits` only
-        /// when a theme change triggers a sync.
-        pub(crate) fn refresh_system_theme_lazy(
-            &mut self,
-            widgets: &[TrayWidget],
-            limits: impl FnOnce() -> ProviderLimits,
-        ) -> Result<()> {
-            if !self.theme_changed() {
-                return Ok(());
-            }
-            let limits = limits();
-            self.sync(widgets, &limits, self.update_available)
-        }
-
-        fn theme_changed(&mut self) -> bool {
-            system_theme_changed(
-                &mut self.next_theme_check,
-                self.uses_light_theme,
-                Self::THEME_CHECK_INTERVAL,
-                Instant::now(),
-                crate::platform::win32::shell_uses_light_theme,
-            )
-        }
+        pub(super) const THEME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
         /// Recreates every item so hosts lay them out in the new order.
         pub fn rebuild(
@@ -1086,31 +986,12 @@ mod platform {
         }
     }
 
-    impl Default for TrayManager {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
     impl Drop for TrayManager {
         fn drop(&mut self) {
             for handle in self.items.drain(..) {
                 handle.shutdown().wait();
             }
         }
-    }
-
-    fn icon_pixels(widget: Option<&TrayWidget>, limits: &ProviderLimits) -> Vec<u8> {
-        widget.map_or_else(
-            || app_icon_pixels().to_vec(),
-            |widget| render_widget(widget, limits),
-        )
-    }
-
-    fn tooltip_for(widget: Option<&TrayWidget>, limits: &ProviderLimits) -> String {
-        widget
-            .map(|widget| widget_tooltip(widget, limits))
-            .unwrap_or_else(|| "Codex Minibar".into())
     }
 
     /// RGBA rows to the ARGB32 (network byte order) pixmap SNI expects.
@@ -1205,6 +1086,63 @@ mod platform {
 #[cfg(not(windows))]
 pub use platform::{TrayEvent, TrayManager};
 
+impl TrayManager {
+    /// Repaints when the panel switches between light and dark.
+    pub fn refresh_system_theme(
+        &mut self,
+        widgets: &[TrayWidget],
+        limits: &ProviderLimits,
+    ) -> anyhow::Result<()> {
+        if !self.theme_changed() {
+            return Ok(());
+        }
+        self.sync(widgets, limits, self.update_available)
+    }
+
+    /// Same as [`Self::refresh_system_theme`], computing `limits` only
+    /// when a theme change triggers a sync.
+    pub(crate) fn refresh_system_theme_lazy(
+        &mut self,
+        widgets: &[TrayWidget],
+        limits: impl FnOnce() -> ProviderLimits,
+    ) -> anyhow::Result<()> {
+        if !self.theme_changed() {
+            return Ok(());
+        }
+        let limits = limits();
+        self.sync(widgets, &limits, self.update_available)
+    }
+
+    fn theme_changed(&mut self) -> bool {
+        system_theme_changed(
+            &mut self.next_theme_check,
+            self.uses_light_theme,
+            Self::THEME_CHECK_INTERVAL,
+            std::time::Instant::now(),
+            crate::platform::win32::shell_uses_light_theme,
+        )
+    }
+}
+
+impl Default for TrayManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn icon_pixels(widget: Option<&TrayWidget>, limits: &ProviderLimits) -> Vec<u8> {
+    widget.map_or_else(
+        || app_icon_pixels().to_vec(),
+        |widget| render_widget(widget, limits),
+    )
+}
+
+fn tooltip_for(widget: Option<&TrayWidget>, limits: &ProviderLimits) -> String {
+    widget
+        .map(|widget| widget_tooltip(widget, limits))
+        .unwrap_or_else(|| "Codex Minibar".into())
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
@@ -1224,6 +1162,7 @@ mod tests {
             let (metrics, pixels) = font.rasterize('8', 18.0);
             assert!(metrics.width > 0 && metrics.height > 0);
             assert!(pixels.iter().any(|pixel| *pixel > 0));
+            println!("fontconfig probe completed");
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -1239,7 +1178,7 @@ mod tests {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "tray::tests::fontconfig_tray_font_works_without_desktop_utilities_on_path",
+                "surfaces::tray::tests::fontconfig_tray_font_works_without_desktop_utilities_on_path",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -1249,7 +1188,8 @@ mod tests {
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("fontconfig probe completed"),
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)

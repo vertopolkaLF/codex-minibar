@@ -20,36 +20,21 @@ pub(crate) enum Tab {
 }
 
 impl Tab {
-    /// Sidebar order.
-    #[cfg(windows)]
+    /// The Explorer taskbar and integrations are Windows-only.
     pub(crate) const ALL: &[Tab] = &[
         Tab::General,
         Tab::Providers,
         Tab::Popup,
         Tab::Schedule,
         Tab::Tray,
+        #[cfg(windows)]
         Tab::Taskbar,
         Tab::Notifications,
         Tab::Appearance,
         Tab::Advanced,
         Tab::Log,
+        #[cfg(windows)]
         Tab::Integrations,
-        Tab::About,
-    ];
-
-    /// Sidebar order. The taskbar strip lives inside Explorer, and the
-    /// integrations (Stream Deck, Command Palette) are Windows apps.
-    #[cfg(not(windows))]
-    pub(crate) const ALL: &[Tab] = &[
-        Tab::General,
-        Tab::Providers,
-        Tab::Popup,
-        Tab::Schedule,
-        Tab::Tray,
-        Tab::Notifications,
-        Tab::Appearance,
-        Tab::Advanced,
-        Tab::Log,
         Tab::About,
     ];
 

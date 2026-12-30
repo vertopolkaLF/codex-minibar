@@ -11,7 +11,6 @@
 
 use std::{
     cell::RefCell,
-    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -199,12 +198,11 @@ pub(crate) struct ToastHost {
     fx: Fx,
     /// Palette of the popup state it was built from, keyed by that state and
     /// the system appearance; resolving the system accent every frame is slow.
-    palette: Option<(*const crate::ui::popup_window::UiState, bool, Palette)>,
+    palette: Option<(super::root::PaletteKey, Palette)>,
+    measured: Option<(SharedString, f32, gpui::Pixels)>,
     ticking: bool,
     visible: bool,
-    #[cfg(windows)]
     hwnd: Option<windows_sys::Win32::Foundation::HWND>,
-    #[cfg(windows)]
     last_region: Vec<super::win32::Rect>,
 }
 
@@ -222,9 +220,6 @@ struct Drag {
 }
 
 fn progress(elapsed: Duration, duration: Duration) -> f32 {
-    if duration.is_zero() {
-        return 1.0;
-    }
     (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
 }
 
@@ -297,11 +292,10 @@ impl ToastHost {
             dismissed_keys: Vec::new(),
             fx: Fx::default(),
             palette: None,
+            measured: None,
             ticking: false,
             visible: false,
-            #[cfg(windows)]
             hwnd: None,
-            #[cfg(windows)]
             last_region: Vec::new(),
         }
     }
@@ -312,18 +306,17 @@ impl ToastHost {
             return self
                 .palette
                 .as_ref()
-                .map(|(_, _, palette)| palette.clone())
+                .map(|(_, palette)| palette.clone())
                 .unwrap_or_else(|| fallback_palette(system_dark, &self.default_font));
         };
-        let key = Rc::as_ptr(&root.ui);
-        if let Some((cached, dark, palette)) = &self.palette
+        let key = root.palette_key(system_dark, crate::settings::PopupBackgroundMaterial::Solid);
+        if let Some((cached, palette)) = &self.palette
             && *cached == key
-            && *dark == system_dark
         {
             return palette.clone();
         }
         let palette = root.palette_for(system_dark);
-        self.palette = Some((key, system_dark, palette.clone()));
+        self.palette = Some((key, palette.clone()));
         palette
     }
 
@@ -344,7 +337,6 @@ impl ToastHost {
     /// from the same metrics the card is laid out with. Cards have a fixed
     /// height so the stack can glide without waiting for layout.
     fn measure(
-        &self,
         notification: &Notification,
         hero: Option<usize>,
         window: &Window,
@@ -439,7 +431,7 @@ impl ToastHost {
             .summary
             .as_deref()
             .and_then(|summary| super::toast_summary::hero(summary, HERO_WIDTH, HERO_HEIGHT));
-        let (height, summary_height) = self.measure(
+        let (height, summary_height) = Self::measure(
             &notification,
             hero.as_ref().map(|(index, _)| *index),
             window,
@@ -595,10 +587,11 @@ impl ToastHost {
     /// Lets go of the held card: far or fast enough closes it, otherwise it
     /// springs back.
     fn end_drag(&mut self, cx: &mut Context<Self>) {
-        let Some(card) = self.cards.iter_mut().find(|card| card.drag.is_some()) else {
-            return;
-        };
-        let Some(drag) = card.drag.take() else {
+        let Some((card, drag)) = self
+            .cards
+            .iter_mut()
+            .find_map(|card| card.drag.take().map(|drag| (card, drag)))
+        else {
             return;
         };
         card.swallow_click = drag.moved;
@@ -606,7 +599,9 @@ impl ToastHost {
         let fling = recent && drag.velocity > SWIPE_FLING;
         if drag.moved && (drag.offset > SWIPE_DISMISS || fling) && card.leaving.is_none() {
             card.swiped = drag.offset.max(0.0);
-            card.leaving = Some(Instant::now());
+            let id = card.id;
+            self.dismiss(id, cx);
+            return;
         }
         cx.notify();
     }
@@ -662,13 +657,8 @@ async fn tick(this: gpui::WeakEntity<ToastHost>, cx: &mut AsyncApp) {
             if this.cards.is_empty() {
                 this.ticking = false;
                 this.visible = false;
-                #[cfg(windows)]
-                {
-                    this.last_region.clear();
-                    return Some(this.hwnd);
-                }
-                #[cfg(not(windows))]
-                return Some(());
+                this.last_region.clear();
+                return Some(this.hwnd);
             }
             cx.notify();
             None
@@ -676,7 +666,6 @@ async fn tick(this: gpui::WeakEntity<ToastHost>, cx: &mut AsyncApp) {
             return;
         };
         if let Some(_hwnd) = state {
-            #[cfg(windows)]
             if let Some(hwnd) = _hwnd {
                 super::win32::set_region(hwnd, None, 0);
                 super::win32::hide(hwnd);
@@ -706,6 +695,22 @@ impl Render for ToastHost {
         self.fx.begin_frame(animate);
         self.advance(now, animate);
         let palette = self.palette(window, cx);
+        let metrics = (
+            palette.font_family.clone(),
+            palette.card_gap,
+            window.viewport_size().height,
+        );
+        if self.measured.as_ref() != Some(&metrics) {
+            for card in &mut self.cards {
+                (card.height, card.summary_height) = Self::measure(
+                    &card.notification,
+                    card.hero.as_ref().map(|(index, _)| *index),
+                    window,
+                    &palette,
+                );
+            }
+            self.measured = Some(metrics);
+        }
         let prefs = self.prefs(cx);
 
         // Bottom-up stack: the newest card sits lowest. Leaving cards keep
@@ -730,12 +735,10 @@ impl Render for ToastHost {
 
         let mut animating = false;
         let mut elements: Vec<AnyElement> = Vec::with_capacity(self.cards.len());
-        #[cfg(windows)]
         let mut region = Vec::with_capacity(self.cards.len());
         let scale = window.scale_factor();
         // The host can reach past the work area; the shadow stops at its
         // bottom so it never makes the taskbar unclickable.
-        #[cfg(windows)]
         let floor = f32::from(window.viewport_size().height)
             - (EDGE - crate::ui::popup::EDGE_MARGIN_PX as f32 / scale).max(0.0);
         for (card, (y, height)) in self.cards.iter().zip(frames) {
@@ -766,7 +769,6 @@ impl Render for ToastHost {
             let fade = 1.0 - (offset.max(0.0) / CARD_WIDTH).min(1.0) * 0.6;
             let alpha = (enter * 2.0).min(1.0) * (1.0 - exit_eased) * fade;
             let x = EDGE + slide + offset;
-            #[cfg(windows)]
             if alpha > 0.0 {
                 // Card and shadow; the card slides out past the host edge.
                 let left = ((x - SHADOW_REACH).max(0.0) * scale).floor() as i32;
@@ -817,15 +819,12 @@ impl Render for ToastHost {
                 cx,
             ));
         }
-        #[cfg(windows)]
         if let Some(hwnd) = self.hwnd
             && region != self.last_region
+            && set_region(hwnd, &region)
         {
-            set_region(hwnd, &region);
             self.last_region = region;
         }
-        #[cfg(not(windows))]
-        let _ = scale;
         if animating || self.fx.is_animating() {
             window.request_animation_frame();
         }
@@ -1102,7 +1101,7 @@ impl ToastHost {
             .bg(palette.solid_background)
             // The popup capsule's hairline.
             .border_1()
-            .border_color(match (palette.window_border(), palette.dark) {
+            .border_color(match (palette.window_outline, palette.dark) {
                 (false, _) => gpui::transparent_black(),
                 (true, true) => rgba8(255, 255, 255, 0x14),
                 (true, false) => rgba8(0, 0, 0, 0x12),
@@ -1363,15 +1362,14 @@ fn limit_card(
 }
 
 /// Union of rounded card rectangles as the host's visible and clickable area.
-#[cfg(windows)]
-fn set_region(hwnd: windows_sys::Win32::Foundation::HWND, rects: &[super::win32::Rect]) {
+fn set_region(hwnd: windows_sys::Win32::Foundation::HWND, rects: &[super::win32::Rect]) -> bool {
     use windows_sys::Win32::Graphics::Gdi::{
         CombineRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
     };
     unsafe {
         let region = CreateRectRgn(0, 0, 0, 0);
         if region.is_null() {
-            return;
+            return false;
         }
         for rect in rects {
             let part = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
@@ -1380,14 +1378,16 @@ fn set_region(hwnd: windows_sys::Win32::Foundation::HWND, rects: &[super::win32:
                 DeleteObject(part);
             }
         }
-        // Ownership of the region passes to the system.
-        SetWindowRgn(hwnd, region, 0);
+        if SetWindowRgn(hwnd, region, 0) == 0 {
+            DeleteObject(region);
+            return false;
+        }
+        true
     }
 }
 
 /// Bottom-right host rectangle on the primary monitor, left of the popup
 /// when it is open so the cards never cover it.
-#[cfg(windows)]
 fn host_rect(popup_left: Option<i32>) -> super::win32::Rect {
     let monitor = super::win32::monitor_for_point(0, 0);
     let scale = monitor.scale();
@@ -1435,7 +1435,6 @@ pub(super) async fn post(
     if !appear {
         super::gpu_startup::wake();
     }
-    #[cfg(windows)]
     if appear {
         let popup_left = popup
             .update(cx, |root, _, _| root.capsule_screen_left())
@@ -1458,8 +1457,6 @@ pub(super) async fn post(
             super::win32::show(hwnd);
         }
     }
-    #[cfg(not(windows))]
-    let _ = appear;
 }
 
 async fn open_host(
@@ -1500,7 +1497,6 @@ async fn open_host(
             return None;
         }
     };
-    #[cfg(windows)]
     {
         let hwnd = handle
             .update(cx, |_, window, _| crate::ui::gui::hwnd_from_window(window))

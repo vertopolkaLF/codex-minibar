@@ -296,11 +296,6 @@ impl Palette {
         self
     }
 
-    /// Whether the popup and toast windows draw their edge hairline.
-    pub(crate) fn window_border(&self) -> bool {
-        self.window_outline
-    }
-
     /// Badge plates on this theme's cards: a neutral plate for `Auto`.
     pub(crate) fn plate(&self) -> Plate {
         Plate {
@@ -701,7 +696,6 @@ impl Palette {
         }
     }
 
-    /// Brand tint of a small provider mark on this theme's cards.
     /// Color of a sub-limit segment inside a quota bar (Claude's Fable
     /// window in the weekly bar): the Claude brand color, or the accent's
     /// complement when the accent itself is close to it.

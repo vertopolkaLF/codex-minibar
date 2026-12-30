@@ -91,6 +91,14 @@ PlasmoidItem {
         runner.connectSource(command);
     }
 
+    function toggleMinibar() {
+        if (root.running) {
+            root.callService("Toggle", [""]);
+        } else {
+            runner.connectSource(shellQuote(root.executable) + " --show </dev/null >/dev/null 2>&1 &");
+        }
+    }
+
     function refreshNow() {
         statusSource.connectSource(root.statusCommand);
     }
@@ -147,7 +155,7 @@ PlasmoidItem {
         acceptedButtons: Qt.LeftButton | Qt.MiddleButton
         onClicked: mouse => {
             if (mouse.button === Qt.MiddleButton) {
-                root.callService("Toggle", [""]);
+                root.toggleMinibar();
             } else {
                 root.expanded = !root.expanded;
             }
@@ -268,7 +276,7 @@ PlasmoidItem {
             PlasmaComponents.Button {
                 text: "Open Codex Minibar"
                 icon.name: "codex-minibar"
-                onClicked: root.callService("Toggle", [""])
+                onClicked: root.toggleMinibar()
             }
 
             PlasmaComponents.Button {

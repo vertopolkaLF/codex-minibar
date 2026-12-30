@@ -76,11 +76,9 @@ impl AntigravityActivator {
                 profile.is_absolute(),
                 "Choose an absolute Antigravity profile folder"
             );
-            let token = fs::read(profile.join("antigravity-acp/antigravity-oauth-token"))
-                .context("Antigravity profile has no CLI sign-in; sign in with `agy` or T3 Code")?;
-            super::parse_credential_blob(&token)?;
-            let home = cli_usage::usage_home(profile)?;
-            Some((home, token))
+            let path = profile.join("antigravity-acp/antigravity-oauth-token");
+            let expected = read_profile_token(&path)?.1;
+            Some((cli_usage::usage_home(profile)?, path, expected))
         } else {
             if !super::signed_in() {
                 bail!("official Antigravity session not found; run `agy` and sign in");
@@ -90,20 +88,38 @@ impl AntigravityActivator {
 
         let lock = usage_home
             .as_ref()
-            .map(|(home, _)| cli_usage::home_lock(home));
+            .map(|(home, ..)| cli_usage::home_lock(home));
         let _guard = lock.as_ref().map(|lock| {
             lock.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
-        if let Some((home, token)) = &usage_home {
-            cli_usage::copy_token(token, home)?;
-        }
-        let home = usage_home.as_ref().map(|(home, _)| home.as_path());
-
         let initial_model = default_model(pool);
         run_with_fallbacks(pool, initial_model, |model, include_effort| {
+            let home = if let Some((home, path, expected)) = &usage_home {
+                self.check_cancelled()?;
+                let (token, current) = read_profile_token(path).map_err(RunError::Fatal)?;
+                if !same_login(expected, &current) {
+                    return Err(RunError::Fatal(anyhow::anyhow!(
+                        "Antigravity profile changed accounts before activation"
+                    )));
+                }
+                self.check_cancelled()?;
+                cli_usage::copy_token(&token, home).map_err(RunError::Fatal)?;
+                Some(home.as_path())
+            } else {
+                None
+            };
             self.run_once(&program, &workspace, home, model, include_effort)
         })
+    }
+
+    fn check_cancelled(&self) -> std::result::Result<(), RunError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(RunError::Fatal(anyhow::anyhow!(
+                "Antigravity activation cancelled"
+            )));
+        }
+        Ok(())
     }
 
     fn run_once(
@@ -123,6 +139,7 @@ impl AntigravityActivator {
             }
         ));
         let command = build_command(program, workspace, home, model, include_effort);
+        self.check_cancelled()?;
         let mut agy = renew::Agy::spawn(command)
             .context("launch Antigravity activation through `agy`")
             .map_err(RunError::Fatal)?;
@@ -303,6 +320,21 @@ fn activation_args(model: &str, include_effort: bool) -> Vec<String> {
     args
 }
 
+fn read_profile_token(path: &Path) -> Result<(Vec<u8>, super::AntigravitySession)> {
+    let token = fs::read(path)
+        .context("Antigravity profile has no CLI sign-in; sign in with `agy` or T3 Code")?;
+    let session = super::parse_credential_blob(&token)?;
+    Ok((token, session))
+}
+
+fn same_login(expected: &super::AntigravitySession, current: &super::AntigravitySession) -> bool {
+    match (&expected.email, &current.email) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => expected.access_token == current.access_token,
+        _ => false,
+    }
+}
+
 fn build_command(
     program: &Path,
     workspace: &Path,
@@ -319,14 +351,7 @@ fn build_command(
         command.env("BROWSER", browser);
     }
     if let Some(home) = home {
-        command
-            .env("HOME", home)
-            .env("USERPROFILE", home)
-            .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
-            .env("AGY_ACP_FORCE_FILE_STORAGE", "1");
-        if let Some(bundle) = cli_usage::ca_bundle() {
-            command.env("SSL_CERT_FILE", bundle);
-        }
+        cli_usage::configure_home(&mut command, home);
     } else {
         #[cfg(windows)]
         command.env_remove("SSH_CONNECTION");
@@ -736,6 +761,18 @@ mod tests {
             sanitize_error("https://accounts.google.com/o/oauth2/auth?oauth=1"),
             "Antigravity activation failed"
         );
+    }
+
+    #[test]
+    fn profile_switch_invalidates_pending_activation_even_with_a_fresh_token() {
+        let session = |email: &str, token: &str| super::super::AntigravitySession {
+            email: (!email.is_empty()).then(|| email.to_owned()),
+            access_token: token.into(),
+            expires_at: None,
+        };
+        assert!(same_login(&session("a", "old"), &session("a", "new")));
+        assert!(!same_login(&session("a", "old"), &session("b", "new")));
+        assert!(!same_login(&session("", "old"), &session("", "new")));
     }
 
     #[test]

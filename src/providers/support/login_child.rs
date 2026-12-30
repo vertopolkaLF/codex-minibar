@@ -83,6 +83,30 @@ impl Drop for Attributes {
     }
 }
 
+pub(crate) fn kill_on_close_job() -> io::Result<OwnedHandle> {
+    // SAFETY: the job has no name or security attributes, the limits are
+    // initialized for the requested class, and the owned handle closes on error.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = OwnedHandle::from_raw_handle(job);
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
+
 impl LoginChild {
     pub(crate) fn spawn(command: &Command) -> io::Result<Self> {
         let application = wide(command.get_program())?;
@@ -126,22 +150,7 @@ impl LoginChild {
         // SAFETY: owned job/process handles close on every error. Only the NUL
         // stdio handle is inherited; the job handle remains in the parent.
         unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            let job = OwnedHandle::from_raw_handle(job);
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if SetInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                std::mem::size_of_val(&limits) as u32,
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
+            let job = kill_on_close_job()?;
             let mut bytes = 0;
             InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut bytes);
             if bytes == 0 {

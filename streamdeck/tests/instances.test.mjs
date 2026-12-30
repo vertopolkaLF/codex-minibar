@@ -275,3 +275,109 @@ test("missing or disbanded groups stay unavailable and cycling supports group id
   assert.equal(selectedProvider(groupSnapshot, cycling).id, "group:antigravity");
   assert.equal(selectedProvider(groupSnapshot, { ...cycling, cycleIndex: 1 }).id, "codex");
 });
+
+test("empty settings use rings and cycling across drivers finds the new limits (EXT-03, EXT-09)", () => {
+  const empty = normalizeSettings({});
+  assert.equal(empty.presentation, "rings");
+
+  const settings = normalizeSettings({ clickAction: "cycle_provider", cycleIndex: 1 });
+  assert.equal(settings.presentation, "rings");
+  assert.match(decodeURIComponent(renderIndicator(snapshot, settings, true)), />93%</);
+
+  // Suffix mapping preserves weekly when cycling from codex to claude.
+  const multi = {
+    providers: [{
+      ...instance("claude", "claude", 10),
+      metrics: [
+        { id: "claude.session", label: "5h", window: window(10) },
+        { id: "claude.weekly", label: "Weekly", window: window(65) },
+      ],
+    }],
+  };
+  const weeklyCycle = normalizeSettings({
+    provider: "codex",
+    singleMetricId: "codex.weekly",
+    clickAction: "cycle_provider",
+    cycleProviders: ["codex", "claude"],
+    cycleIndex: 1,
+    presentation: "numbers",
+    resetDisplay: "hidden",
+  });
+  assert.match(decodeURIComponent(renderIndicator(multi, weeklyCycle, true)), />35%</);
+});
+
+test("zero usage does not draw a depleted ring in single or dual mode (EXT-11)", () => {
+  const fresh = {
+    providers: [{
+      ...instance("codex", "codex", 0),
+      metrics: [
+        { id: "codex.session", label: "5h", window: window(0) },
+        { id: "codex.weekly", label: "Weekly", window: window(0) },
+      ],
+    }],
+  };
+  const usedSingle = normalizeSettings({ valueMode: "used", presentation: "rings" });
+  assert.doesNotMatch(decodeURIComponent(renderIndicator(fresh, usedSingle, true)), /#e64a48/);
+
+  const usedDual = normalizeSettings({
+    widget: "dual_limit",
+    metricIds: ["codex.session", "codex.weekly"],
+    valueMode: "used",
+    presentation: "rings",
+  });
+  assert.doesNotMatch(decodeURIComponent(renderIndicator(fresh, usedDual, true)), /#e64a48/);
+});
+
+test("stacked numbers and bars respect resetDisplay time and hidden (EXT-10)", () => {
+  const future = new Date(Date.now() + 90 * 60_000).toISOString();
+  const clock = new Date(future).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+  const timed = {
+    providers: [{
+      ...instance("codex", "codex", 20),
+      metrics: [{ id: "codex.session", label: "5h", window: { used_percent: 20, remaining_percent: 80, resets_at: future, duration_minutes: 300 } }],
+    }],
+  };
+
+  for (const presentation of ["numbers", "bars"]) {
+    const timeSvg = decodeURIComponent(renderIndicator(timed, normalizeSettings({ presentation, resetDisplay: "time", showCountdown: true }), true));
+    assert.ok(timeSvg.includes(`>${clock}<`), `${presentation} should render clock time ${clock}`);
+
+    const hiddenSvg = decodeURIComponent(renderIndicator(timed, normalizeSettings({ presentation, resetDisplay: "hidden", showCountdown: true }), true));
+    assert.doesNotMatch(hiddenSvg, /font-size="12"/, `${presentation} should hide reset footer when resetDisplay=hidden`);
+  }
+});
+
+test("sub-minute remaining resets stay active and nearestReset skips expired windows (EXT-12, EXT-13)", () => {
+  const soon = new Date(Date.now() + 30_000).toISOString();
+  const expired = new Date(Date.now() - 30_000).toISOString();
+  const later = new Date(Date.now() + 2 * 3600_000 + 30_000).toISOString();
+  const soonClock = new Date(soon).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+
+  const subMinuteSnapshot = {
+    providers: [{
+      ...instance("codex", "codex", 25),
+      metrics: [{ id: "codex.session", label: "5h", window: { used_percent: 25, remaining_percent: 75, resets_at: soon, duration_minutes: 300 } }],
+    }],
+  };
+  const countdownSvg = decodeURIComponent(renderIndicator(subMinuteSnapshot, normalizeSettings({ presentation: "reset_countdown" }), true));
+  assert.match(countdownSvg, />0:01</);
+  const ringTimeSvg = decodeURIComponent(renderIndicator(subMinuteSnapshot, normalizeSettings({ presentation: "rings", resetDisplay: "time" }), true));
+  assert.ok(ringTimeSvg.includes(`>${soonClock}<`), `expected clock time ${soonClock} for sub-minute reset`);
+
+  const dualSnapshot = {
+    providers: [{
+      ...instance("codex", "codex", 25),
+      metrics: [
+        { id: "codex.session", label: "5h", window: { used_percent: 25, remaining_percent: 75, resets_at: expired, duration_minutes: 300 } },
+        { id: "codex.weekly", label: "Weekly", window: { used_percent: 50, remaining_percent: 50, resets_at: later, duration_minutes: 10_080 } },
+      ],
+    }],
+  };
+  const dualNumbers = decodeURIComponent(renderIndicator(dualSnapshot, normalizeSettings({
+    widget: "dual_limit",
+    metricIds: ["codex.session", "codex.weekly"],
+    presentation: "numbers",
+    resetDisplay: "countdown",
+  }), true));
+  assert.match(dualNumbers, />2:01</);
+});

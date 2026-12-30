@@ -443,48 +443,8 @@ pub(crate) fn decrypt_oscrypt_v10(envelope: &str, master_key: &[u8]) -> Result<V
         .map_err(|_| anyhow!("could not decrypt the OSCrypt envelope"))
 }
 
-/// `CryptUnprotectData` for the current user. The DPAPI blob is bound to the
-/// Windows account, so this only ever succeeds for the signed-in user.
 #[cfg(windows)]
-pub(crate) fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptUnprotectData},
-    };
-
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(data.len()).context("DPAPI blob is too large")?,
-        pbData: data.as_ptr().cast_mut(),
-    };
-    let mut output = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: std::ptr::null_mut(),
-    };
-    // SAFETY: both blobs are initialized and live across the call, and the
-    // out-blob is only read after a success return.
-    let succeeded = unsafe {
-        CryptUnprotectData(
-            &input,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-            &mut output,
-        )
-    } != 0;
-    if !succeeded {
-        bail!(
-            "CryptUnprotectData failed: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    // SAFETY: CryptUnprotectData reported a buffer of `cbData` readable bytes.
-    let key = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
-    // SAFETY: the out-blob buffer is DPAPI-allocated with LocalAlloc.
-    unsafe { LocalFree(output.pbData.cast()) };
-    Ok(key)
-}
+pub(crate) use crate::platform::secrets::unprotect;
 
 #[cfg(not(windows))]
 fn unprotect(_data: &[u8]) -> Result<Vec<u8>> {

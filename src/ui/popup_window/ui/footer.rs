@@ -10,7 +10,7 @@ use gpui::{
 
 use super::{
     components,
-    root::{PopupRoot, eid, view_key},
+    root::{PopupRoot, eid},
     theme::Palette,
 };
 use crate::ui::gui::{color::HslaExt, fx, mark::icon};
@@ -98,6 +98,32 @@ impl PopupRoot {
         )
     }
 
+    fn render_edit_button(
+        &mut self,
+        id: &'static str,
+        button: f32,
+        glyph: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let editing = self.home_editing;
+        self.render_action_button(
+            id,
+            if editing {
+                "fluent-checkmark"
+            } else {
+                "fluent-edit"
+            },
+            crate::i18n::tr(if editing { "done" } else { "edit-home" }).into(),
+            button,
+            glyph,
+            editing,
+            cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.set_home_editing(!this.home_editing, cx)
+            }),
+            cx,
+        )
+    }
+
     pub(super) fn render_floating_header(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let editing = self.home_editing;
         let edit_presence = self.fx.toggle(
@@ -105,22 +131,7 @@ impl PopupRoot {
             self.ui.settings.show_edit_home_button || editing,
             fx::NORMAL,
         );
-        let edit = self.render_action_button(
-            "floating-edit-home",
-            if editing {
-                "fluent-checkmark"
-            } else {
-                "fluent-edit"
-            },
-            crate::i18n::tr(if editing { "done" } else { "edit-home" }).into(),
-            24.0,
-            16.0,
-            editing,
-            cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.set_home_editing(!this.home_editing, cx)
-            }),
-            cx,
-        );
+        let edit = self.render_edit_button("floating-edit-home", 24.0, 16.0, cx);
         let columns = self.render_action_button(
             "two-columns",
             "fluent-layout-column-two",
@@ -399,18 +410,8 @@ impl PopupRoot {
                     .bg(palette.accent),
             );
         }
-        let reorderable: Vec<PopupView> = model::provider_tabs(&self.ui);
         for (index, tab) in tabs.into_iter().enumerate() {
-            let element = self.render_tab(
-                tab,
-                index,
-                step,
-                button,
-                size,
-                &reorderable,
-                threads_presence,
-                cx,
-            );
+            let element = self.render_tab(tab, index, step, button, size, threads_presence, cx);
             strip = strip.child(element);
         }
 
@@ -435,22 +436,8 @@ impl PopupRoot {
         let gap = size.action_spacing() as f32;
         let mut actions = div().flex().flex_row().items_center().flex_none();
         if edit_presence > 0.0 {
-            let button_element = self.render_action_button(
-                "edit-home",
-                if editing {
-                    "fluent-checkmark"
-                } else {
-                    "fluent-edit"
-                },
-                crate::i18n::tr(if editing { "done" } else { "edit-home" }).into(),
-                button,
-                size.icon_glyph_size() as f32,
-                editing,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.set_home_editing(!this.home_editing, cx)
-                }),
-                cx,
-            );
+            let button_element =
+                self.render_edit_button("edit-home", button, size.icon_glyph_size() as f32, cx);
             // Grows in from the left edge of the actions so nothing jumps.
             actions = actions.child(
                 div()
@@ -491,7 +478,7 @@ impl PopupRoot {
                 button,
                 size.icon_glyph_size() as f32,
                 false,
-                cx.listener(|this, _: &ClickEvent, _, _| this.open_settings()),
+                cx.listener(|_, _: &ClickEvent, _, _| crate::ui::settings_window::open()),
                 cx,
             ));
         if self.ui.update_version.is_some() {
@@ -539,7 +526,6 @@ impl PopupRoot {
         step: f32,
         button: f32,
         size: crate::settings::BottomBarSize,
-        reorderable: &[PopupView],
         threads_presence: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -618,7 +604,10 @@ impl PopupRoot {
                     .child(components::error_badge(13.0, &palette)),
             );
         }
-        if reorderable.contains(&tab.view) {
+        if matches!(
+            tab.view,
+            PopupView::Accounts(_) | PopupView::Provider(_) | PopupView::Group(_)
+        ) {
             let target = tab.view;
             let drag = TabDrag {
                 view: target,
@@ -654,7 +643,6 @@ impl PopupRoot {
                     this.reorder_provider_tab(drag.view, target, cx);
                 }));
         }
-        let _ = view_key;
         element.into_any_element()
     }
 

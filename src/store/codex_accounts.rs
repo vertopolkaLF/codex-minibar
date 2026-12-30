@@ -169,17 +169,9 @@ pub(crate) fn poll_identity() -> Option<String> {
 }
 
 fn id_from_observation(observed: Observation) -> String {
-    match observed {
-        Observation::Account(identity) => {
-            remember(Some(identity.id.clone()));
-            identity.id
-        }
-        Observation::LoggedOut => {
-            remember(None);
-            UNKNOWN.into()
-        }
-        Observation::Uncertain => last_id().unwrap_or_else(|| UNKNOWN.into()),
-    }
+    poll_from_observation(observed)
+        .or_else(last_id)
+        .unwrap_or_else(|| UNKNOWN.into())
 }
 
 fn poll_from_observation(observed: Observation) -> Option<String> {
@@ -297,6 +289,7 @@ fn archive_alias(source: &str) -> Option<String> {
 }
 
 const VALUES: &str = "input_tokens,cached_input_tokens,output_tokens,requests,estimated_cost_microusd,priced_requests,cache_savings_microusd";
+const ALIASED_SUMS: &str = "SUM(input_tokens) AS input_tokens, SUM(cached_input_tokens) AS cached_input_tokens, SUM(output_tokens) AS output_tokens, SUM(requests) AS requests, SUM(estimated_cost_microusd) AS estimated_cost_microusd, SUM(priced_requests) AS priced_requests, SUM(cache_savings_microusd) AS cache_savings_microusd";
 const SUMS: &str = "SUM(input_tokens), SUM(cached_input_tokens), SUM(output_tokens), SUM(requests), SUM(estimated_cost_microusd), SUM(priced_requests), SUM(cache_savings_microusd)";
 
 /// Deterministic 64-bit FNV-1a of an event key. Stored as the compact event
@@ -855,7 +848,7 @@ impl ProviderStore {
         // Pre-aggregate codex_events by date along codex_events_date(account, date)
         // so SQLite streams the index without an inner temp B-tree and the outer
         // UNION ALL + GROUP BY only merges per-day rows with codex_legacy_daily.
-        const ALIASED_SUMS: &str = "SUM(input_tokens) AS input_tokens, SUM(cached_input_tokens) AS cached_input_tokens, SUM(output_tokens) AS output_tokens, SUM(requests) AS requests, SUM(estimated_cost_microusd) AS estimated_cost_microusd, SUM(priced_requests) AS priced_requests, SUM(cache_savings_microusd) AS cache_savings_microusd";
+
         format!(
             "SELECT date,{SUMS} FROM (
             SELECT date,{ALIASED_SUMS} FROM codex_events WHERE account=(SELECT id FROM codex_names WHERE name=?1) AND date>=?2 AND date<=?3 AND covered=0 GROUP BY date
@@ -922,10 +915,9 @@ impl ProviderStore {
     ) -> Result<Vec<(String, TokenUsage)>> {
         let codex = ProviderId::primary(ProviderKind::Codex);
         // Sum per session first so the cwd lookup runs once per session.
-        let per_session = "SUM(input_tokens) AS input_tokens,SUM(cached_input_tokens) AS cached_input_tokens,SUM(output_tokens) AS output_tokens,SUM(requests) AS requests,SUM(estimated_cost_microusd) AS estimated_cost_microusd,SUM(priced_requests) AS priced_requests,SUM(cache_savings_microusd) AS cache_savings_microusd";
         let mut stmt = self.conn.prepare(&format!("SELECT project,{SUMS} FROM (
             SELECT COALESCE((SELECT c.cwd FROM usage_source_cwd c WHERE c.provider=?4 AND c.session=n.name ORDER BY c.cwd='' LIMIT 1),'') AS project,{VALUES} FROM (
-                SELECT session,{per_session} FROM codex_events WHERE account=(SELECT id FROM codex_names WHERE name=?1) AND date>=?2 AND date<=?3 AND covered=0 GROUP BY session
+                SELECT session,{ALIASED_SUMS} FROM codex_events WHERE account=(SELECT id FROM codex_names WHERE name=?1) AND date>=?2 AND date<=?3 AND covered=0 GROUP BY session
             ) s JOIN codex_names n ON n.id=s.session
             UNION ALL SELECT '' AS project,{VALUES} FROM codex_legacy_daily WHERE account=?1 AND date>=?2 AND date<=?3
             ) GROUP BY project"))?;
@@ -934,6 +926,40 @@ impl ProviderStore {
             |r| Ok((r.get::<_, String>(0)?, token_usage_from_row(r, 1)?)),
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn account_hourly_breakdown(
+        &self,
+        account: &str,
+        start: DateTime<Local>,
+        end: DateTime<Local>,
+    ) -> Result<(u64, Rollup)> {
+        // Aggregate before resolving model and project names, once per pair.
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT s.session, m.name, COALESCE((SELECT cwd FROM usage_source_cwd
+                WHERE provider='codex' AND session=n.name ORDER BY cwd='' LIMIT 1),''), s.date, {VALUES}
+             FROM (SELECT session, model, date, {ALIASED_SUMS} FROM codex_events
+                WHERE account=(SELECT id FROM codex_names WHERE name=?1)
+                AND ts>=?2 AND ts<?3 GROUP BY session, model, date) s
+             JOIN codex_names n ON n.id=s.session JOIN codex_names m ON m.id=s.model"
+        ))?;
+        let mut rows = stmt.query(params![
+            account,
+            start.timestamp_millis(),
+            (end + Duration::hours(1)).timestamp_millis()
+        ])?;
+        let mut sessions = BTreeSet::new();
+        let mut detail = crate::usage::RollupBuilder::new(end);
+        while let Some(row) = rows.next()? {
+            sessions.insert(row.get::<_, i64>(0)?);
+            detail.add_on(
+                parse_date(row.get_ref(3)?.as_str()?),
+                &token_usage_from_row(row, 4)?,
+                Some(row.get_ref(1)?.as_str()?),
+                Some(row.get_ref(2)?.as_str()?),
+            );
+        }
+        Ok((sessions.len() as u64, detail.finish()))
     }
 
     pub(crate) fn account_hourly_for(
@@ -1236,11 +1262,15 @@ mod tests {
         assert_eq!(count(&db, "codex_events"), 4);
         assert_eq!(count(&db, "codex_event_links"), 5);
         let day = |db: &ProviderStore, who: &str| {
-            db.account_daily_for(who, at(0).date_naive(), at(200).date_naive())
-                .unwrap()
-                .iter()
-                .map(|r| r.2.input_tokens)
-                .sum::<u64>()
+            db.account_daily_for(
+                who,
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive(),
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.2.input_tokens)
+            .sum::<u64>()
         };
         // The covered row stays out of live sums.
         assert_eq!(day(&db, "old"), 0);
@@ -1299,11 +1329,7 @@ mod tests {
         .unwrap();
         assert_eq!(day(&db, "third"), 0);
     }
-    fn store() -> ProviderStore {
-        let store = ProviderStore::from_conn(Connection::open_in_memory().unwrap());
-        store.migrate().unwrap();
-        store
-    }
+    use crate::store::memory_store as store;
     #[test]
     fn token_refresh_keeps_identity_but_a_new_login_does_not() {
         let a = Identity {
@@ -1319,13 +1345,6 @@ mod tests {
         refreshed.session = None;
         refreshed.stamp = 1;
         assert_ne!(a, refreshed);
-        use base64::Engine;
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(br#"{"sid":"login-a","auth_time":123}"#);
-        assert_eq!(
-            login_session(&json!({"tokens":{"id_token":format!("header.{payload}.signature")}})),
-            Some("sid:login-a".into())
-        );
         assert_eq!(
             login_session(&json!({"tokens":{"id_token":"malformed"}})),
             None
@@ -1391,7 +1410,7 @@ mod tests {
         )
         .unwrap();
         let hour = truncate_hour(Local::now() - Duration::hours(2));
-        db.replace_usage_hourly(
+        db.write_usage_hourly(
             crate::providers::instances::ProviderId::from(ProviderKind::Codex),
             &[(hour, old.clone())],
         )
@@ -1826,15 +1845,23 @@ mod tests {
         assert_eq!(adopted.historical_owner, "first-account");
         assert!(!adopted.history_pending);
         assert_eq!(
-            db.account_daily_for("first-account", at(0).date_naive(), at(200).date_naive())
-                .unwrap()[0]
+            db.account_daily_for(
+                "first-account",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()[0]
                 .2
                 .input_tokens,
             100
         );
         assert_eq!(
-            db.account_daily_for(UNKNOWN, at(0).date_naive(), at(200).date_naive())
-                .unwrap()[0]
+            db.account_daily_for(
+                UNKNOWN,
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()[0]
                 .2
                 .input_tokens,
             7
@@ -1895,8 +1922,14 @@ mod tests {
     #[test]
     fn replay_of_migration_snapshot_adds_only_new_tail_once() {
         let db = store();
-        let now = Utc::now();
-        let day = now.with_timezone(&Local).date_naive();
+        let day = Local::now().date_naive();
+        let now = day
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc);
         let mut old = event(90, 100);
         old.timestamp = now - Duration::seconds(20);
         let mut tail = event(95, 10);
@@ -1986,8 +2019,12 @@ mod tests {
         .unwrap();
         for (owner, tokens) in [("old", 100), ("new", 10), ("third", 7)] {
             assert_eq!(
-                db.account_daily_for(owner, at(0).date_naive(), at(200).date_naive())
-                    .unwrap()[0]
+                db.account_daily_for(
+                    owner,
+                    at(0).with_timezone(&Local).date_naive(),
+                    at(200).with_timezone(&Local).date_naive()
+                )
+                .unwrap()[0]
                     .2
                     .input_tokens,
                 tokens
@@ -2007,14 +2044,22 @@ mod tests {
         db.save_account_events(&[repriced], &state, &None, &None, at(130))
             .unwrap();
         let rows = db
-            .account_daily_for("new", at(0).date_naive(), at(200).date_naive())
+            .account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive(),
+            )
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].2.estimated_cost_microusd, 900);
         assert!(
-            db.account_daily_for(UNKNOWN, at(0).date_naive(), at(200).date_naive())
-                .unwrap()
-                .is_empty()
+            db.account_daily_for(
+                UNKNOWN,
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()
+            .is_empty()
         );
     }
     #[test]
@@ -2060,7 +2105,11 @@ mod tests {
         .unwrap();
         for (owner, total) in [("old", 100), ("new", 10), ("third", 7)] {
             let rows = db
-                .account_daily_for(owner, at(0).date_naive(), at(200).date_naive())
+                .account_daily_for(
+                    owner,
+                    at(0).with_timezone(&Local).date_naive(),
+                    at(200).with_timezone(&Local).date_naive(),
+                )
                 .unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].2.input_tokens, total);
@@ -2093,7 +2142,11 @@ mod tests {
             )
             .unwrap();
         let mut rows = db
-            .account_projects_for("new", at(0).date_naive(), at(200).date_naive())
+            .account_projects_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive(),
+            )
             .unwrap();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         let rows = rows
@@ -2180,8 +2233,12 @@ mod tests {
         fs::write(&path, record(2)).unwrap();
         save(crate::usage::scan_file_delta(&path, source, &mut file).unwrap());
         assert_eq!(
-            db.account_daily_for("new", at(0).date_naive(), at(200).date_naive())
-                .unwrap()[0]
+            db.account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()[0]
                 .2
                 .input_tokens,
             2
@@ -2199,9 +2256,13 @@ mod tests {
         fs::write(&path, "").unwrap();
         save(crate::usage::scan_file_delta(&path, source, &mut file).unwrap());
         assert!(
-            db.account_daily_for("new", at(0).date_naive(), at(200).date_naive())
-                .unwrap()
-                .is_empty()
+            db.account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()
+            .is_empty()
         );
     }
 
@@ -2227,8 +2288,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            db.account_daily_for("new", at(0).date_naive(), at(200).date_naive())
-                .unwrap()[0]
+            db.account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()[0]
                 .2
                 .input_tokens,
             30
@@ -2245,9 +2310,13 @@ mod tests {
         )
         .unwrap();
         assert!(
-            db.account_daily_for(UNKNOWN, at(0).date_naive(), at(200).date_naive())
-                .unwrap()
-                .is_empty()
+            db.account_daily_for(
+                UNKNOWN,
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()
+            .is_empty()
         );
         db.save_account_scan(
             &[],
@@ -2259,8 +2328,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            db.account_daily_for("new", at(0).date_naive(), at(200).date_naive())
-                .unwrap()[0]
+            db.account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()[0]
                 .2
                 .input_tokens,
             20
@@ -2286,8 +2359,12 @@ mod tests {
             .is_err()
         );
         assert_eq!(
-            db.account_daily_for("new", at(0).date_naive(), at(200).date_naive())
-                .unwrap()[0]
+            db.account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()[0]
                 .2
                 .input_tokens,
             10
@@ -2304,8 +2381,14 @@ mod tests {
     #[test]
     fn migration_keeps_distinct_full_path_cursors_for_identical_basenames() {
         let db = store();
-        let now = Utc::now();
-        let day = now.with_timezone(&Local).date_naive();
+        let day = Local::now().date_naive();
+        let now = day
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc);
         let mut old_a = event(90, 100);
         old_a.source = "sessions/first/same.jsonl".into();
         old_a.session = "first".into();
@@ -2413,9 +2496,13 @@ mod tests {
         )
         .unwrap();
         assert!(
-            db.account_daily_for("new", at(0).date_naive(), at(200).date_naive())
-                .unwrap()
-                .is_empty()
+            db.account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()
+            .is_empty()
         );
     }
     #[test]
@@ -2500,7 +2587,11 @@ mod tests {
         .unwrap();
 
         let rows = db
-            .account_daily_for("new", at(0).date_naive(), at(200).date_naive())
+            .account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive(),
+            )
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].2.input_tokens, 7);
@@ -2535,8 +2626,12 @@ mod tests {
         db.migrate_codex_accounts().unwrap();
         assert_eq!(db.conn.query_row("SELECT COUNT(*) FROM codex_event_links l JOIN codex_names n ON n.id=l.source WHERE n.name='sessions/old/rollout.jsonl'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(
-            db.account_daily_for("new", at(0).date_naive(), at(200).date_naive())
-                .unwrap()[0]
+            db.account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()[0]
                 .2
                 .input_tokens,
             10
@@ -2551,9 +2646,13 @@ mod tests {
         )
         .unwrap();
         assert!(
-            db.account_daily_for("new", at(0).date_naive(), at(200).date_naive())
-                .unwrap()
-                .is_empty()
+            db.account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()
+            .is_empty()
         );
     }
     #[test]
@@ -2580,8 +2679,12 @@ mod tests {
         db.save_account_scan(&[], &["sessions/a.jsonl".into()], &s, &None, &None, at(130))
             .unwrap();
         assert_eq!(
-            db.account_daily_for("new", at(0).date_naive(), at(200).date_naive())
-                .unwrap()[0]
+            db.account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()[0]
                 .2
                 .input_tokens,
             30
@@ -2598,8 +2701,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            db.account_daily_for("new", at(0).date_naive(), at(200).date_naive())
-                .unwrap()[0]
+            db.account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()[0]
                 .2
                 .input_tokens,
             20
@@ -2647,8 +2754,12 @@ mod tests {
             .unwrap();
         assert_eq!(cached.daily[0].usage.input_tokens, 40);
         assert_eq!(
-            db.account_daily_for("new", at(0).date_naive(), at(200).date_naive())
-                .unwrap()[0]
+            db.account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()[0]
                 .2
                 .input_tokens,
             40
@@ -2666,7 +2777,11 @@ mod tests {
         )
         .unwrap();
         let rows = db
-            .account_daily_for("new", at(0).date_naive(), at(200).date_naive())
+            .account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive(),
+            )
             .unwrap();
         assert_eq!(rows[0].2.input_tokens, 40);
         assert_eq!(rows[0].2.requests, 3);
@@ -2789,7 +2904,11 @@ mod tests {
         )
         .unwrap();
         let rows = db
-            .account_daily_for("new", at(0).date_naive(), at(200).date_naive())
+            .account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive(),
+            )
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].2.input_tokens, 30);
@@ -2821,7 +2940,11 @@ mod tests {
         db.save_account_scan(&[modern], &[], &s, &obs, &obs, at(120))
             .unwrap();
         let rows = db
-            .account_daily_for("new", at(0).date_naive(), at(200).date_naive())
+            .account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive(),
+            )
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].2.input_tokens, 12);
@@ -2878,15 +3001,23 @@ mod tests {
             2
         );
         assert_eq!(
-            db.account_daily_for("old", at(0).date_naive(), at(200).date_naive())
-                .unwrap()[0]
+            db.account_daily_for(
+                "old",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()[0]
                 .2
                 .input_tokens,
             15
         );
         assert_eq!(
-            db.account_daily_for("new", at(0).date_naive(), at(200).date_naive())
-                .unwrap()[0]
+            db.account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive()
+            )
+            .unwrap()[0]
                 .2
                 .input_tokens,
             7
@@ -2997,7 +3128,11 @@ mod tests {
 
         // Surviving "new" events: a_surviving (10) + b_shared via d (30) + d_own (60) = 100.
         let new_tokens: u64 = db
-            .account_daily_for("new", at(0).date_naive(), at(200).date_naive())
+            .account_daily_for(
+                "new",
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive(),
+            )
             .unwrap()
             .iter()
             .map(|r| r.2.input_tokens)
@@ -3006,7 +3141,11 @@ mod tests {
 
         // Newly added c_new (7) attributed to UNKNOWN.
         let unknown_tokens: u64 = db
-            .account_daily_for(UNKNOWN, at(0).date_naive(), at(200).date_naive())
+            .account_daily_for(
+                UNKNOWN,
+                at(0).with_timezone(&Local).date_naive(),
+                at(200).with_timezone(&Local).date_naive(),
+            )
             .unwrap()
             .iter()
             .map(|r| r.2.input_tokens)

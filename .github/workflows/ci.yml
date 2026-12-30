@@ -10,8 +10,6 @@ permissions:
 # Format, lint and test run as parallel jobs: a formatting slip must not hide
 # lint or test results behind it.
 env:
-  # Large git dep (windows-rs); CLI fetch is less likely to sit silent for minutes.
-  CARGO_NET_GIT_FETCH_WITH_CLI: true
   # Full debuginfo makes Windows codegen/linking slow and bloats the cache;
   # line tables still give file:line in test panics.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only

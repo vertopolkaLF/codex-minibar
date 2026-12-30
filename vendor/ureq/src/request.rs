@@ -147,7 +147,7 @@ impl Request {
                 deadline,
             );
 
-            unit::connect(unit, true, reader).map_err(|e| e.url(url))
+            unit::connect(unit, true, reader)
         };
 
         let response = if !self.agent.state.middleware.is_empty() {
@@ -159,7 +159,6 @@ impl Request {
 
             let next = MiddlewareNext { chain, request_fn };
 
-            // // Run middleware chain
             next.handle(self)?
         } else {
             // Run the request_fn without any further indirection.
@@ -195,7 +194,7 @@ impl Request {
         }
 
         let json_bytes = serde_json::to_vec(&data)
-            .expect("Failed to serialize data passed to send_json into JSON");
+            .map_err(|e| ErrorKind::Io.msg("failed to serialize JSON").src(e))?;
 
         self.do_call(Payload::Bytes(&json_bytes))
     }
@@ -379,14 +378,8 @@ impl Request {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn query(mut self, param: &str, value: &str) -> Self {
-        if let Ok(mut url) = self.parse_url() {
-            url.query_pairs_mut().append_pair(param, value);
-
-            // replace url
-            self.url = url.to_string();
-        }
-        self
+    pub fn query(self, param: &str, value: &str) -> Self {
+        self.query_pairs([(param, value)])
     }
 
     /// Set multi query parameters.
@@ -420,7 +413,6 @@ impl Request {
                 }
             }
 
-            // replace url
             self.url = url.to_string();
         }
         self

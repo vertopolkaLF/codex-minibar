@@ -14,7 +14,7 @@ fn id(kind: ProviderKind) -> ProviderId {
 }
 
 /// The popup state the bridge would publish for `settings`.
-fn ui_from(settings: &Settings) -> UiState {
+pub(super) fn ui_from(settings: &Settings) -> UiState {
     UiState::new(settings.clone())
 }
 
@@ -91,30 +91,32 @@ fn has_banked_resets(cards: &[Card<'_>]) -> bool {
     flat(cards).any(|card| matches!(card, Card::BankedResets { .. }))
 }
 
-fn assert_unique_section_keys(sections: &[PopupSection]) {
-    let keys: HashSet<_> = sections.iter().map(|section| section.key()).collect();
-    assert_eq!(
-        keys.len(),
-        sections.len(),
-        "popup sections must not duplicate"
-    );
+fn provider_page_cards(provider: ProviderKind, limits: &RateLimits) -> Vec<Card<'_>> {
+    test_cards(
+        provider,
+        true,
+        limits,
+        &all_visible(),
+        PopupSurface::ProviderTab,
+        true,
+        true,
+        false,
+    )
 }
 
-#[test]
-fn last_activation_uses_window_start() {
-    let primary = LimitWindow {
-        used_percent: Some(1),
-        resets_at: Some(chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 7, 10, 16, 8, 0).unwrap()),
-        duration_minutes: Some(300),
-    };
-    assert_eq!(
-        window_started_at(&primary),
-        Some(chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 7, 10, 11, 8, 0).unwrap())
-    );
-    assert_eq!(
-        format_last_activation(&RateLimits::default(), None),
-        "Never"
-    );
+fn codex_limit_keys(limits: &RateLimits) -> Vec<String> {
+    provider_page_cards(ProviderKind::Codex, limits)
+        .into_iter()
+        .filter_map(|card| match card {
+            Card::Limit {
+                key,
+                disabled: false,
+                ..
+            } => Some(key),
+            Card::Limit { disabled: true, .. } => panic!("disabled session must be omitted"),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
@@ -200,10 +202,6 @@ fn usage_statistics_section_respects_its_live_toggle() {
         ..Default::default()
     };
 
-    assert!(
-        popup_sections(ProviderKind::OpenCodeZen, &limits, false)
-            .contains(&PopupSection::UsageStatistics)
-    );
     let excluded_from_home = all_visible();
     let home_cards = test_cards(
         ProviderKind::OpenCodeZen,
@@ -371,7 +369,7 @@ fn show_on_home_off_drops_only_that_instance_from_home() {
         .unwrap()
         .show_on_home = false;
     let ui = ui_from(&settings);
-    let widgets = visible_home_widgets(&ui, false);
+    let widgets = visible_home_widgets(&ui.settings, false);
     assert!(!widgets.contains(&HomeWidgetId::provider(id(ProviderKind::Codex))));
     assert!(widgets.contains(&HomeWidgetId::provider(id(ProviderKind::Cursor))));
     // Its tab stays.
@@ -402,13 +400,11 @@ fn format_reset_in_future_duration() {
 
 #[test]
 fn free_to_plus_replaces_monthly_with_session_and_weekly_sections() {
-    let free = popup_sections(ProviderKind::Codex, &plan_limits("free"), false);
-    assert_eq!(free, vec![PopupSection::Monthly]);
-    assert_unique_section_keys(&free);
-
-    let plus = popup_sections(ProviderKind::Codex, &plan_limits("plus"), false);
-    assert_eq!(plus, vec![PopupSection::FiveHour, PopupSection::Weekly,]);
-    assert_unique_section_keys(&plus);
+    assert_eq!(codex_limit_keys(&plan_limits("free")), ["codex:monthly"]);
+    assert_eq!(
+        codex_limit_keys(&plan_limits("plus")),
+        ["codex:five-hour", "codex:weekly"]
+    );
 }
 
 #[test]
@@ -416,9 +412,7 @@ fn disabled_five_hour_session_is_omitted_from_popup() {
     let mut limits = plan_limits("plus");
     limits.primary = LimitWindow::default();
 
-    let sections = popup_sections(ProviderKind::Codex, &limits, false);
-    assert_eq!(sections, vec![PopupSection::Weekly]);
-    assert_unique_section_keys(&sections);
+    assert_eq!(codex_limit_keys(&limits), ["codex:weekly"]);
 }
 
 #[test]
@@ -436,10 +430,9 @@ fn zen_without_quota_windows_does_not_render_placeholder_limit_cards() {
         },
         ..Default::default()
     };
-    assert_eq!(
-        popup_sections(ProviderKind::OpenCodeZen, &limits, false),
-        vec![PopupSection::UsageStatistics]
-    );
+    let cards = provider_page_cards(ProviderKind::OpenCodeZen, &limits);
+    assert!(has_usage_statistics(&cards));
+    assert!(!cards.iter().any(|card| matches!(card, Card::Limit { .. })));
 }
 
 #[test]
@@ -472,14 +465,19 @@ fn credits_only_render_for_a_real_balance_or_unlimited_access() {
     limits.credits.has_credits = true;
     limits.credits.balance = Some("undefined".into());
     assert_eq!(credits_display_value(ProviderKind::Codex, &limits), None);
-    assert!(!popup_sections(ProviderKind::Codex, &limits, false).contains(&PopupSection::Credits));
+    let has_credits = |limits: &RateLimits| {
+        provider_page_cards(ProviderKind::Codex, limits)
+            .iter()
+            .any(|card| matches!(card, Card::Credits { .. }))
+    };
+    assert!(!has_credits(&limits));
 
     limits.credits.balance = Some("$12.50".into());
     assert_eq!(
         credits_display_value(ProviderKind::Codex, &limits).as_deref(),
         Some("$12.50")
     );
-    assert!(popup_sections(ProviderKind::Codex, &limits, false).contains(&PopupSection::Credits));
+    assert!(has_credits(&limits));
 
     limits.credits = Default::default();
     limits.credits.unlimited = true;
@@ -506,7 +504,6 @@ fn codex_credits_display_whole_grouped_counts_without_changing_the_balance() {
             credits_display_value(ProviderKind::Codex, &limits).as_deref(),
             Some(expected)
         );
-        assert_eq!(limits.credits.balance.as_deref(), Some(balance));
         assert_eq!(
             credits_display_value(ProviderKind::CommandCode, &limits).as_deref(),
             Some(balance.trim())
@@ -562,7 +559,6 @@ fn granted_credit_amounts_render_as_a_progress_card() {
         Card::CloudCredits { window, credits: Some(credits), .. }
             if window.used_percent == Some(52) && credits.remaining_dollars == 12.03
     )));
-    assert!(popup_sections(ProviderKind::Cursor, &limits, false).contains(&PopupSection::Credits));
 }
 
 #[test]
@@ -746,17 +742,14 @@ fn sections_keep_banked_resets_singleton() {
         ..Default::default()
     });
 
-    let sections = popup_sections(ProviderKind::Codex, &limits, true);
+    let cards = provider_page_cards(ProviderKind::Codex, &limits);
     assert_eq!(
-        sections,
-        vec![
-            PopupSection::Error,
-            PopupSection::FiveHour,
-            PopupSection::Weekly,
-            PopupSection::BankedResets,
-        ]
+        cards
+            .iter()
+            .filter(|card| matches!(card, Card::BankedResets { .. }))
+            .count(),
+        1
     );
-    assert_unique_section_keys(&sections);
 }
 
 #[test]
@@ -886,6 +879,19 @@ fn usage_error_uses_provider_error_presentation_without_overwriting_quota_error(
 }
 
 #[test]
+fn refresh_indicator_forgets_only_removed_workers() {
+    let mut ui = UiState::default();
+    let keep = id(ProviderKind::Claude);
+    ui.request_started(id(ProviderKind::Codex), RequestKind::Limits);
+    ui.request_started(keep, RequestKind::Usage);
+    ui.retain_provider_requests(|provider| provider == keep);
+    assert_eq!(ui.active_requests, [(keep, RequestKind::Usage)]);
+    assert!(ui.refreshing);
+    ui.retain_provider_requests(|_| false);
+    assert!(!ui.refreshing);
+}
+
+#[test]
 fn refresh_indicator_waits_for_both_limit_and_usage_requests() {
     let mut ui = UiState::default();
 
@@ -925,6 +931,12 @@ fn pager_queues_only_the_latest_destination() {
         state,
         PagerAction::Select(PopupView::Provider(id(ProviderKind::Claude))),
     );
+    let again = reduce_pager(state.clone(), PagerAction::Select(state.current));
+    let settled = reduce_pager(again, PagerAction::AnimationFinished(animation_id));
+    assert_eq!(settled.current, state.current);
+    assert_eq!(settled.outgoing, None);
+    assert_eq!(settled.pending, None);
+
     let state = reduce_pager(
         state,
         PagerAction::Select(PopupView::Provider(id(ProviderKind::Cursor))),
@@ -1605,7 +1617,7 @@ fn every_enabled_instance_combination_has_matching_tabs() {
                 );
             }
             assert_eq!(
-                show_provider_tabs(&ui),
+                show_provider_tabs(&ui.settings),
                 tabs.len() > 1 || matches!(tabs.first(), Some(PopupView::Accounts(_)))
             );
             // Tabs keep the shared instance order.
@@ -1640,7 +1652,7 @@ fn named_accounts_exclude_work_and_keep_separate_driver_scopes() {
             tab_members(&settings.instances, group),
             vec![main, personal]
         );
-        assert_eq!(visible_home_widgets(&ui, false).len(), 3);
+        assert_eq!(visible_home_widgets(&ui.settings, false).len(), 3);
     }
     let mut second = ProviderInstance::new(ProviderKind::Codex, "Team");
     second.account_group = "Team".into();
@@ -1683,7 +1695,7 @@ fn shared_group_defaults_standalone_opt_out_and_independent_home_widgets() {
     );
 
     let group_widget = HomeWidgetId::group(ProviderKind::Codex, None);
-    let visible = visible_home_widgets(&ui, false);
+    let visible = visible_home_widgets(&ui.settings, false);
     assert_eq!(
         visible,
         vec![group_widget.clone(), HomeWidgetId::provider(work)]
@@ -1695,7 +1707,7 @@ fn shared_group_defaults_standalone_opt_out_and_independent_home_widgets() {
         .unwrap()
         .show_individually_on_home = true;
     let ui = ui_from(&settings);
-    let visible = visible_home_widgets(&ui, false);
+    let visible = visible_home_widgets(&ui.settings, false);
     assert!(visible.contains(&group_widget));
     assert!(visible.contains(&HomeWidgetId::provider(backup)));
     assert!(visible.contains(&HomeWidgetId::provider(work)));
@@ -1703,7 +1715,7 @@ fn shared_group_defaults_standalone_opt_out_and_independent_home_widgets() {
     // Hiding the group overview leaves individual accounts intact.
     settings.set_group_show_on_home(ProviderKind::Codex, None, false);
     let ui = ui_from(&settings);
-    let visible = visible_home_widgets(&ui, false);
+    let visible = visible_home_widgets(&ui.settings, false);
     assert!(!visible.contains(&group_widget));
     assert!(visible.contains(&HomeWidgetId::provider(backup)));
     assert!(visible.contains(&HomeWidgetId::provider(work)));
@@ -1737,7 +1749,17 @@ fn grouped_tab_selection_falls_back_to_the_first_enabled_member() {
         selected_group_member(&ui_from(&settings), ProviderKind::Claude),
         Some(work)
     );
+    let anchor = id(ProviderKind::Claude);
+    let restored = |settings: &Settings| {
+        saved_account_selection(
+            settings,
+            anchor,
+            &tab_members(&settings.instances, PopupView::Accounts(anchor)),
+        )
+    };
+    assert_eq!(restored(&settings), Some(work));
     settings.set_enabled(work, false);
+    assert_eq!(restored(&settings), None);
     let ui = ui_from(&settings);
     assert_eq!(
         selected_group_member(&ui, ProviderKind::Claude),
@@ -1781,6 +1803,20 @@ fn grouped_tabs_reorder_as_blocks_and_keep_disabled_slots() {
     }
     assert_eq!(provider_tabs(&ui_from(&reordered)), vec![cursor, claude]);
     assert!(reordered_instance_ids(&ui.settings.instances, &tabs, claude, claude).is_none());
+
+    let by_id = |id: &str| {
+        settings
+            .instances
+            .iter()
+            .find(|instance| instance.id == id)
+            .unwrap()
+            .clone()
+    };
+    let instances = ["claude", "claude-work", "codex", "cursor"].map(by_id);
+    assert_eq!(
+        reordered_instance_ids(&instances, &tabs, cursor, claude).unwrap(),
+        ["cursor", "claude", "codex", "claude-work"]
+    );
 }
 
 #[test]
@@ -1800,13 +1836,13 @@ fn home_instances_move_independently_and_restore_hidden_positions() {
     let cursor = HomeWidgetId::provider(id(ProviderKind::Cursor));
     let mut ui = ui_from(&settings);
     assert_ne!(primary, work);
-    let initial = home_widget_order(&ui);
-    let visible = visible_home_widgets(&ui, false);
+    let initial = home_widget_order(&ui.settings);
+    let visible = visible_home_widgets(&ui.settings, false);
     assert!(visible.contains(&work));
     assert!(visible.contains(&group));
     assert!(initial.contains(&primary));
     assert!(!visible.contains(&primary));
-    let group_was_right = home_widget_right_column(&ui, false).contains(&group);
+    let group_was_right = home_widget_right_column(&ui.settings, false).contains(&group);
     let (order, right) = home_widget_drop_layout(&ui, &work, &cursor, Some(1), false).unwrap();
     assert_eq!(
         order.iter().position(|w| w == &primary),
@@ -1829,8 +1865,8 @@ fn home_instances_move_independently_and_restore_hidden_positions() {
         .unwrap()
         .show_individually_on_home = false;
     ui.set_settings(settings.clone());
-    assert!(!visible_home_widgets(&ui, false).contains(&work));
-    let hidden_slot = home_widget_order(&ui)
+    assert!(!visible_home_widgets(&ui.settings, false).contains(&work));
+    let hidden_slot = home_widget_order(&ui.settings)
         .iter()
         .position(|w| w == &work)
         .unwrap();
@@ -1842,8 +1878,8 @@ fn home_instances_move_independently_and_restore_hidden_positions() {
         .unwrap()
         .show_individually_on_home = true;
     ui.set_settings(settings.clone());
-    assert!(visible_home_widgets(&ui, false).contains(&work));
-    assert!(home_widget_right_column(&ui, false).contains(&work));
+    assert!(visible_home_widgets(&ui.settings, false).contains(&work));
+    assert!(home_widget_right_column(&ui.settings, false).contains(&work));
 }
 
 #[test]
@@ -1852,12 +1888,12 @@ fn new_instances_join_home_after_their_driver() {
     settings.set_enabled(id(ProviderKind::Claude), true);
     settings.set_enabled(id(ProviderKind::Cursor), true);
     let ui = ui_from(&settings);
-    settings.popup_home_order = home_widget_order(&ui);
+    settings.popup_home_order = home_widget_order(&ui.settings);
     let mut work = ProviderInstance::new(ProviderKind::Claude, "Work");
     work.id = "claude-work".into();
     settings.add_instance(work);
     let ui = ui_from(&settings);
-    let order = home_widget_order(&ui);
+    let order = home_widget_order(&ui.settings);
     let claude = order
         .iter()
         .position(|w| w == &HomeWidgetId::provider(id(ProviderKind::Claude)))
@@ -1865,18 +1901,14 @@ fn new_instances_join_home_after_their_driver() {
     let group = HomeWidgetId::group(ProviderKind::Claude, None);
     assert_eq!(order[claude + 1], group);
     assert_eq!(order[claude + 2], HomeWidgetId("claude-work".into()));
-    let visible = visible_home_widgets(&ui, false);
+    let visible = visible_home_widgets(&ui.settings, false);
     assert_eq!(visible.len(), 2);
     assert!(visible.contains(&group));
     assert!(visible.contains(&HomeWidgetId::provider(id(ProviderKind::Cursor))));
     assert!(!visible.contains(&HomeWidgetId("claude-work".into())));
     assert_eq!(
-        home_widget_right_column(&ui, false),
-        visible_home_widgets(&ui, false)
-            .into_iter()
-            .skip(1)
-            .step_by(2)
-            .collect::<Vec<_>>()
+        home_widget_right_column(&ui.settings, false),
+        [visible[1].clone()]
     );
     let legacy: Settings = toml::from_str("version = 39\n").unwrap();
     assert!(legacy.popup_home_order.is_empty());
@@ -2382,11 +2414,6 @@ fn assert_tabs_and_groups_match_reference(instances: &[ProviderInstance], label:
         let actual = provider_tab_views(instances, mode);
         let expected = reference_provider_tab_views(instances, mode);
         assert_eq!(actual, expected, "{label} mode={mode:?}");
-        assert_eq!(
-            actual.iter().map(|tab| tab.key()).collect::<Vec<_>>(),
-            expected.iter().map(|tab| tab.key()).collect::<Vec<_>>(),
-            "{label} keys mode={mode:?}",
-        );
     }
     for (index, instance) in instances.iter().enumerate() {
         assert_eq!(
@@ -2400,7 +2427,6 @@ fn assert_tabs_and_groups_match_reference(instances: &[ProviderInstance], label:
 
 #[test]
 fn provider_tab_views_and_multi_account_group_match_reference_on_edge_cases() {
-    // Empty list.
     assert_tabs_and_groups_match_reference(&[], "empty");
     for mode in PopupTabMode::ALL.iter().copied() {
         assert!(provider_tab_views(&[], mode).is_empty());

@@ -247,16 +247,23 @@ pub(super) fn widget_providers(
     instances: &[ProviderInstance],
     enabled_only: bool,
 ) -> Vec<ProviderId> {
+    widget_instances(instances, enabled_only)
+        .map(ProviderInstance::provider_id)
+        .collect()
+}
+
+fn widget_instances(
+    instances: &[ProviderInstance],
+    enabled_only: bool,
+) -> impl Iterator<Item = &ProviderInstance> {
     instances
         .iter()
-        .filter(|instance| instance.enabled || !enabled_only)
+        .filter(move |instance| instance.enabled || !enabled_only)
         .filter(|instance| {
             !crate::providers::registry::descriptor(instance.driver)
                 .default_tray_metrics
                 .is_empty()
         })
-        .map(ProviderInstance::provider_id)
-        .collect()
 }
 
 /// One selectable row in a widget indicator: an instance, one tracked key of
@@ -304,7 +311,8 @@ pub(super) fn widget_targets(
 ) -> Vec<WidgetTarget> {
     let mut targets = Vec::new();
     let mut emitted_groups = std::collections::HashSet::new();
-    for provider in widget_providers(instances, enabled_only) {
+    for instance in widget_instances(instances, enabled_only) {
+        let provider = instance.provider_id();
         let driver = provider.kind();
         if include_groups && emitted_groups.insert(driver) {
             let shared_count = instances
@@ -337,12 +345,6 @@ pub(super) fn widget_targets(
             provider,
             key_id: None,
         });
-        let Some(instance) = instances
-            .iter()
-            .find(|instance| instance.provider_id() == provider)
-        else {
-            continue;
-        };
         if instance.driver != ProviderKind::OpenCodeGo {
             continue;
         }
@@ -361,7 +363,10 @@ pub(super) fn widget_targets(
 }
 
 pub(super) fn default_indicator(provider: ProviderId) -> TrayIndicator {
-    default_indicator_for(provider, None)
+    default_indicator_for_target(&WidgetTarget::Instance {
+        provider,
+        key_id: None,
+    })
 }
 
 pub(super) fn default_indicator_for_target(target: &WidgetTarget) -> TrayIndicator {
@@ -411,18 +416,6 @@ pub(super) fn retarget_indicator(
             metric_id,
             ..indicator.clone()
         },
-    }
-}
-
-pub(super) fn default_indicator_for(provider: ProviderId, key_id: Option<&str>) -> TrayIndicator {
-    let metric = crate::providers::registry::descriptor(provider.kind())
-        .default_tray_metrics
-        .first()
-        .copied()
-        .unwrap_or("unknown");
-    match key_id {
-        Some(key_id) => TrayIndicator::for_key(provider, key_id, metric),
-        None => TrayIndicator::new(provider, metric),
     }
 }
 
@@ -766,10 +759,9 @@ impl SettingsWindow {
         let current = L::editor(self).dialog.clone().and_then(|dialog| {
             L::widgets(&self.settings)
                 .iter()
-                .cloned()
                 .enumerate()
                 .find(|(_, widget)| L::id(widget) == dialog.widget_id)
-                .map(|(index, widget)| (dialog, index, widget))
+                .map(|(index, widget)| (dialog, index, widget.clone()))
         });
         let editor = L::editor(self);
         if current.is_none() {
@@ -1262,9 +1254,7 @@ impl SettingsWindow {
         let edit = |cx: &mut Context<Self>, f: IndicatorEdit, metrics: Vec<(String, String)>| {
             let fallback_indicator = fallback_indicator.clone();
             Self::h(cx, move |this, choice: usize, _, cx| {
-                let fallback_indicator = fallback_indicator.clone();
-                let metrics = metrics.clone();
-                this.edit_indicators::<L>(widget_index, cx, move |indicators| {
+                this.edit_indicators::<L>(widget_index, cx, |indicators| {
                     if indicators.is_empty() {
                         indicators.push(fallback_indicator.clone());
                     }
@@ -1274,7 +1264,6 @@ impl SettingsWindow {
                 })
             })
         };
-        let provider_targets = targets.clone();
         let provider_box = kit::dropdown(
             k,
             format!("{key}-provider"),
@@ -1283,7 +1272,7 @@ impl SettingsWindow {
             false,
             0.0,
             Self::h(cx, move |this, choice: usize, _, cx| {
-                let Some(target) = provider_targets.get(choice).cloned() else {
+                let Some(target) = targets.get(choice) else {
                     return;
                 };
                 this.update_widgets::<L>(cx, |widgets| {
@@ -1292,9 +1281,9 @@ impl SettingsWindow {
                     };
                     let indicators = L::indicators_mut(widget);
                     if indicators.is_empty() {
-                        indicators.push(default_indicator_for_target(&target));
+                        indicators.push(default_indicator_for_target(target));
                     } else if slot < indicators.len() {
-                        L::retarget_slot(widget, slot, &target);
+                        L::retarget_slot(widget, slot, target);
                     }
                 });
             }),
@@ -1316,7 +1305,7 @@ impl SettingsWindow {
                         indicator.metric_id = id.clone();
                     }
                 },
-                metrics.clone(),
+                metrics,
             ),
         );
         let color_box = kit::dropdown(

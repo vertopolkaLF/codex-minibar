@@ -144,27 +144,25 @@ impl AtlasBackend for DirectXAtlasTextures {
         let texture = self
             .texture(tile.texture_id)
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
-        texture.upload(&self.device_context, tile.bounds, bytes);
+        if let Err(err) = texture.upload(&self.device_context, tile.bounds, bytes) {
+            self.remove(tile);
+            return Err(err);
+        }
         Ok(tile)
     }
 
     fn remove(&mut self, tile: AtlasTile) {
         let id = tile.texture_id;
 
-        let textures = match id.kind {
-            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
-            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
-            AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
-        };
-
+        let textures = self.textures_mut(id.kind);
         let Some(texture_slot) = textures.textures.get_mut(id.index as usize) else {
             return;
         };
 
         if let Some(mut texture) = texture_slot.take() {
             texture.allocator.deallocate(tile.tile_id.into());
-            texture.decrement_ref_count();
-            if texture.is_unreferenced() {
+            texture.live_atlas_keys -= 1;
+            if texture.live_atlas_keys == 0 {
                 textures.free_list.push(texture.id.index as usize);
             } else {
                 *texture_slot = Some(texture);
@@ -179,6 +177,17 @@ impl AtlasBackend for DirectXAtlasTextures {
 }
 
 impl DirectXAtlasTextures {
+    fn textures_mut(
+        &mut self,
+        kind: AtlasTextureKind,
+    ) -> &mut AtlasTextureList<DirectXAtlasTexture> {
+        match kind {
+            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
+        }
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
@@ -194,12 +203,7 @@ impl DirectXAtlasTextures {
         }
         let dedicated = is_dedicated_size(size);
         if !dedicated {
-            let textures = match texture_kind {
-                AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
-                AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
-                AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
-            };
-
+            let textures = self.textures_mut(texture_kind);
             if let Some(tile) = textures
                 .iter_mut()
                 .rev()
@@ -226,26 +230,11 @@ impl DirectXAtlasTextures {
         } else {
             DEFAULT_ATLAS_SIZE
         };
-        let pixel_format;
-        let bind_flag;
-        let bytes_per_pixel;
-        match kind {
-            AtlasTextureKind::Monochrome => {
-                pixel_format = DXGI_FORMAT_R8_UNORM;
-                bind_flag = D3D11_BIND_SHADER_RESOURCE;
-                bytes_per_pixel = 1;
-            }
-            AtlasTextureKind::Polychrome => {
-                pixel_format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                bind_flag = D3D11_BIND_SHADER_RESOURCE;
-                bytes_per_pixel = 4;
-            }
-            AtlasTextureKind::Subpixel => {
-                pixel_format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                bind_flag = D3D11_BIND_SHADER_RESOURCE;
-                bytes_per_pixel = 4;
-            }
-        }
+        let (pixel_format, bytes_per_pixel) = match kind {
+            AtlasTextureKind::Monochrome => (DXGI_FORMAT_R8_UNORM, 1),
+            AtlasTextureKind::Polychrome => (DXGI_FORMAT_B8G8R8A8_UNORM, 4),
+            AtlasTextureKind::Subpixel => (DXGI_FORMAT_R8G8B8A8_UNORM, 4),
+        };
         let texture_desc = D3D11_TEXTURE2D_DESC {
             Width: size.width.0 as u32,
             Height: size.height.0 as u32,
@@ -257,7 +246,7 @@ impl DirectXAtlasTextures {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: bind_flag.0 as u32,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
@@ -269,21 +258,16 @@ impl DirectXAtlasTextures {
                 .CreateTexture2D(&texture_desc, None, Some(&mut texture))
                 .ok()?;
         }
-        let texture = texture.unwrap();
-
-        let texture_list = match kind {
-            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
-            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
-            AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
-        };
-        let index = texture_list.free_list.pop();
+        let texture = texture?;
         let view = unsafe {
             let mut view = None;
             self.device
                 .CreateShaderResourceView(&texture, None, Some(&mut view))
                 .ok()?;
-            [view]
+            [Some(view?)]
         };
+        let texture_list = self.textures_mut(kind);
+        let index = texture_list.free_list.pop();
         let byte_size = (size.width.0 as usize)
             .saturating_mul(size.height.0 as usize)
             .saturating_mul(bytes_per_pixel as usize);
@@ -344,25 +328,15 @@ impl DirectXAtlasTexture {
         device_context: &ID3D11DeviceContext,
         bounds: Bounds<DevicePixels>,
         bytes: &[u8],
-    ) {
-        // `UpdateSubresource` reads `row_pitch * height` bytes from `bytes` based on the
-        // `D3D11_BOX` below. If the caller hands us a slice shorter than that, the driver would
-        // over-read past the end of the source buffer (potentially by multiple megabytes), so bail
-        // out instead. This is a first-insert path rather than a per-frame one, so the check is
-        // effectively free.
-        let row_bytes = bounds.size.width.to_bytes(self.bytes_per_pixel as u8) as usize;
-        let expected = row_bytes * bounds.size.height.0.max(0) as usize;
-        if bytes.len() < expected {
-            log::error!(
-                "DirectXAtlasTexture::upload: source slice is {} bytes but the {}x{} region \
-                 requires {} bytes; skipping upload to avoid a driver over-read",
-                bytes.len(),
-                bounds.size.width.0,
-                bounds.size.height.0,
-                expected,
-            );
-            return;
-        }
+    ) -> anyhow::Result<()> {
+        // UpdateSubresource reads the entire box. Never expose an undersized slice.
+        let pitch = bounds.size.width.to_bytes(self.bytes_per_pixel as u8);
+        let expected = pitch as usize * bounds.size.height.0 as usize;
+        anyhow::ensure!(
+            bytes.len() >= expected,
+            "Atlas upload requires {expected} bytes, got {}",
+            bytes.len()
+        );
         unsafe {
             device_context.UpdateSubresource(
                 &self.texture,
@@ -376,18 +350,11 @@ impl DirectXAtlasTexture {
                     back: 1,
                 }),
                 bytes.as_ptr() as _,
-                bounds.size.width.to_bytes(self.bytes_per_pixel as u8),
+                pitch,
                 0,
             );
         }
-    }
-
-    fn decrement_ref_count(&mut self) {
-        self.live_atlas_keys -= 1;
-    }
-
-    fn is_unreferenced(&mut self) -> bool {
-        self.live_atlas_keys == 0
+        Ok(())
     }
 }
 
@@ -450,6 +417,30 @@ mod tests {
             })
             .expect("allocation should succeed")
             .expect("callback returns Some")
+    }
+
+    #[test]
+    fn short_upload_does_not_cache_a_blank_tile() {
+        let Some(atlas) = create_atlas() else { return };
+        let size = Size {
+            width: DevicePixels(1),
+            height: DevicePixels(1),
+        };
+        let key = make_image_key(1);
+        assert!(
+            atlas
+                .get_or_insert_with(key.clone(), &mut || {
+                    Ok(Some((size, Cow::Borrowed(&[0u8; 3]))))
+                })
+                .is_err()
+        );
+        assert!(
+            atlas
+                .get_or_insert_with(key.clone(), &mut || Ok(None))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(insert_tile(&atlas, key, size).texture_id.index, 0);
     }
 
     #[test]
@@ -522,12 +513,10 @@ mod tests {
             width: DevicePixels(1),
             height: DevicePixels(1),
         };
-        let mut tiles = Vec::with_capacity(total);
-        for index in 0..total {
-            tiles.push(insert_tile(&atlas, make_image_key(index + 1), tiny));
+        for index in 1..total {
+            insert_tile(&atlas, make_image_key(index), tiny);
         }
-
-        let keeper_tile = *tiles.last().expect("keeper tile should exist");
+        let keeper_tile = insert_tile(&atlas, make_image_key(total), tiny);
         for index in 0..(total - 1) {
             atlas.remove(&make_image_key(index + 1));
         }

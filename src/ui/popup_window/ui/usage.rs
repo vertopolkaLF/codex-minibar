@@ -138,6 +138,26 @@ impl UsageChartCache {
         }
     }
 
+    fn refresh(
+        slot: &mut Option<Self>,
+        source: &Arc<OverviewSnapshot>,
+        metric: OverviewMetric,
+    ) -> bool {
+        if slot
+            .as_ref()
+            .is_some_and(|cache| cache.matches(source, metric))
+        {
+            return false;
+        }
+        let mut cache = Self::new(Arc::clone(source), metric);
+        cache.previous = slot
+            .take()
+            .map(|previous| previous.data)
+            .filter(|previous| !previous.series.is_empty());
+        *slot = Some(cache);
+        true
+    }
+
     fn matches(&self, source: &Arc<OverviewSnapshot>, metric: OverviewMetric) -> bool {
         Arc::ptr_eq(&self.source, source) && self.metric == metric
     }
@@ -215,7 +235,6 @@ impl Render for UsagePlot {
                     scale.max(1.0),
                     palette.chart_grid,
                     palette.accent,
-                    None,
                     window,
                 );
             },
@@ -295,20 +314,8 @@ impl PopupRoot {
         }
         let snapshot = self.usage_filtered_snapshot(snapshot, metric);
         let range_label = range_label(&snapshot);
-        if self
-            .usage_chart_cache
-            .as_ref()
-            .is_none_or(|cache| !cache.matches(&snapshot, metric))
-        {
-            let mut cache = UsageChartCache::new(Arc::clone(&snapshot), metric);
-            cache.previous = self
-                .usage_chart_cache
-                .take()
-                .map(|previous| previous.data)
-                .filter(|previous| !previous.series.is_empty());
-            // Restart the morph; with animations off it settles immediately.
+        if UsageChartCache::refresh(&mut self.usage_chart_cache, &snapshot, metric) {
             self.fx.snap(fx::key("usage-chart-morph"), 0.0);
-            self.usage_chart_cache = Some(cache);
         }
         let cache = self.usage_chart_cache.as_ref().unwrap();
         let chart_data = Arc::clone(&cache.data);
@@ -580,8 +587,17 @@ impl PopupRoot {
                     .flex_none(),
             );
         if shift > 0.001 {
-            let started = *self.usage_spinner_started.get_or_insert_with(Instant::now);
-            let angle = started.elapsed().as_secs_f32() * 2.0 * PI;
+            let angle = if self.fx.enabled() {
+                self.usage_spinner_started
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    .as_secs_f32()
+                    * 2.0
+                    * PI
+            } else {
+                self.usage_spinner_started = None;
+                0.0
+            };
             let color = palette.accent.opacity(shift);
             heading = heading.child(
                 canvas(
@@ -593,7 +609,7 @@ impl PopupRoot {
                 .flex_none()
                 .size(px(16.0)),
             );
-            if recalculating {
+            if recalculating && self.fx.enabled() {
                 self.fx.mark_animating();
             }
         } else {
@@ -691,7 +707,7 @@ impl PopupRoot {
         let palette = self.palette.clone();
         let metric = self.overview_metric;
         let headline = match metric {
-            OverviewMetric::Cost => format_total_cost(&snapshot.totals),
+            OverviewMetric::Cost => format_usage_cost(&snapshot.totals),
             OverviewMetric::Tokens => format_token_count(snapshot.totals.total_tokens()),
         };
         let mut meta =
@@ -736,7 +752,7 @@ impl PopupRoot {
         let shown_total = entries
             .iter()
             .fold(0_u64, |sum, (_, value)| sum.saturating_add(*value));
-        let bar = self.share_bar("usage-share", &entries, shown_total);
+        let bar = self.share_bar("usage-share", &entries, shown_total, false);
         let colored = self.ui.settings.use_colored_provider_icons;
         // Tiles carry 6px of hover padding; the grid bleeds it back out so
         // the text stays aligned with the headline. Tiles sit on animated
@@ -1054,6 +1070,18 @@ impl PopupRoot {
             .h(px(CHART_PLOT_HEIGHT))
             .child(plot)
             .child(overlay)
+            .on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, _, cx| {
+                if let Some(tip) = this.tip.as_mut().filter(|tip| tip.owner == owner)
+                    && let TipContent::Chart(chart) = &mut tip.content
+                    && chart.scroll(
+                        this.host.height.position as f32,
+                        f32::from(event.delta.pixel_delta(px(20.0)).y),
+                    )
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_mouse_move(
                 cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
                     let Some(bounds) = hit_bounds.get() else {
@@ -1065,14 +1093,14 @@ impl PopupRoot {
                     let x = f32::from(event.position.x) - f32::from(bounds.origin.x);
                     let index =
                         chart_index_at_x(x, hover_series.len(), f32::from(bounds.size.width));
-                    let content = this.chart_tip(&hover_series[index], &tip_providers, hourly);
-                    if this.chart_hover != Some(index) {
-                        this.chart_hover = Some(index);
-                    }
-                    if this.tip.as_ref().is_some_and(|tip| tip.owner == owner) {
-                        if let Some(tip) = this.tip.as_mut() {
-                            tip.content = TipContent::Chart(content);
+                    let mut content = this.chart_tip(&hover_series[index], &tip_providers, hourly);
+                    let same_point = this.chart_hover == Some(index);
+                    this.chart_hover = Some(index);
+                    if let Some(tip) = this.tip.as_mut().filter(|tip| tip.owner == owner) {
+                        if same_point && let TipContent::Chart(old) = &tip.content {
+                            content.page = old.page;
                         }
+                        tip.content = TipContent::Chart(content);
                         cx.notify();
                     } else {
                         this.show_tip(owner, TipContent::Chart(content), window, cx);
@@ -1088,7 +1116,7 @@ impl PopupRoot {
                     cx.notify();
                 }
             }));
-        let ticks = [max_value, max_value * 2 / 3, max_value / 3, 0];
+        let ticks = chart_ticks(max_value);
         let axis_width = ticks
             .iter()
             .map(|value| {
@@ -1210,7 +1238,12 @@ impl PopupRoot {
             OverviewMetric::Cost => currency::format_minor(total_minor),
             OverviewMetric::Tokens => format_token_count(total_tokens),
         };
-        ChartTip { title, rows, total }
+        ChartTip {
+            title,
+            rows,
+            total,
+            page: 0,
+        }
     }
 
     fn usage_breakdown_control(
@@ -1516,9 +1549,6 @@ fn breakdown_table(
             ))
             .ml(px(if providers.is_empty() { 0.0 } else { 2.0 })),
         );
-        if let Some(weekday) = &row.weekday {
-            title = title.child(caption(weekday.clone(), palette.text_tertiary));
-        }
         list = list.child(wrap_row(
             row,
             div()
@@ -1528,7 +1558,7 @@ fn breakdown_table(
                 .child(div().flex_1().min_w_0().child(title))
                 .child(cell(
                     56.0,
-                    caption(currency::format(row.cost_microusd), palette.text_primary),
+                    caption(format_breakdown_cost(row), palette.text_primary),
                 ))
                 .child(cell(
                     44.0,
@@ -1631,7 +1661,7 @@ fn day_breakdown_table(
             let value = row.by_provider.get(provider);
             let text = match metric {
                 OverviewMetric::Cost => value
-                    .map(format_usage_day_cost)
+                    .map(format_usage_cost)
                     .unwrap_or_else(|| currency::format(0)),
                 OverviewMetric::Tokens => {
                     format_token_count(value.map(TokenUsage::total_tokens).unwrap_or(0))
@@ -1646,7 +1676,16 @@ fn day_breakdown_table(
         line = line.child(cell(56.0, caption(total, palette.text_primary)));
         table = table.child(line);
     }
-    table
+    // Scroll the header and every row as a single unit. Keep the date
+    // column readable even when ten or more profiles are shown.
+    let minimum = 88.0 + provider_col * providers.len() as f32 + 56.0;
+    div().min_w_0().child(
+        div()
+            .id("usage-day-columns")
+            .w_full()
+            .overflow_x_scroll()
+            .child(table.w_full().min_w(px(minimum))),
+    )
 }
 
 // ----- chart geometry --------------------------------------------------------------
@@ -1708,13 +1747,9 @@ pub(crate) fn monotone_tangents(xs: &[f32], ys: &[f32]) -> Vec<f32> {
     tangents
 }
 
-fn monotone_path(builder: &mut PathBuilder, xs: &[f32], ys: &[f32], ox: f32, oy: f32, start: bool) {
+fn monotone_path(builder: &mut PathBuilder, xs: &[f32], ys: &[f32], ox: f32, oy: f32) {
     let p = |x: f32, y: f32| point(px(ox + x), px(oy + y));
-    if start {
-        builder.move_to(p(xs[0], ys[0]));
-    } else {
-        builder.line_to(p(xs[0], ys[0]));
-    }
+    builder.move_to(p(xs[0], ys[0]));
     let tangents = monotone_tangents(xs, ys);
     for index in 0..xs.len().saturating_sub(1) {
         let dx = xs[index + 1] - xs[index];
@@ -1738,7 +1773,6 @@ fn paint_area_chart(
     max_value: f32,
     grid: Hsla,
     baseline_color: Hsla,
-    hover: Option<(usize, Hsla)>,
     window: &mut Window,
 ) {
     let ox = f32::from(bounds.origin.x);
@@ -1787,16 +1821,6 @@ fn paint_area_chart(
         );
     });
     hline(baseline, 1.25, baseline_color, window);
-    if let Some((index, color)) = hover {
-        let x = chart_x_at(index, count, width);
-        window.paint_quad(gpui::fill(
-            Bounds::new(
-                point(px(ox + x - 0.5), px(oy)),
-                gpui::size(px(1.0), px(height)),
-            ),
-            color,
-        ));
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1843,7 +1867,7 @@ fn paint_curves(
             continue;
         }
         let mut fill = PathBuilder::fill();
-        monotone_path(&mut fill, xs, &ys, ox, oy, true);
+        monotone_path(&mut fill, xs, &ys, ox, oy);
         fill.line_to(point(px(ox + xs[xs.len() - 1]), px(oy + baseline)));
         fill.line_to(point(px(ox + xs[0]), px(oy + baseline)));
         fill.close();
@@ -1854,7 +1878,7 @@ fn paint_curves(
     }
     for (ys, color) in strokes {
         let mut stroke = PathBuilder::stroke(px(2.0));
-        monotone_path(&mut stroke, xs, &ys, ox, oy, true);
+        monotone_path(&mut stroke, xs, &ys, ox, oy);
         if let Ok(path) = stroke.build() {
             window.paint_path(path, color);
         }
@@ -1963,6 +1987,10 @@ fn fill_daily_series(
     filled
 }
 
+fn chart_ticks(max: u64) -> [u64; 4] {
+    [max, (u128::from(max) * 2 / 3) as u64, max / 3, 0]
+}
+
 fn chart_scale_max(raw_max: u64) -> u64 {
     if raw_max == 0 {
         return 1;
@@ -1977,23 +2005,7 @@ fn format_axis_value(value: u64, metric: OverviewMetric) -> String {
     }
 }
 
-fn format_total_cost(usage: &TokenUsage) -> String {
-    if usage.requests > 0 && usage.priced_requests == 0 {
-        "—".into()
-    } else {
-        currency::format(usage.estimated_cost_microusd)
-    }
-}
-
 fn format_usage_cost(usage: &TokenUsage) -> String {
-    if usage.requests > 0 && usage.priced_requests == 0 {
-        "—".into()
-    } else {
-        currency::format(usage.estimated_cost_microusd)
-    }
-}
-
-fn format_usage_day_cost(usage: &TokenUsage) -> String {
     if usage.requests > 0 && usage.priced_requests == 0 {
         "—".into()
     } else {
@@ -2036,15 +2048,43 @@ mod tests {
     }
 
     #[test]
+    fn saturated_axis_ticks_are_monotone() {
+        assert_eq!(
+            chart_ticks(chart_scale_max(u64::MAX)),
+            [u64::MAX, 12_297_829_382_473_034_410, u64::MAX / 3, 0]
+        );
+    }
+
+    #[test]
     fn chart_cache_reuses_data_until_snapshot_or_metric_changes() {
         let snapshot = chart_snapshot();
-        let cache = UsageChartCache::new(Arc::clone(&snapshot), OverviewMetric::Cost);
-        let prepared = Arc::clone(&cache.data);
-        for _ in 0..120 {
-            assert!(cache.matches(&snapshot, OverviewMetric::Cost));
-            assert!(Arc::ptr_eq(&cache.data, &prepared));
-        }
-        assert!(!cache.matches(&snapshot, OverviewMetric::Tokens));
+        let mut slot = None;
+        assert!(UsageChartCache::refresh(
+            &mut slot,
+            &snapshot,
+            OverviewMetric::Cost
+        ));
+        let prepared = Arc::clone(&slot.as_ref().unwrap().data);
+        assert!(!UsageChartCache::refresh(
+            &mut slot,
+            &snapshot,
+            OverviewMetric::Cost
+        ));
+        assert!(Arc::ptr_eq(&slot.as_ref().unwrap().data, &prepared));
+        assert!(UsageChartCache::refresh(
+            &mut slot,
+            &snapshot,
+            OverviewMetric::Tokens
+        ));
+        assert!(Arc::ptr_eq(
+            slot.as_ref().unwrap().previous.as_ref().unwrap(),
+            &prepared
+        ));
+        assert!(UsageChartCache::refresh(
+            &mut slot,
+            &snapshot,
+            OverviewMetric::Cost
+        ));
         let mut updated = (*snapshot).clone();
         updated.daily_series[0].by_provider.insert(
             UsageBucket::Instance(crate::providers::instances::ProviderId::from(
@@ -2053,9 +2093,12 @@ mod tests {
             200,
         );
         let updated = Arc::new(updated);
-        assert!(!cache.matches(&updated, OverviewMetric::Cost));
-        let next = UsageChartCache::new(updated, OverviewMetric::Cost);
-        assert!(next.data.max_value > cache.data.max_value);
+        assert!(UsageChartCache::refresh(
+            &mut slot,
+            &updated,
+            OverviewMetric::Cost
+        ));
+        assert!(slot.unwrap().data.max_value > prepared.max_value);
     }
 
     #[test]

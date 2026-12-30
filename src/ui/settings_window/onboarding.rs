@@ -116,11 +116,26 @@ fn apply_onboarding_choices(
         };
         if let Some(instance) = settings.instance_mut(provider) {
             instance.enabled = enabled;
-            if let Some(automatic) = automatic
-                && crate::providers::instances::Capabilities::of(instance).auto_activation
-            {
+        }
+    }
+    // The global switch applies equally to local and linked accounts.
+    if let Some(automatic) = automatic {
+        for instance in &mut settings.instances {
+            if activation_target(instance) {
                 instance.auto_activation = automatic;
             }
+        }
+    }
+}
+
+fn activation_target(instance: &ProviderInstance) -> bool {
+    instance.enabled && crate::providers::instances::Capabilities::of(instance).auto_activation
+}
+
+fn merge_detection(enabled: &mut [bool; DRIVERS], edited: [bool; DRIVERS], found: [bool; DRIVERS]) {
+    for (index, detected) in found.into_iter().enumerate() {
+        if !edited[index] {
+            enabled[index] = detected;
         }
     }
 }
@@ -152,8 +167,9 @@ fn default_tray_widgets(settings: &Settings) -> Vec<TrayWidget> {
 }
 
 /// Puts back what onboarding changed: its choices, the providers it added
-/// or toggled, and the tray widgets. Returns the providers it removed.
-fn restore(original: &Settings, settings: &mut Settings) -> Vec<ProviderInstance> {
+/// or toggled, and the tray widgets. Preview never writes credentials. Any
+/// existing secret under a reused instance ID predates the wizard.
+fn restore(original: &Settings, settings: &mut Settings) {
     copy_choices(original, settings);
     let added = settings
         .instances
@@ -161,17 +177,15 @@ fn restore(original: &Settings, settings: &mut Settings) -> Vec<ProviderInstance
         .filter(|instance| original.instance_by_id(&instance.id).is_none())
         .map(ProviderInstance::provider_id)
         .collect::<Vec<_>>();
-    let removed = added
-        .into_iter()
-        .filter_map(|provider| settings.remove_instance(provider))
-        .collect();
+    for provider in added {
+        settings.remove_instance(provider);
+    }
     for instance in &mut settings.instances {
         if let Some(before) = original.instance_by_id(&instance.id) {
             instance.enabled = before.enabled;
         }
     }
     settings.tray_widgets = original.tray_widgets.clone();
-    removed
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -223,7 +237,8 @@ pub(crate) struct OnboardingWindow {
     finishing: bool,
     theme_browser: ThemeBrowser,
     inputs: Inputs<Self>,
-    detected: [bool; DRIVERS],
+    detected: Option<[bool; DRIVERS]>,
+    edited: [bool; DRIVERS],
     enabled: [bool; DRIVERS],
     automatic: bool,
     step: Step,
@@ -281,13 +296,13 @@ impl Focusable for OnboardingWindow {
 impl OnboardingWindow {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut settings = crate::settings::store::read();
-        let detected = detected_providers(&settings);
+        let enabled = enabled_providers(&settings);
         let original = settings.clone();
         let linked_changed = enable_new_accounts(&mut settings, None);
         let automatic = settings
             .instances
             .iter()
-            .any(|instance| instance.auto_activation);
+            .any(|instance| activation_target(instance) && instance.auto_activation);
         let mut subscriptions = vec![cx.observe_window_appearance(window, |_, _, cx| cx.notify())];
         subscriptions.push(cx.on_release(|this, cx| {
             this.dismiss(cx);
@@ -309,8 +324,9 @@ impl OnboardingWindow {
             finishing: false,
             theme_browser: ThemeBrowser::default(),
             inputs: Inputs::default(),
-            detected,
-            enabled: detected,
+            detected: None,
+            edited: [false; DRIVERS],
+            enabled,
             automatic,
             step: Step::Providers,
             kit: Kit::default(),
@@ -318,10 +334,29 @@ impl OnboardingWindow {
             focus,
             _subscriptions: subscriptions,
         };
-        // Detected providers start on; show them in the popup right away.
-        if linked_changed || onboarding.enabled != enabled_providers(&onboarding.settings) {
+        if linked_changed {
             onboarding.publish();
         }
+        let snapshot = onboarding.settings.clone();
+        cx.spawn(async move |this, cx| {
+            let detected = cx
+                .background_executor()
+                .spawn(async move { detected_providers(&snapshot) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.settled || this.finishing {
+                    return;
+                }
+                this.detected = Some(detected);
+                let before = this.enabled;
+                merge_detection(&mut this.enabled, this.edited, detected);
+                if before != this.enabled {
+                    this.publish();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         onboarding
     }
 
@@ -362,6 +397,7 @@ impl OnboardingWindow {
     }
 
     fn set_enabled(&mut self, index: usize, value: bool, cx: &mut Context<Self>) {
+        self.edited[index] = true;
         if self.enabled[index] != value {
             self.enabled[index] = value;
             self.publish();
@@ -380,9 +416,7 @@ impl OnboardingWindow {
         }
         let original = self.original.clone();
         crate::settings::store::queue(move |settings| {
-            for instance in restore(&original, settings) {
-                crate::providers::drivers::forget_secrets(&instance);
-            }
+            restore(&original, settings);
         });
     }
 
@@ -452,12 +486,8 @@ impl OnboardingWindow {
 
     fn providers_step(&mut self, k: &mut Kit, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = Vec::new();
-        // Detected providers first; detection is fixed when the window opens,
-        // so the order never shifts while the user toggles.
-        let mut order: Vec<(usize, ProviderKind)> =
-            ProviderKind::ALL.into_iter().enumerate().collect();
-        order.sort_by_key(|(index, _)| !self.detected[*index]);
-        for (index, driver) in order {
+        // Keep the list stable when background detection completes.
+        for (index, driver) in ProviderKind::ALL.into_iter().enumerate() {
             if !offer_driver(&self.settings, driver) {
                 continue;
             }
@@ -481,20 +511,26 @@ impl OnboardingWindow {
                     },
                 ))
                 .into_any_element();
-            let found = self.detected[index];
+            let found = self.detected.map(|values| values[index]);
             let mut row = kit::Row::new(
                 format!("onboarding-{}", driver.display_name()),
                 driver.display_name(),
             )
             .icon(mark)
-            .description(k, detection_note(driver, found));
+            .description(
+                k,
+                found.map_or_else(
+                    || crate::i18n::tr("checking"),
+                    |value| detection_note(driver, value),
+                ),
+            );
             if crate::providers::registry::descriptor(driver).beta {
                 row = row.trailing(kit::beta_chip(
                     k,
                     format!("onboarding-beta-{}", driver.id()),
                 ));
             }
-            if found {
+            if found == Some(true) {
                 row = row.trailing(kit::chip(k, crate::i18n::tr("detected")));
             }
             let switch = kit::toggle(
@@ -596,7 +632,11 @@ impl OnboardingWindow {
                 kit::toggle_row(
                     k,
                     "onboarding-start",
-                    crate::i18n::tr("start-with-windows"),
+                    crate::i18n::tr(if cfg!(windows) {
+                        "start-with-windows"
+                    } else {
+                        "start-at-login"
+                    }),
                     None,
                     s.start_at_login,
                     Self::h(cx, |this, value: bool, _, cx| {
@@ -694,44 +734,7 @@ impl OnboardingWindow {
     fn notifications_step(&mut self, k: &mut Kit, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let n = &self.settings.notifications;
         let activity = kit::card_of(k, |k| {
-            vec![
-                kit::toggle_row(
-                    k,
-                    "onboarding-notif-activation-success",
-                    crate::i18n::tr("successful-activations"),
-                    None,
-                    n.activation_success,
-                    Self::h(cx, |this, value: bool, _, cx| {
-                        this.edit(cx, move |settings| {
-                            settings.notifications.activation_success = value
-                        });
-                    }),
-                ),
-                kit::toggle_row(
-                    k,
-                    "onboarding-notif-activation-failure",
-                    crate::i18n::tr("failed-activations"),
-                    None,
-                    n.activation_failure,
-                    Self::h(cx, |this, value: bool, _, cx| {
-                        this.edit(cx, move |settings| {
-                            settings.notifications.activation_failure = value
-                        });
-                    }),
-                ),
-                kit::toggle_row(
-                    k,
-                    "onboarding-notif-limits-reset",
-                    crate::i18n::tr("when-limits-reset"),
-                    None,
-                    n.limits_changed,
-                    Self::h(cx, |this, value: bool, _, cx| {
-                        this.edit(cx, move |settings| {
-                            settings.notifications.limits_changed = value
-                        });
-                    }),
-                ),
-            ]
+            super::notifications::activity_rows(self, k, cx, "onboarding-")
         });
         let low = kit::card_of(k, |k| {
             vec![
@@ -798,31 +801,7 @@ impl OnboardingWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let theme_cards = self.theme_cards(k, cx);
-        let accent = self.settings.accent_color;
-        let colors = self.accent_swatches(k, accent, cx);
-        let look = kit::card_of(k, |k| {
-            vec![
-                Row::new("onboarding-theme", crate::i18n::tr("color-theme"))
-                    .description(
-                        k,
-                        crate::i18n::tr("applies-to-settings-the-popup-and-its-tray-menu"),
-                    )
-                    .detail(div().pt(px(12.0)).child(theme_cards).into_any_element())
-                    .render(k),
-                Row::new("onboarding-accent", crate::i18n::tr("accent-color"))
-                    .description(
-                        k,
-                        if cfg!(windows) {
-                            crate::i18n::tr("windows-follows-your-system-accent")
-                        } else {
-                            crate::i18n::tr("linux-windows-follows-your-system-accent")
-                        },
-                    )
-                    .detail(div().pt(px(12.0)).child(colors).into_any_element())
-                    .render(k),
-            ]
-        });
+        let look = kit::card_of(k, |k| self.theme_rows(k, "onboarding", cx));
         let grid = self.popup_theme_grid(k, true, cx);
         let popup = kit::row_card(
             k,
@@ -1123,6 +1102,37 @@ mod tests {
         let id = settings.add_instance(account);
         restore(&original, &mut settings);
         assert!(settings.instance(id).is_some());
+    }
+
+    #[test]
+    fn late_detection_respects_manual_choices_in_both_directions() {
+        let mut enabled = [false; DRIVERS];
+        let mut edited = [false; DRIVERS];
+        let mut found = [true; DRIVERS];
+        edited[0] = true;
+        edited[1] = true;
+        enabled[1] = true;
+        found[1] = false;
+        merge_detection(&mut enabled, edited, found);
+        assert_eq!(&enabled[..3], &[false, true, true]);
+    }
+
+    #[test]
+    fn automatic_activation_includes_enabled_linked_accounts_only() {
+        let mut settings = Settings {
+            instances: Vec::new(),
+            ..Default::default()
+        };
+        for enabled in [true, false] {
+            let mut instance = settings.new_instance(ProviderKind::Claude, "Linked");
+            instance.t3_id = Some(format!("linked-{enabled}"));
+            instance.enabled = enabled;
+            instance.auto_activation = false;
+            settings.add_instance(instance);
+        }
+        apply_onboarding_choices(&mut settings, [false; DRIVERS], Some(true));
+        assert!(settings.instances[0].auto_activation);
+        assert!(!settings.instances[1].auto_activation);
     }
 
     #[test]

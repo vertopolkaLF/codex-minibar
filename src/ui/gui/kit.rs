@@ -7,7 +7,7 @@
 //! lives in shared cells on the kit; changing it refreshes the window.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
     time::{Duration, Instant},
@@ -50,6 +50,7 @@ pub(crate) const CONTROL_RADIUS: f32 = 6.0;
 #[derive(Default)]
 pub(crate) struct Kit {
     pub(crate) theme: Theme,
+    tooltip_theme: OnceCell<Rc<RefCell<Theme>>>,
     text_system: Option<Rc<gpui::WindowTextSystem>>,
     pub(crate) fx: Fx,
     heights: HashMap<u64, Rc<Cell<f32>>>,
@@ -87,6 +88,10 @@ impl Kit {
     }
 
     pub(crate) fn begin_frame(&mut self, theme: Theme, window: &Window) {
+        // GPUI keeps an open tooltip entity across parent re-renders.
+        if let Some(tooltip_theme) = self.tooltip_theme.get() {
+            *tooltip_theme.borrow_mut() = theme.clone();
+        }
         self.theme = theme;
         self.text_system = Some(Rc::clone(window.text_system()));
         let enabled = crate::ui::theme::animations_enabled();
@@ -171,7 +176,7 @@ impl Hovers {
             to: target,
             start: now,
         });
-        if fade.to != target {
+        if !self.enabled.get() || fade.to != target {
             let from = if self.enabled.get() {
                 fade.at(now)
             } else {
@@ -1074,7 +1079,6 @@ impl Button {
         Self {
             label: None,
             icon: Some(icon),
-            kind: ButtonKind::Standard,
             ..Self::new(id, "")
         }
     }
@@ -1625,27 +1629,6 @@ struct MenuExtras {
     align_right: bool,
 }
 
-fn menu_panel(
-    k: &Kit,
-    id: &SharedString,
-    items: Vec<MenuItem>,
-    selected: Option<usize>,
-    min_width: f32,
-    on_select: Handler<usize>,
-    leaving: Option<f32>,
-) -> AnyElement {
-    menu_panel_with(
-        k,
-        id,
-        items,
-        selected,
-        min_width,
-        on_select,
-        leaving,
-        MenuExtras::default(),
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn menu_panel_with(
     k: &Kit,
@@ -1663,11 +1646,7 @@ fn menu_panel_with(
     let capsule_placement = k.viewport.zip(anchor_bounds).map(|(capsule, button)| {
         const CAPSULE_MARGIN: f32 = 8.0;
         const TRIGGER_GAP: f32 = 4.0;
-        let entries = items.len() as f32;
-        let separators = items.iter().filter(|item| item.separator).count() as f32;
-        let estimated_h =
-            (8.0 + entries * 32.0 + (entries + separators - 1.0).max(0.0) * 2.0 + separators * 7.0)
-                .min(MENU_MAX_HEIGHT);
+        let estimated_h = menu_content_height(&items).min(MENU_MAX_HEIGHT);
         let max_panel_w = (f32::from(capsule.size.width) - CAPSULE_MARGIN * 2.0).max(120.0);
         let panel_w = if extras.exact_width {
             min_width.min(max_panel_w)
@@ -1907,6 +1886,41 @@ fn menu_panel_with(
         .into_any_element()
 }
 
+fn dropdown_caret(
+    k: &Kit,
+    id: &SharedString,
+    open: bool,
+    leaving: Option<f32>,
+    style: &DropdownStyle,
+) -> AnyElement {
+    let theme = &k.theme;
+    let caret = match k.caret {
+        Some(caret) => icon(caret, style.custom_caret_size, theme.text_secondary),
+        None => icon(
+            "caret-down-bold",
+            style.default_caret_size,
+            theme.text_secondary,
+        ),
+    };
+    let turn = |progress: f32| Transformation::rotate(radians(std::f32::consts::PI * progress));
+    // Half a turn while the list is open, glided in step with its fade.
+    if let Some(opacity) = leaving {
+        caret.with_transformation(turn(opacity)).into_any_element()
+    } else if open && k.animate() {
+        caret
+            .with_animation(
+                eid(format!("dropdown-caret-{id}")),
+                Animation::new(MENU_FADE).with_easing(fx::ease_out_cubic),
+                move |el, delta| el.with_transformation(turn(delta)),
+            )
+            .into_any_element()
+    } else if open {
+        caret.with_transformation(turn(1.0)).into_any_element()
+    } else {
+        caret.into_any_element()
+    }
+}
+
 struct DropdownStyle {
     height: f32,
     radius: f32,
@@ -2040,31 +2054,7 @@ fn dropdown_styled(
     let leaving = (!open && k.animate())
         .then(|| k.menus.leaving(&id))
         .flatten();
-    let caret = match k.caret {
-        Some(caret) => icon(caret, style.custom_caret_size, theme.text_secondary),
-        None => icon(
-            "caret-down-bold",
-            style.default_caret_size,
-            theme.text_secondary,
-        ),
-    };
-    let turn = |progress: f32| Transformation::rotate(radians(std::f32::consts::PI * progress));
-    // Half a turn while the list is open, glided in step with its fade.
-    let caret: AnyElement = if let Some(opacity) = leaving {
-        caret.with_transformation(turn(opacity)).into_any_element()
-    } else if open && k.animate() {
-        caret
-            .with_animation(
-                eid(format!("dropdown-caret-{id}")),
-                Animation::new(MENU_FADE).with_easing(fx::ease_out_cubic),
-                move |el, delta| el.with_transformation(turn(delta)),
-            )
-            .into_any_element()
-    } else if open {
-        caret.with_transformation(turn(1.0)).into_any_element()
-    } else {
-        caret.into_any_element()
-    };
+    let caret = dropdown_caret(k, &id, open, leaving, &style);
     let mut button = div()
         .id(eid(format!("dropdown-{id}")))
         .flex()
@@ -2188,26 +2178,7 @@ impl SearchDropdown {
         let leaving = (!open && k.animate())
             .then(|| k.menus.leaving(&id))
             .flatten();
-        let caret = match k.caret {
-            Some(caret) => icon(caret, 14.0, theme.text_secondary),
-            None => icon("caret-down-bold", 10.0, theme.text_secondary),
-        };
-        let turn = |progress: f32| Transformation::rotate(radians(std::f32::consts::PI * progress));
-        let caret: AnyElement = if let Some(opacity) = leaving {
-            caret.with_transformation(turn(opacity)).into_any_element()
-        } else if open && k.animate() {
-            caret
-                .with_animation(
-                    eid(format!("dropdown-caret-{id}")),
-                    Animation::new(MENU_FADE).with_easing(fx::ease_out_cubic),
-                    move |el, delta| el.with_transformation(turn(delta)),
-                )
-                .into_any_element()
-        } else if open {
-            caret.with_transformation(turn(1.0)).into_any_element()
-        } else {
-            caret.into_any_element()
-        };
+        let caret = dropdown_caret(k, &id, open, leaving, &DropdownStyle::STANDARD);
         let menus = k.menus.clone();
         let face = (if open {
             let colors = super::input::InputColors {
@@ -2299,10 +2270,7 @@ impl SearchDropdown {
         .left_0()
         .size_full();
         // The list grows and shrinks with the matches instead of jumping.
-        let separators = items.iter().filter(|item| item.separator).count() as f32;
-        let rows = items.len() as f32;
-        let content = 8.0 + rows * 32.0 + (rows - 1.0).max(0.0) * 2.0 + separators * 9.0;
-        let target = content.min(MENU_MAX_HEIGHT);
+        let target = menu_content_height(&items).min(MENU_MAX_HEIGHT);
         let height_key = fx::key(("search-dropdown-height", id.as_ref()));
         if fresh {
             k.fx.snap(height_key, target);
@@ -2384,10 +2352,14 @@ pub(crate) fn field(k: &Kit, label: impl Into<SharedString>, control: AnyElement
 
 /// Total height of a context menu with `items`, including its top gap.
 pub(crate) fn context_menu_height(items: &[MenuItem]) -> f32 {
+    4.0 + menu_content_height(items)
+}
+
+fn menu_content_height(items: &[MenuItem]) -> f32 {
     let entries = items.len() as f32;
     let separators = items.iter().filter(|item| item.separator).count() as f32;
     let children = entries + separators;
-    4.0 + 8.0 + entries * 32.0 + separators * 7.0 + (children - 1.0).max(0.0) * 2.0
+    8.0 + entries * 32.0 + separators * 7.0 + (children - 1.0).max(0.0) * 2.0
 }
 
 /// Action menu opened with [`Menus::open`], `width` wide. The caller places
@@ -2444,7 +2416,16 @@ pub(crate) fn more_menu(
         .then(|| k.menus.leaving(&id))
         .flatten();
     if open || leaving.is_some() {
-        wrapper = wrapper.child(menu_panel(k, &id, items, None, 170.0, on_select, leaving));
+        wrapper = wrapper.child(menu_panel_with(
+            k,
+            &id,
+            items,
+            None,
+            170.0,
+            on_select,
+            leaving,
+            MenuExtras::default(),
+        ));
     }
     wrapper.into_any_element()
 }
@@ -2476,119 +2457,61 @@ pub(crate) fn slider(
         fx::FASTER,
     );
     let theme = &k.theme;
-    let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
-    let dragging = Rc::clone(&k.sliders);
-    let is_dragging = dragging.borrow().as_ref().is_some_and(|open| *open == id);
-    let quantize = move |x: Pixels, bounds: Bounds<Pixels>| {
-        let width = f32::from(bounds.size.width).max(1.0);
-        let t = (f32::from(x - bounds.left()) / width).clamp(0.0, 1.0);
-        let raw = range.min + t * span;
-        let stepped = ((raw - range.min) / range.step).round() * range.step + range.min;
-        stepped.clamp(range.min, range.max)
-    };
-    let track_bounds = Rc::clone(&bounds);
-    let paint_bounds = Rc::clone(&bounds);
-    let down_id = id.clone();
-    let down_dragging = Rc::clone(&dragging);
-    let down_change = Rc::clone(&on_change);
-    let move_id = id.clone();
+    let is_dragging = k.sliders.borrow().as_ref() == Some(&id);
     let thumb = if is_dragging { 12.0 } else { 10.0 };
-    div()
-        .id(eid(format!("slider-{id}")))
-        .relative()
-        .w(px(width))
-        .h(px(CONTROL_HEIGHT))
-        .flex_none()
-        .cursor_pointer()
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(px(CONTROL_HEIGHT / 2.0 - 2.0))
-                .h(px(4.0))
-                .rounded_full()
-                .bg(theme.control_track)
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(relative(fraction))
-                        .rounded_full()
-                        .bg(theme.accent),
-                ),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(CONTROL_HEIGHT / 2.0 - 10.0))
-                .left(relative(fraction))
-                .ml(px(-10.0))
-                .size(px(20.0))
-                .rounded_full()
-                .bg(theme.control_solid)
-                .shadow(vec![gpui::BoxShadow {
-                    color: theme.shadow.alpha(0.35),
-                    offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(2.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                }])
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(div().size(px(thumb)).rounded_full().bg(theme.accent)),
-        )
-        .child(
-            canvas(
-                move |b, _, _| track_bounds.set(Some(b)),
-                move |_, _, window, _| {
-                    let Some(_) = paint_bounds.get() else {
-                        return;
-                    };
-                    let move_bounds = Rc::clone(&paint_bounds);
-                    let move_dragging = Rc::clone(&dragging);
-                    let move_change = Rc::clone(&on_change);
-                    let move_id = move_id.clone();
-                    window.on_mouse_event(move |event: &MouseMoveEvent, _, window, cx| {
-                        if move_dragging.borrow().as_ref() != Some(&move_id) {
-                            return;
-                        }
-                        if event.pressed_button != Some(MouseButton::Left) {
-                            *move_dragging.borrow_mut() = None;
-                            window.refresh();
-                            return;
-                        }
-                        if let Some(bounds) = move_bounds.get() {
-                            move_change(quantize(event.position.x, bounds), window, cx);
-                        }
-                    });
-                    let up_dragging = Rc::clone(&dragging);
-                    window.on_mouse_event(move |_: &MouseUpEvent, _, window, _| {
-                        if up_dragging.borrow_mut().take().is_some() {
-                            window.refresh();
-                        }
-                    });
-                },
-            )
+    let layers = vec![
+        div()
             .absolute()
-            .top_0()
             .left_0()
-            .size_full(),
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            move |event: &MouseDownEvent, window, cx| {
-                *down_dragging.borrow_mut() = Some(down_id.clone());
-                if let Some(bounds) = bounds.get() {
-                    down_change(quantize(event.position.x, bounds), window, cx);
-                }
-                window.refresh();
-            },
-        )
-        .into_any_element()
+            .right_0()
+            .top(px(CONTROL_HEIGHT / 2.0 - 2.0))
+            .h(px(4.0))
+            .rounded_full()
+            .bg(theme.control_track)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(relative(fraction))
+                    .rounded_full()
+                    .bg(theme.accent),
+            )
+            .into_any_element(),
+        div()
+            .absolute()
+            .top(px(CONTROL_HEIGHT / 2.0 - 10.0))
+            .left(relative(fraction))
+            .ml(px(-10.0))
+            .size(px(20.0))
+            .rounded_full()
+            .bg(theme.control_solid)
+            .shadow(vec![gpui::BoxShadow {
+                color: theme.shadow.alpha(0.35),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(2.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(thumb)).rounded_full().bg(theme.accent))
+            .into_any_element(),
+    ];
+    drag_area(
+        k,
+        "slider",
+        id,
+        width,
+        CONTROL_HEIGHT,
+        layers,
+        Rc::new(move |(x, _), window, cx| {
+            let stepped = (x * span / range.step).round() * range.step + range.min;
+            on_change(stepped.clamp(range.min, range.max), window, cx);
+        }),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2893,21 +2816,22 @@ pub(crate) fn info_bar(
 
 struct TooltipView {
     text: SharedString,
-    theme: Theme,
+    theme: Rc<RefCell<Theme>>,
 }
 
 impl Render for TooltipView {
     fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        let theme = self.theme.borrow();
         div()
-            .font_family(self.theme.font.clone())
+            .font_family(theme.font.clone())
             .max_w(px(320.0))
             .px(px(8.0))
             .py(px(5.0))
             .rounded(px(CONTROL_RADIUS))
-            .bg(self.theme.popover)
-            .shadow(float_shadow(&self.theme, 4.0))
+            .bg(theme.popover)
+            .shadow(float_shadow(&theme, 4.0))
             .text_size(px(12.0))
-            .text_color(self.theme.text)
+            .text_color(theme.text)
             .child(self.text.clone())
     }
 }
@@ -2918,11 +2842,14 @@ pub(crate) fn with_tooltip(
     tooltip: impl Into<SharedString>,
 ) -> gpui::Stateful<gpui::Div> {
     let text = tooltip.into();
-    let theme = k.theme.clone();
+    let theme = Rc::clone(
+        k.tooltip_theme
+            .get_or_init(|| Rc::new(RefCell::new(k.theme.clone()))),
+    );
     element.tooltip(move |_, cx| {
         cx.new(|_| TooltipView {
             text: text.clone(),
-            theme: theme.clone(),
+            theme: Rc::clone(&theme),
         })
         .into()
     })
@@ -3129,8 +3056,7 @@ pub(crate) fn stepper(
         .into_any_element()
 }
 
-/// A selectable card in a dialog picker: leading visual, title, optional
-/// subtitle and trailing controls, with a check once selected. Filled with
+/// A selectable card with a leading visual, title and trailing controls, with a check once selected. Filled with
 /// the control tint so it reads on the dialog surface in both themes. The
 /// click handler receives `true` on a double click.
 pub(crate) struct ChoiceCard {
@@ -3309,13 +3235,13 @@ pub(crate) fn time_picker(
     .child(div().flex_1().child(label))
     .child(icon("clock-fill", 14.0, theme.text_secondary));
 
-    let mut wrapper = div().relative().flex_none().child(trigger);
+    let wrapper = div().relative().flex_none().child(trigger);
     if !open {
         k.pickers.borrow_mut().remove(&id);
         return wrapper.into_any_element();
     }
 
-    // Columns: (values, labels, selected index, value -> minutes).
+    // Each column holds labels, the selected index and a conversion to minutes.
     type Apply = Rc<dyn Fn(u16) -> u16>;
     let mut columns: Vec<(Vec<SharedString>, usize, Apply)> = Vec::new();
     match format {
@@ -3433,32 +3359,15 @@ pub(crate) fn time_picker(
         panel_columns = panel_columns.child(list);
     }
 
-    let menus = k.menus.clone();
-    let panel = div()
-        .id(eid(format!("time-panel-{id}")))
-        .occlude()
-        .mt(px(4.0))
-        .p(px(4.0))
-        .rounded(px(10.0))
-        .bg(theme.popover)
-        .shadow(float_shadow(theme, 8.0))
-        .on_mouse_down_out(move |_, window, _| menus.close(window))
-        .child(panel_columns);
-    let panel: AnyElement = if k.animate() {
-        panel
-            .with_animation(
-                eid(format!("time-anim-{id}")),
-                Animation::new(fx::FAST).with_easing(fx::ease_out_cubic),
-                |el, delta| el.opacity(delta).mt(px(4.0 - (1.0 - delta) * 8.0)),
-            )
-            .into_any_element()
-    } else {
-        panel.into_any_element()
-    };
-    wrapper = wrapper.child(div().absolute().top_full().left_0().child(
-        deferred(anchored().snap_to_window_with_margin(px(8.0)).child(panel)).with_priority(2),
-    ));
-    wrapper.into_any_element()
+    wrapper
+        .child(flyout_panel(
+            k,
+            &id,
+            "time",
+            4.0,
+            panel_columns.into_any_element(),
+        ))
+        .into_any_element()
 }
 
 /// Anchors `content` in a floating panel below `trigger` while the menu `id`
@@ -3473,12 +3382,24 @@ pub(crate) fn flyout(
     let Some(content) = content.filter(|_| k.menus.is_open(&id)) else {
         return wrapper.into_any_element();
     };
+    wrapper
+        .child(flyout_panel(k, &id, "flyout", 12.0, content))
+        .into_any_element()
+}
+
+fn flyout_panel(
+    k: &Kit,
+    id: &SharedString,
+    prefix: &str,
+    padding: f32,
+    content: AnyElement,
+) -> AnyElement {
     let menus = k.menus.clone();
     let panel = div()
-        .id(eid(format!("flyout-panel-{id}")))
+        .id(eid(format!("{prefix}-panel-{id}")))
         .occlude()
         .mt(px(4.0))
-        .p(px(12.0))
+        .p(px(padding))
         .rounded(px(10.0))
         .bg(k.theme.popover)
         .shadow(float_shadow(&k.theme, 8.0))
@@ -3487,7 +3408,7 @@ pub(crate) fn flyout(
     let panel: AnyElement = if k.animate() {
         panel
             .with_animation(
-                eid(format!("flyout-anim-{id}")),
+                eid(format!("{prefix}-anim-{id}")),
                 Animation::new(fx::FAST).with_easing(fx::ease_out_cubic),
                 |el, delta| el.opacity(delta).mt(px(4.0 - (1.0 - delta) * 8.0)),
             )
@@ -3495,10 +3416,13 @@ pub(crate) fn flyout(
     } else {
         panel.into_any_element()
     };
-    wrapper
-        .child(div().absolute().top_full().left_0().child(
+    div()
+        .absolute()
+        .top_full()
+        .left_0()
+        .child(
             deferred(anchored().snap_to_window_with_margin(px(8.0)).child(panel)).with_priority(2),
-        ))
+        )
         .into_any_element()
 }
 
@@ -3554,6 +3478,7 @@ pub(crate) fn rgb_to_hsv((r, g, b): (u8, u8, u8)) -> [f32; 3] {
 /// its width and height. `content` is painted underneath the pointer layer.
 fn drag_area(
     k: &Kit,
+    prefix: &'static str,
     id: SharedString,
     width: f32,
     height: f32,
@@ -3573,7 +3498,7 @@ fn drag_area(
     let down_dragging = Rc::clone(&dragging);
     let down_change = Rc::clone(&on_change);
     div()
-        .id(eid(format!("drag-area-{id}")))
+        .id(eid(format!("{prefix}-{id}")))
         .relative()
         .w(px(width))
         .h(px(height))
@@ -3591,8 +3516,10 @@ fn drag_area(
                     let move_dragging = Rc::clone(&dragging);
                     let move_change = Rc::clone(&on_change);
                     let move_id = id.clone();
-                    window.on_mouse_event(move |event: &MouseMoveEvent, _, window, cx| {
-                        if move_dragging.borrow().as_ref() != Some(&move_id) {
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase != gpui::DispatchPhase::Bubble
+                            || move_dragging.borrow().as_ref() != Some(&move_id)
+                        {
                             return;
                         }
                         if event.pressed_button != Some(MouseButton::Left) {
@@ -3605,8 +3532,10 @@ fn drag_area(
                         }
                     });
                     let up_dragging = Rc::clone(&dragging);
-                    window.on_mouse_event(move |_: &MouseUpEvent, _, window, _| {
-                        if up_dragging.borrow_mut().take().is_some() {
+                    window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _| {
+                        if phase == gpui::DispatchPhase::Bubble
+                            && up_dragging.borrow_mut().take().is_some()
+                        {
                             window.refresh();
                         }
                     });
@@ -3685,7 +3614,7 @@ pub(crate) fn color_area(
             .mt(px(-8.0))
             .into_any_element(),
     ];
-    drag_area(k, id.into(), size.0, size.1, layers, on_change)
+    drag_area(k, "drag-area", id.into(), size.0, size.1, layers, on_change)
 }
 
 /// Rainbow hue strip; reports the hue in degrees.
@@ -3722,6 +3651,7 @@ pub(crate) fn hue_strip(
     ];
     drag_area(
         k,
+        "drag-area",
         id.into(),
         width,
         HEIGHT,
@@ -3889,5 +3819,35 @@ fn resolve_hsv(rgb: (u8, u8, u8)) -> [f32; 3] {
         hsv
     } else {
         rgb_to_hsv(rgb)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabling_animations_finishes_an_existing_hover() {
+        let state = Hovers::default();
+        state.hovered.borrow_mut().insert(7);
+        state.fades.borrow_mut().insert(
+            7,
+            Fade {
+                from: 0.0,
+                to: 1.0,
+                start: Instant::now(),
+            },
+        );
+        state.begin_frame(false);
+        assert_eq!(state.progress(7), 1.0);
+        assert!(!state.end_frame());
+    }
+
+    #[test]
+    fn context_menu_adds_one_gap_and_each_separator_adds_nine_pixels() {
+        let mut items = [MenuItem::new("A"), MenuItem::new("B")];
+        assert_eq!(context_menu_height(&items), 78.0);
+        items[1].separator = true;
+        assert_eq!(context_menu_height(&items), 87.0);
     }
 }

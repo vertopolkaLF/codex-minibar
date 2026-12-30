@@ -48,28 +48,25 @@ use gpui::{
 };
 
 pub(crate) use root::PopupRoot;
-#[cfg(windows)]
-pub(crate) use win32::Monitor;
 
 use super::{AppState, PopupCommand};
 
-#[cfg(not(windows))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Monitor {
     pub(crate) bounds: Rect,
     pub(crate) work: Rect,
+    #[cfg(windows)]
+    pub(crate) taskbar: Option<Rect>,
     pub(crate) dpi: u32,
 }
 
-#[cfg(not(windows))]
 impl Monitor {
     pub(crate) fn scale(self) -> f64 {
         f64::from(self.dpi.max(1)) / 96.0
     }
 }
 
-#[cfg(not(windows))]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rect {
     pub(crate) left: i32,
     pub(crate) top: i32,
@@ -77,7 +74,6 @@ pub(crate) struct Rect {
     pub(crate) bottom: i32,
 }
 
-#[cfg(not(windows))]
 impl Rect {
     pub(crate) fn width(self) -> i32 {
         (self.right - self.left).max(0)
@@ -242,21 +238,33 @@ pub(crate) fn floating_host_rect(
 pub(crate) fn start(
     state: Arc<AppState>,
     commands: futures::channel::mpsc::UnboundedReceiver<PopupCommand>,
-) {
+) -> bool {
+    // The tray must not start against a dead command receiver. Dropping
+    // the sender on any initialization error also releases the caller.
+    let (ready, started) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("popup-gpui".into())
-        .spawn(move || run(state, commands));
+        .spawn(move || run(state, commands, ready));
     if let Err(error) = spawned {
         eprintln!("could not start the popup UI thread: {error}");
+        return false;
     }
+    started.recv().is_ok()
 }
 
-fn run(state: Arc<AppState>, commands: futures::channel::mpsc::UnboundedReceiver<PopupCommand>) {
+fn run(
+    state: Arc<AppState>,
+    commands: futures::channel::mpsc::UnboundedReceiver<PopupCommand>,
+    ready: std::sync::mpsc::Sender<()>,
+) {
     #[cfg(windows)]
-    let platform = std::rc::Rc::new(
-        gpui_platform_windows::WindowsPlatform::new(false)
-            .expect("failed to initialize Windows platform"),
-    );
+    let platform = match gpui_platform_windows::WindowsPlatform::new(false) {
+        Ok(platform) => std::rc::Rc::new(platform),
+        Err(error) => {
+            eprintln!("could not initialize the popup platform: {error:#}");
+            return;
+        }
+    };
     #[cfg(not(windows))]
     let platform = gpui_platform_linux::current_platform(false);
     Application::with_platform(platform)
@@ -267,9 +275,12 @@ fn run(state: Arc<AppState>, commands: futures::channel::mpsc::UnboundedReceiver
             crate::ui::gui::input::bind_keys(cx);
             let default_font = crate::ui::gui::theme::default_font_family(cx);
             #[cfg(not(windows))]
-            linux_host::start(state, default_font, commands, cx);
+            {
+                linux_host::start(state, default_font, commands, cx);
+                let _ = ready.send(());
+            }
             #[cfg(windows)]
-            open_windows_host(state, default_font, commands, cx);
+            open_windows_host(state, default_font, commands, ready, cx);
         });
 }
 
@@ -279,6 +290,7 @@ fn open_windows_host(
     state: Arc<AppState>,
     default_font: gpui::SharedString,
     mut commands: futures::channel::mpsc::UnboundedReceiver<PopupCommand>,
+    ready: std::sync::mpsc::Sender<()>,
     cx: &mut gpui::App,
 ) {
     let settings_state = Arc::clone(&state);
@@ -325,7 +337,6 @@ fn open_windows_host(
             }
         };
 
-        #[cfg(windows)]
         {
             let hwnd = window
                 .update(cx, |_, window, _| crate::ui::gui::hwnd_from_window(window))
@@ -333,9 +344,13 @@ fn open_windows_host(
                 .flatten();
             if let Some(hwnd) = hwnd {
                 win32::configure(hwnd);
-                let _ = window.update(cx, |root, _, _| {
-                    root.attach_native_host(hwnd);
-                });
+                if window
+                    .update(cx, |root, _, _| root.attach_native_host(hwnd))
+                    .is_err()
+                {
+                    eprintln!("could not attach the popup host");
+                    return;
+                }
                 win32::park_hidden(hwnd);
                 cx.spawn(async move |cx| prewarm(window, cx).await).detach();
                 #[cfg(feature = "warp-start")]
@@ -343,8 +358,12 @@ fn open_windows_host(
                     cx.spawn(async move |cx| gpu_startup::run(window, startup, cx).await)
                         .detach();
                 }
+            } else {
+                eprintln!("could not get the popup window handle");
+                return;
             }
         }
+        let _ = ready.send(());
         while let Some(command) = commands.next().await {
             if let PopupCommand::Settings(command) = command {
                 crate::ui::settings_window::handle(command, &settings_state, cx).await;
@@ -395,7 +414,6 @@ async fn handle_command(
 ) {
     match command {
         PopupCommand::Publish(ui) => {
-            #[cfg(windows)]
             let geometry_changed = window
                 .update(cx, |root, _, _| {
                     root.ui.settings.popup_floating != ui.settings.popup_floating
@@ -406,57 +424,29 @@ async fn handle_command(
                 })
                 .unwrap_or(false);
             let _ = window.update(cx, |root, window, cx| root.apply_ui(*ui, Some(window), cx));
-            #[cfg(windows)]
-            {
-                if geometry_changed {
-                    let animated = window
-                        .update(cx, |root, _, cx| root.animate_reposition(cx))
-                        .unwrap_or(false);
-                    if !animated {
-                        reposition_windows_host(window, cx);
-                    }
+            if geometry_changed {
+                let animated = window
+                    .update(cx, |root, _, cx| root.animate_reposition(cx))
+                    .unwrap_or(false);
+                if !animated {
+                    reposition_windows_host(window, cx);
                 }
             }
         }
         PopupCommand::Show { anchor, beside } => {
-            #[cfg(windows)]
-            {
-                let plan = window
-                    .update(cx, |root, window, cx| {
-                        root.begin_show(anchor, beside, window, cx)
-                    })
-                    .ok()
-                    .flatten();
-                let Some(plan) = plan else {
-                    crate::ui::popup::set_lifecycle(false, false);
-                    return;
-                };
-                if plan.first_show {
-                    // Hide every pixel before the first on-screen frame; the
-                    // capsule then slides in from beyond the monitor edge.
-                    win32::set_region(plan.hwnd, None, 0);
-                }
-                win32::place(plan.hwnd, plan.rect);
-                // A DPI change during placement makes GPUI apply Windows'
-                // suggested rect; place again with the final geometry.
-                if win32::window_rect(plan.hwnd) != plan.rect {
-                    win32::place(plan.hwnd, plan.rect);
-                }
-                let _ = window.update(cx, |root, window, cx| {
-                    root.host.last_region = None;
-                    window.refresh();
-                    cx.notify();
-                });
-                if plan.first_show {
-                    win32::show(plan.hwnd);
-                }
-                if !crate::ui::theme::animations_enabled() {
-                    win32::activate(plan.hwnd);
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = (anchor, beside);
+            let plan = window
+                .update(cx, |root, window, cx| {
+                    root.begin_show(anchor, beside, window, cx)
+                })
+                .ok()
+                .flatten();
+            let Some(plan) = plan else {
+                crate::ui::popup::set_lifecycle(false, false);
+                return;
+            };
+            place_popup(window, &plan, cx);
+            if !crate::ui::theme::animations_enabled() {
+                win32::activate(plan.hwnd);
             }
         }
         PopupCommand::Hide => {
@@ -484,29 +474,22 @@ async fn handle_command(
         PopupCommand::Settings(_) => {}
         PopupCommand::Toast(notification) => toast::post(*notification, window, cx).await,
         PopupCommand::Raise => {
-            #[cfg(windows)]
-            {
-                let hwnd = window
-                    .update(cx, |root, _, _| {
-                        root.host.hwnd.filter(|_| root.host.visible())
-                    })
-                    .ok()
-                    .flatten();
-                if let Some(hwnd) = hwnd {
-                    win32::raise(hwnd);
-                }
+            let hwnd = window
+                .update(cx, |root, _, _| {
+                    root.host.hwnd.filter(|_| root.host.visible())
+                })
+                .ok()
+                .flatten();
+            if let Some(hwnd) = hwnd {
+                win32::sync_popup_pin(hwnd);
             }
         }
         PopupCommand::Reposition => {
-            #[cfg(windows)]
             reposition_windows_host(window, cx);
         }
         PopupCommand::Moved => {
-            #[cfg(windows)]
-            {
-                let _ = window.update(cx, |root, _, cx| root.save_floating_position(cx));
-                reposition_windows_host(window, cx);
-            }
+            let _ = window.update(cx, |root, _, cx| root.save_floating_position(cx));
+            reposition_windows_host(window, cx);
         }
         PopupCommand::ResizeHeight {
             height_dip,
@@ -516,7 +499,6 @@ async fn handle_command(
             let _ = window.update(cx, |root, _, cx| {
                 root.resize_height(height_dip, finished, cx)
             });
-            #[cfg(windows)]
             if let Some(bottom) = fixed_bottom {
                 let plan = window
                     .update(cx, |root, window, _| {
@@ -550,9 +532,30 @@ async fn handle_command(
                     }
                 }
             }
-            #[cfg(not(windows))]
-            let _ = fixed_bottom;
         }
+    }
+}
+
+#[cfg(windows)]
+fn place_popup(window: &gpui::WindowHandle<PopupRoot>, plan: &ShowPlan, cx: &mut gpui::AsyncApp) {
+    if plan.first_show {
+        win32::set_region(plan.hwnd, None, 0);
+    }
+    win32::place(plan.hwnd, plan.rect);
+    // GPUI can apply Windows' suggested rectangle during a DPI change.
+    if win32::window_rect(plan.hwnd) != plan.rect {
+        win32::place(plan.hwnd, plan.rect);
+    }
+    let _ = window.update(cx, |root, window, cx| {
+        root.host.last_region = None;
+        window.refresh();
+        cx.notify();
+    });
+    if plan.first_show {
+        win32::show(plan.hwnd);
+    }
+    if !crate::ui::popup::is_user_pinned() {
+        win32::sync_popup_pin(plan.hwnd);
     }
 }
 
@@ -570,17 +573,7 @@ async fn prewarm(window: gpui::WindowHandle<PopupRoot>, cx: &mut gpui::AsyncApp)
     else {
         return;
     };
-    win32::set_region(plan.hwnd, None, 0);
-    win32::place(plan.hwnd, plan.rect);
-    if win32::window_rect(plan.hwnd) != plan.rect {
-        win32::place(plan.hwnd, plan.rect);
-    }
-    let _ = window.update(cx, |root, window, cx| {
-        root.host.last_region = None;
-        window.refresh();
-        cx.notify();
-    });
-    win32::show(plan.hwnd);
+    place_popup(&window, &plan, cx);
     let started = Instant::now();
     loop {
         cx.background_executor()

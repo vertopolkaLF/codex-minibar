@@ -118,13 +118,13 @@ public sealed partial class MinibarCommandsProvider : CommandProvider
         var running = _state.Error is null;
         lock (_lock)
         {
-            var changed = SyncProviders(providers);
+            var changed = SyncProviders(providers, running);
             changed |= SyncBands(bands, running);
             return changed;
         }
     }
 
-    private bool SyncProviders(IReadOnlyList<ProviderSummary> providers)
+    private bool SyncProviders(IReadOnlyList<ProviderSummary> providers, bool running)
     {
         var changed = !_topLevel.Skip(1).Select(item => item.Command?.Id)
             .SequenceEqual(providers.Select(provider => ProviderPage.CommandId(provider.Id)));
@@ -139,6 +139,7 @@ public sealed partial class MinibarCommandsProvider : CommandProvider
                 entry = (new CommandItem(Page(provider)) { MoreCommands = Rows.Actions(_state, provider.Id) }, null);
             }
 
+            _pages[provider.Id].Title = provider.Name;
             entry.Item.Title = provider.Name;
             entry.Item.Subtitle = provider.Headline;
             if (entry.Icon != icon || entry.Item.Icon is null)
@@ -153,6 +154,17 @@ public sealed partial class MinibarCommandsProvider : CommandProvider
         foreach (var id in _providerItems.Keys.Where(id => !seen.Contains(id)).ToList())
         {
             _providerItems.Remove(id);
+        }
+
+        if (running)
+        {
+            foreach (var id in _pages.Keys.Where(id => !seen.Contains(id)).ToList())
+            {
+                if (_pages.Remove(id, out var page))
+                {
+                    page.Dispose();
+                }
+            }
         }
 
         _topLevel = [.. items];

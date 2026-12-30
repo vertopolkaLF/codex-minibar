@@ -280,6 +280,8 @@ pub(crate) struct CachedSessionFile {
     pub(crate) filter: RolloutFilter,
     #[serde(default)]
     pub(crate) file_identity: Option<String>,
+    #[serde(default)]
+    pub(crate) modified_ns: Option<u64>,
     /// Number of complete JSONL bytes already incorporated into `daily`.
     pub(crate) offset: u64,
     pub(crate) daily: Vec<DailyTokenUsage>,
@@ -287,8 +289,6 @@ pub(crate) struct CachedSessionFile {
     /// token_count without reopening the whole session file.
     #[serde(default)]
     pub(crate) current_model: Option<String>,
-    #[serde(default)]
-    pub(crate) fast_service_tier: bool,
     /// Per-model daily aggregates for the Usage overview breakdown.
     #[serde(default)]
     pub(crate) model_daily: BTreeMap<String, Vec<DailyTokenUsage>>,
@@ -422,11 +422,6 @@ pub fn refresh_usage_statistics(
         // now so re-reading the log cannot double-count it.
         cache.files.clear();
         cache.pricing_rebuild_needed = false;
-    }
-    if cache.version != CODEX_CACHE_VERSION {
-        cache.files.clear();
-        cache.pricing_rebuild_needed = false;
-        cache.version = CODEX_CACHE_VERSION;
     }
     let filters = RolloutFilters::load(provider, &codex_root)?;
     let files = collect_codex_session_files(&codex_root)?;
@@ -778,6 +773,17 @@ fn session_file_identity(metadata: &fs::Metadata) -> Option<String> {
     }
 }
 
+fn modified_ns(metadata: &fs::Metadata) -> Option<u64> {
+    metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos()
+        .try_into()
+        .ok()
+}
+
 pub(crate) fn scan_file_delta(
     path: &Path,
     source: &str,
@@ -788,13 +794,18 @@ pub(crate) fn scan_file_delta(
         fs::metadata(path).with_context(|| format!("read metadata for {}", path.display()))?;
     let file_size = metadata.len();
     let identity = session_file_identity(&metadata);
-    let replaced = identity.is_some() && cached.file_identity != identity;
+    let modified = modified_ns(&metadata);
+    let replaced = (identity.is_some() && cached.file_identity != identity)
+        || (file_size == cached.offset
+            && cached.modified_ns.is_some()
+            && cached.modified_ns != modified);
     let rebuilt = cached.offset == 0 || file_size < cached.offset || replaced;
     if file_size < cached.offset || replaced {
         cached.reset_scan_state();
     }
-    if cached.file_identity != identity {
+    if cached.file_identity != identity || cached.modified_ns != modified {
         cached.file_identity = identity;
+        cached.modified_ns = modified;
         cached.persisted = false;
     }
     if file_size == cached.offset {
@@ -802,29 +813,9 @@ pub(crate) fn scan_file_delta(
         return Ok(FileDelta { events, rebuilt });
     }
 
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    reader
-        .seek(SeekFrom::Start(cached.offset))
-        .with_context(|| format!("seek {}", path.display()))?;
-    let mut offset = cached.offset;
-    let mut bytes = Vec::new();
-    loop {
-        bytes.clear();
-        let read = reader
-            .read_until(b'\n', &mut bytes)
-            .with_context(|| format!("read {}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        // Do not advance over an unfinished line. On the next refresh it will
-        // be read again once Codex has appended its newline and completed JSON.
-        if bytes.last() != Some(&b'\n') {
-            break;
-        }
-        offset = offset.saturating_add(read as u64);
-        let Ok(line) = std::str::from_utf8(&bytes) else {
-            continue;
+    let offset = read_complete_lines(path, cached.offset, |bytes, offset| {
+        let Ok(line) = std::str::from_utf8(bytes) else {
+            return;
         };
         if let Some((timestamp, usage, model)) = ingest_codex_line(line, cached) {
             events.push(store::codex_accounts::AccountEvent {
@@ -842,13 +833,39 @@ pub(crate) fn scan_file_delta(
             });
             cached.add(timestamp, usage, model.as_deref());
         }
-    }
+    })?;
     if offset != cached.offset {
         cached.persisted = false;
     }
     cached.offset = offset;
     backfill_codex_cwd(path, cached);
     Ok(FileDelta { events, rebuilt })
+}
+
+/// A writer may be halfway through its last record. Only commit offsets
+/// through complete lines so the next refresh can resume at the partial one.
+fn read_complete_lines(
+    path: &Path,
+    mut offset: u64,
+    mut visit: impl FnMut(&[u8], u64),
+) -> Result<u64> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    reader
+        .seek(SeekFrom::Start(offset))
+        .with_context(|| format!("seek {}", path.display()))?;
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        let read = reader
+            .read_until(b'\n', &mut bytes)
+            .with_context(|| format!("read {}", path.display()))?;
+        if read == 0 || bytes.last() != Some(&b'\n') {
+            return Ok(offset);
+        }
+        offset = offset.saturating_add(read as u64);
+        visit(&bytes, offset);
+    }
 }
 
 /// Logs scanned before projects were tracked already sit past their
@@ -991,6 +1008,7 @@ fn collect_session_files_in(
 
 pub(crate) fn codex_home() -> PathBuf {
     std::env::var_os("CODEX_HOME")
+        .filter(|home| !home.is_empty())
         .map(PathBuf::from)
         .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".codex")))
         .unwrap_or_else(|| PathBuf::from(".codex"))
@@ -1001,7 +1019,6 @@ fn might_carry_codex_line(line: &str) -> bool {
     line.contains("\"token_count\"")
         || line.contains("\"turn_context\"")
         || line.contains("\"session_meta\"")
-        || line.contains("\"thread_settings_applied\"")
 }
 
 /// Copied parent history in a forked/subagent rollout is written in one burst
@@ -1076,20 +1093,6 @@ fn ingest_codex_line(
             && let Some(cwd) = payload.get("cwd").and_then(Value::as_str)
         {
             cached.set_cwd(crate::usage::projects::normalize_cwd(cwd));
-        }
-        return None;
-    }
-
-    if event_type == Some("event_msg")
-        && payload.get("type").and_then(Value::as_str) == Some("thread_settings_applied")
-    {
-        let tier = payload
-            .pointer("/thread_settings/service_tier")
-            .or_else(|| payload.get("service_tier"))
-            .and_then(Value::as_str)
-            .map(str::trim);
-        if let Some(tier) = tier {
-            cached.fast_service_tier = matches!(tier, "fast" | "priority");
         }
         return None;
     }
@@ -1184,6 +1187,8 @@ pub(crate) struct ClaudeUsageCache {
 pub(crate) struct CachedClaudeSessionFile {
     #[serde(default)]
     pub(crate) file_identity: Option<String>,
+    #[serde(default)]
+    pub(crate) modified_ns: Option<u64>,
     /// Number of complete JSONL bytes incorporated into `entries`.
     pub(crate) offset: u64,
     pub(crate) entries: Vec<CachedClaudeUsageEntry>,
@@ -1209,13 +1214,7 @@ impl CachedClaudeSessionFile {
     }
 }
 
-/// Returns Claude Code usage from the on-disk cache without opening a log.
-pub fn load_cached_claude_usage_statistics(
-    provider: ProviderId,
-    history_days: u16,
-) -> Result<UsageStatistics> {
-    store::with_store(|store| store.load_usage_daily(provider, history_days))
-}
+pub use load_cached_usage_statistics as load_cached_claude_usage_statistics;
 
 /// Scans Claude Code's `projects/**/*.jsonl` logs incrementally. The cache is
 /// separate from Codex's and stores a byte offset per file, so reopening the
@@ -1263,10 +1262,7 @@ pub fn refresh_claude_usage_statistics(
     prune_claude_history(&mut cache, &known_paths, oldest);
     cache.version = CLAUDE_CACHE_VERSION;
     let rollup = claude_rollup(&cache);
-    store::with_store(|store| {
-        store.save_claude_cache(provider, &cache)?;
-        store.save_rollup(provider, &rollup, None)
-    })?;
+    store::with_store(|store| store.save_claude_scan(provider, &cache, Some(&rollup)))?;
     Ok(statistics_from_daily(&rollup.daily, history_days))
 }
 
@@ -1361,17 +1357,24 @@ fn claude_logs_unchanged(
     Ok(files.iter().all(|path| {
         offsets
             .get(path.to_string_lossy().as_ref())
-            .is_some_and(|(offset, identity)| claude_log_matches_scan(path, *offset, identity))
+            .is_some_and(|(offset, identity, modified)| {
+                claude_log_matches_scan(path, *offset, identity, *modified)
+            })
     }))
 }
 
-fn claude_log_matches_scan(path: &Path, offset: u64, identity: &Option<String>) -> bool {
+fn claude_log_matches_scan(
+    path: &Path,
+    offset: u64,
+    identity: &Option<String>,
+    modified: Option<u64>,
+) -> bool {
     const MAX_TAIL: u64 = 16 * 1024;
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
     if meta.len() == offset {
-        return session_file_identity(&meta) == *identity;
+        return session_file_identity(&meta) == *identity && modified_ns(&meta) == modified;
     }
     // The delta scanner consumes only LF-terminated records. Leave the offset
     // at the start of a short unfinished record until its writer finishes it.
@@ -1398,8 +1401,14 @@ fn claude_log_matches_scan(path: &Path, offset: u64, identity: &Option<String>) 
 /// after the log itself is deleted.
 fn claude_project_folder(path: &str) -> Option<&str> {
     let mut parts = path.split(['/', '\\']);
-    parts.find(|part| *part == "projects")?;
-    parts.next().filter(|part| !part.is_empty())
+    let mut folder = None;
+    while let Some(part) = parts.next_back() {
+        if part == "projects" && folder.is_some() {
+            return folder;
+        }
+        folder = Some(part).filter(|part| !part.is_empty());
+    }
+    None
 }
 
 /// Every derived row of a Claude cache, from its deduplicated responses. A
@@ -1491,7 +1500,11 @@ fn scan_claude_file_delta(path: &Path, cached: &mut CachedClaudeSessionFile) -> 
         fs::metadata(path).with_context(|| format!("read metadata for {}", path.display()))?;
     let file_size = metadata.len();
     let identity = session_file_identity(&metadata);
-    let replaced = identity.is_some() && cached.file_identity != identity;
+    let modified = modified_ns(&metadata);
+    let replaced = (identity.is_some() && cached.file_identity != identity)
+        || (file_size == cached.offset
+            && cached.modified_ns.is_some()
+            && cached.modified_ns != modified);
     if file_size < cached.offset || replaced {
         cached.offset = 0;
         cached.entries.clear();
@@ -1503,40 +1516,28 @@ fn scan_claude_file_delta(path: &Path, cached: &mut CachedClaudeSessionFile) -> 
         cached.file_identity = identity;
         cached.persisted = None;
     }
+    if cached.modified_ns.is_none() && cached.offset > 0 {
+        cached.persisted = None;
+    }
+    cached.modified_ns = modified;
     if file_size == cached.offset {
         backfill_claude_cwd(path, cached);
         return Ok(());
     }
 
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    reader
-        .seek(SeekFrom::Start(cached.offset))
-        .with_context(|| format!("seek {}", path.display()))?;
-    let mut offset = cached.offset;
-    let mut bytes = Vec::new();
-    loop {
-        bytes.clear();
-        let read = reader
-            .read_until(b'\n', &mut bytes)
-            .with_context(|| format!("read {}", path.display()))?;
-        if read == 0 || bytes.last() != Some(&b'\n') {
-            break;
-        }
-        offset = offset.saturating_add(read as u64);
+    cached.offset = read_complete_lines(path, cached.offset, |bytes, _| {
         if cached.cwd.as_deref().is_none_or(str::is_empty)
-            && let Some(cwd) = claude_cwd_from_line(&bytes)
+            && let Some(cwd) = claude_cwd_from_line(bytes)
         {
             cached.set_cwd(cwd);
         }
-        if !std::str::from_utf8(&bytes).is_ok_and(|line| line.contains("\"usage\"")) {
-            continue;
+        if !std::str::from_utf8(bytes).is_ok_and(|line| line.contains("\"usage\"")) {
+            return;
         }
-        if let Some(entry) = claude_usage_from_line(&bytes) {
+        if let Some(entry) = claude_usage_from_line(bytes) {
             cached.entries.push(entry);
         }
-    }
-    cached.offset = offset;
+    })?;
     backfill_claude_cwd(path, cached);
     Ok(())
 }
@@ -1737,7 +1738,6 @@ pub(crate) fn claude_projects_roots(config_folder: Option<&Path>) -> Vec<PathBuf
         );
         roots.push(base.home_dir().join(".claude").join("projects"));
     }
-    roots.dedup();
     roots
 }
 
@@ -1864,13 +1864,7 @@ mod tests {
         #[cfg(windows)]
         {
             if std::os::windows::fs::symlink_dir(target, link).is_err() {
-                let status = std::process::Command::new("cmd")
-                    .args(["/C", "mklink", "/J"])
-                    .arg(link)
-                    .arg(target)
-                    .status()
-                    .unwrap();
-                assert!(status.success(), "mklink /J failed");
+                create_windows_junction(link, target);
             }
         }
     }
@@ -1976,15 +1970,19 @@ mod tests {
 
         // Main shares active with active_peer and archived with archived_peer:
         // one snapshot loads exactly those 3 ids and skips unrelated.
-        let mut snapshots = Vec::new();
-        let filters = RolloutFilters::load_with_plans(main, &home_main, &homes, |ids| {
-            snapshots.push(ids.clone());
-            Ok(ids
-                .iter()
-                .map(|id| (*id, all_plans.get(id).cloned().flatten()))
-                .collect())
-        })
-        .unwrap();
+        let load = |provider, home: &Path| {
+            let mut snapshots = Vec::new();
+            let filters = RolloutFilters::load_with_plans(provider, home, &homes, |ids| {
+                snapshots.push(ids.clone());
+                Ok(ids
+                    .iter()
+                    .map(|id| (*id, all_plans.get(id).cloned().flatten()))
+                    .collect())
+            })
+            .unwrap();
+            (filters, snapshots)
+        };
+        let (filters, snapshots) = load(main, &home_main);
         assert_eq!(
             snapshots,
             vec![BTreeSet::from([main, active_peer, archived_peer])]
@@ -2000,42 +1998,20 @@ mod tests {
 
         // active_peer only shares sessions (archived_sessions is absent):
         // one snapshot loads only {main, active_peer}.
-        snapshots.clear();
-        let filters = RolloutFilters::load_with_plans(active_peer, &home_active, &homes, |ids| {
-            snapshots.push(ids.clone());
-            Ok(ids
-                .iter()
-                .map(|id| (*id, all_plans.get(id).cloned().flatten()))
-                .collect())
-        })
-        .unwrap();
+        let (filters, snapshots) = load(active_peer, &home_active);
         assert_eq!(snapshots, vec![BTreeSet::from([main, active_peer])]);
         assert_eq!(filters.active, RolloutFilter::Only("plus".to_owned()));
         assert_eq!(filters.archived, RolloutFilter::All);
 
         // archived_peer only shares archived_sessions (its sessions dir is unshared):
         // one snapshot loads only {main, archived_peer}.
-        snapshots.clear();
-        let filters =
-            RolloutFilters::load_with_plans(archived_peer, &home_archived, &homes, |ids| {
-                snapshots.push(ids.clone());
-                Ok(ids
-                    .iter()
-                    .map(|id| (*id, all_plans.get(id).cloned().flatten()))
-                    .collect())
-            })
-            .unwrap();
+        let (filters, snapshots) = load(archived_peer, &home_archived);
         assert_eq!(snapshots, vec![BTreeSet::from([main, archived_peer])]);
         assert_eq!(filters.active, RolloutFilter::All);
         assert_eq!(filters.archived, RolloutFilter::Only("team".to_owned()));
 
         // unrelated shares nothing: store is never touched.
-        snapshots.clear();
-        let filters = RolloutFilters::load_with_plans(unrelated, &home_unrelated, &homes, |ids| {
-            snapshots.push(ids.clone());
-            Ok(BTreeMap::new())
-        })
-        .unwrap();
+        let (filters, snapshots) = load(unrelated, &home_unrelated);
         assert!(snapshots.is_empty());
         assert_eq!(filters, RolloutFilters::default());
     }
@@ -2666,7 +2642,12 @@ mod tests {
         scan_claude_file_delta(&path, &mut cached).unwrap();
         let identity = cached.file_identity.clone();
         let offset = cached.offset;
-        assert!(claude_log_matches_scan(&path, offset, &identity));
+        assert!(claude_log_matches_scan(
+            &path,
+            offset,
+            &identity,
+            cached.modified_ns
+        ));
         let replacement = root.path().join("replacement");
         fs::write(
             &replacement,
@@ -2680,7 +2661,12 @@ mod tests {
         .unwrap();
         fs::rename(replacement, &path).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), offset);
-        assert!(!claude_log_matches_scan(&path, offset, &identity));
+        assert!(!claude_log_matches_scan(
+            &path,
+            offset,
+            &identity,
+            cached.modified_ns
+        ));
         scan_claude_file_delta(&path, &mut cached).unwrap();
         assert_eq!(cached.entries.len(), 1);
         assert_eq!(cached.entries[0].usage.input_tokens, 20);
@@ -2707,17 +2693,37 @@ mod tests {
             let offset = cached.offset;
             let identity = cached.file_identity.clone();
             file.write_all(&record.as_bytes()[..15]).unwrap();
-            assert!(claude_log_matches_scan(&path, offset, &identity));
+            assert!(claude_log_matches_scan(
+                &path,
+                offset,
+                &identity,
+                cached.modified_ns
+            ));
             file.write_all(&record.as_bytes()[15..]).unwrap();
-            assert!(claude_log_matches_scan(&path, offset, &identity));
+            assert!(claude_log_matches_scan(
+                &path,
+                offset,
+                &identity,
+                cached.modified_ns
+            ));
             file.write_all(b"\n").unwrap();
-            assert!(!claude_log_matches_scan(&path, offset, &identity));
+            assert!(!claude_log_matches_scan(
+                &path,
+                offset,
+                &identity,
+                cached.modified_ns
+            ));
             scan_claude_file_delta(&path, &mut cached).unwrap();
             scan_claude_file_delta(&path, &mut cached).unwrap();
             assert_eq!(cached.entries.len(), i + 1);
             assert_eq!(cached.cwd.as_deref(), Some("/first"));
             assert_eq!(cached.offset, offset + record.len() as u64 + 1);
-            assert!(claude_log_matches_scan(&path, cached.offset, &identity));
+            assert!(claude_log_matches_scan(
+                &path,
+                cached.offset,
+                &identity,
+                cached.modified_ns
+            ));
         }
     }
 
@@ -2727,17 +2733,18 @@ mod tests {
         let path = root.path().join("claude.jsonl");
         fs::write(&path, b"{}\npartial").unwrap();
         let identity = session_file_identity(&fs::metadata(&path).unwrap());
-        assert!(!claude_log_matches_scan(&path, 0, &identity));
+        assert!(!claude_log_matches_scan(&path, 0, &identity, None));
         assert!(!claude_log_matches_scan(
             &path,
             3,
-            &Some("different".into())
+            &Some("different".into()),
+            None
         ));
-        assert!(!claude_log_matches_scan(&path, 100, &identity));
+        assert!(!claude_log_matches_scan(&path, 100, &identity, None));
         fs::write(&path, vec![b'a'; 64 * 1024 + 1]).unwrap();
-        assert!(!claude_log_matches_scan(&path, 0, &identity));
+        assert!(!claude_log_matches_scan(&path, 0, &identity, None));
         fs::remove_file(&path).unwrap();
-        assert!(!claude_log_matches_scan(&path, 0, &identity));
+        assert!(!claude_log_matches_scan(&path, 0, &identity, None));
     }
 
     #[test]
@@ -3263,87 +3270,49 @@ mod tests {
             .unwrap()
             .and_utc();
 
-        // oldest == NaiveDate::MIN: pred_opt() is None, must not underflow.
-        let mut cache = ClaudeUsageCache {
-            version: CLAUDE_CACHE_VERSION,
-            files: BTreeMap::from([(
-                "edge.jsonl".into(),
-                claude_file(vec![
-                    claude_entry_at(min_plus_one, "min+1"),
-                    claude_entry_at(normal_ts, "normal"),
-                ]),
-            )]),
-        };
-        prune_claude_history_in(
-            &mut cache,
-            &known,
-            NaiveDate::MIN,
-            &chrono::FixedOffset::west_opt(5 * 3600).unwrap(),
-        );
-        assert_eq!(cache.files["edge.jsonl"].entries.len(), 2);
-
-        // oldest == NaiveDate::MIN + 1: works cleanly.
-        let mut cache = ClaudeUsageCache {
-            version: CLAUDE_CACHE_VERSION,
-            files: BTreeMap::from([(
-                "edge.jsonl".into(),
-                claude_file(vec![
-                    claude_entry_at(min_plus_one, "min+1"),
-                    claude_entry_at(normal_ts, "normal"),
-                ]),
-            )]),
-        };
-        prune_claude_history_in(
-            &mut cache,
-            &known,
-            NaiveDate::MIN.succ_opt().unwrap(),
-            &chrono::FixedOffset::west_opt(5 * 3600).unwrap(),
-        );
-        assert_eq!(cache.files["edge.jsonl"].entries.len(), 2);
-
-        // oldest == NaiveDate::MAX: succ_opt() is None, must not overflow;
-        // NaiveDate::MAX - 1 at 23:00Z rolls into NaiveDate::MAX in UTC+3 and is kept.
-        let mut cache = ClaudeUsageCache {
-            version: CLAUDE_CACHE_VERSION,
-            files: BTreeMap::from([(
-                "edge.jsonl".into(),
-                claude_file(vec![
-                    claude_entry_at(normal_ts, "normal"),
-                    claude_entry_at(max_minus_one_late, "max-1-late"),
-                ]),
-            )]),
-        };
-        prune_claude_history_in(
-            &mut cache,
-            &known,
-            NaiveDate::MAX,
-            &chrono::FixedOffset::east_opt(3 * 3600).unwrap(),
-        );
-        assert_eq!(cache.files["edge.jsonl"].entries.len(), 1);
-        assert_eq!(
-            cache.files["edge.jsonl"].entries[0].message_id.as_deref(),
-            Some("max-1-late")
-        );
-
-        // oldest == NaiveDate::MAX - 1: works cleanly.
-        let mut cache = ClaudeUsageCache {
-            version: CLAUDE_CACHE_VERSION,
-            files: BTreeMap::from([(
-                "edge.jsonl".into(),
-                claude_file(vec![
-                    claude_entry_at(normal_ts, "normal"),
-                    claude_entry_at(max_minus_one_late, "max-1-late"),
-                ]),
-            )]),
-        };
-        prune_claude_history_in(
-            &mut cache,
-            &known,
-            NaiveDate::MAX.pred_opt().unwrap(),
-            &chrono::FixedOffset::east_opt(3 * 3600).unwrap(),
-        );
-        assert_eq!(cache.files["edge.jsonl"].entries.len(), 1);
-
+        for oldest in [NaiveDate::MIN, NaiveDate::MIN.succ_opt().unwrap()] {
+            let mut cache = ClaudeUsageCache {
+                version: CLAUDE_CACHE_VERSION,
+                files: BTreeMap::from([(
+                    "edge.jsonl".into(),
+                    claude_file(vec![
+                        claude_entry_at(min_plus_one, "min+1"),
+                        claude_entry_at(normal_ts, "normal"),
+                    ]),
+                )]),
+            };
+            prune_claude_history_in(
+                &mut cache,
+                &known,
+                oldest,
+                &chrono::FixedOffset::west_opt(5 * 3600).unwrap(),
+            );
+            assert_eq!(cache.files["edge.jsonl"].entries.len(), 2);
+        }
+        // MAX - 1 at 23:00Z rolls into MAX in UTC+3.
+        for oldest in [NaiveDate::MAX, NaiveDate::MAX.pred_opt().unwrap()] {
+            let mut cache = ClaudeUsageCache {
+                version: CLAUDE_CACHE_VERSION,
+                files: BTreeMap::from([(
+                    "edge.jsonl".into(),
+                    claude_file(vec![
+                        claude_entry_at(normal_ts, "normal"),
+                        claude_entry_at(max_minus_one_late, "max-1-late"),
+                    ]),
+                )]),
+            };
+            prune_claude_history_in(
+                &mut cache,
+                &known,
+                oldest,
+                &chrono::FixedOffset::east_opt(3 * 3600).unwrap(),
+            );
+            assert_eq!(cache.files["edge.jsonl"].entries.len(), 1);
+            assert_eq!(
+                cache.files["edge.jsonl"].entries[0].message_id.as_deref(),
+                Some("max-1-late")
+            );
+        }
         // Extreme UTC timestamps against a normal oldest date do not overflow Local.
         let oldest = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
         let mut cache = ClaudeUsageCache {
@@ -3691,38 +3660,25 @@ mod tests {
             let mut base_times = Vec::with_capacity(runs);
             let mut opt_times = Vec::with_capacity(runs);
             for iter in 0..runs {
-                if iter % 2 == 0 {
-                    let mut a = template.clone();
+                for baseline in [iter % 2 == 0, iter % 2 != 0] {
+                    let mut cache = template.clone();
                     let started = Instant::now();
-                    prune_claude_history_baseline(
-                        black_box(&mut a),
-                        black_box(&known),
-                        black_box(oldest),
-                    );
-                    base_times.push(started.elapsed());
-                    black_box(a);
-
-                    let mut b = template.clone();
-                    let started = Instant::now();
-                    prune_claude_history(black_box(&mut b), black_box(&known), black_box(oldest));
-                    opt_times.push(started.elapsed());
-                    black_box(b);
-                } else {
-                    let mut b = template.clone();
-                    let started = Instant::now();
-                    prune_claude_history(black_box(&mut b), black_box(&known), black_box(oldest));
-                    opt_times.push(started.elapsed());
-                    black_box(b);
-
-                    let mut a = template.clone();
-                    let started = Instant::now();
-                    prune_claude_history_baseline(
-                        black_box(&mut a),
-                        black_box(&known),
-                        black_box(oldest),
-                    );
-                    base_times.push(started.elapsed());
-                    black_box(a);
+                    if baseline {
+                        prune_claude_history_baseline(
+                            black_box(&mut cache),
+                            black_box(&known),
+                            black_box(oldest),
+                        );
+                        base_times.push(started.elapsed());
+                    } else {
+                        prune_claude_history(
+                            black_box(&mut cache),
+                            black_box(&known),
+                            black_box(oldest),
+                        );
+                        opt_times.push(started.elapsed());
+                    }
+                    black_box(cache);
                 }
             }
 
@@ -3805,7 +3761,6 @@ mod tests {
         scan_file_delta(&path, "source", &mut cached).unwrap();
         assert_eq!(cached.current_model.as_deref(), Some("gpt-5.4"));
         assert_eq!(cached.cwd.as_deref(), Some("/old-project"));
-        cached.fast_service_tier = true;
         fs::write(&path, "{}\n").unwrap();
         assert!(
             scan_file_delta(&path, "source", &mut cached)
@@ -3813,7 +3768,6 @@ mod tests {
                 .rebuilt
         );
         assert_eq!(cached.current_model, None);
-        assert!(!cached.fast_service_tier);
         assert_eq!(cached.cwd.as_deref(), Some(""));
         assert!(cached.session_id.is_empty());
     }
@@ -3839,6 +3793,40 @@ mod tests {
         assert_ne!(cached.file_identity, previous_identity);
         assert_eq!(cached.daily[0].usage.input_tokens, 20);
         assert_eq!(cached.daily[0].usage.requests, 1);
+    }
+
+    #[test]
+    fn same_size_edits_invalidate_both_scanners() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let line = r#"{"type":"assistant","timestamp":"2026-07-14T10:00:00Z","message":{"id":"m1","model":"claude-test","usage":{"input_tokens":10,"output_tokens":2}}}"#;
+        fs::write(&path, format!("{line}\n")).unwrap();
+        let mut codex = CachedSessionFile::default();
+        let mut claude = CachedClaudeSessionFile::default();
+        scan_file_delta(&path, "source", &mut codex).unwrap();
+        scan_claude_file_delta(&path, &mut claude).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, format!("{}\n", line.replace(":10,", ":20,"))).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified + std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(!claude_log_matches_scan(
+            &path,
+            claude.offset,
+            &claude.file_identity,
+            claude.modified_ns
+        ));
+        assert!(
+            scan_file_delta(&path, "source", &mut codex)
+                .unwrap()
+                .rebuilt
+        );
+        scan_claude_file_delta(&path, &mut claude).unwrap();
+        assert_eq!(claude.entries.len(), 1);
+        assert_eq!(claude.entries[0].usage.input_tokens, 20);
     }
 
     fn token_count(input: u64, output: u64, timestamp: &str) -> String {
@@ -4021,6 +4009,10 @@ mod tests {
 
     #[test]
     fn claude_projects_dedupe_and_fall_back_to_the_project_folder() {
+        assert_eq!(
+            claude_project_folder("D:/projects/acct/projects/-repo/subagents/a.jsonl"),
+            Some("-repo")
+        );
         let entry = |id: &str, tokens: u64| CachedClaudeUsageEntry {
             timestamp: "2026-07-14T10:00:00Z".parse().unwrap(),
             message_id: Some(id.into()),
@@ -4130,15 +4122,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn claude_dedup_preserves_none_ids_paths_ordering_and_sidechain_transitions() {
-        let ts: DateTime<Utc> = "2026-07-14T10:00:00Z".parse().unwrap();
-        let make = |msg: Option<&str>,
-                    req: Option<&str>,
-                    is_sidechain: bool,
-                    tokens: u64,
-                    has_speed: bool| CachedClaudeUsageEntry {
-            timestamp: ts,
+    fn dedup_entry(
+        msg: Option<&str>,
+        req: Option<&str>,
+        is_sidechain: bool,
+        tokens: u64,
+        has_speed: bool,
+    ) -> CachedClaudeUsageEntry {
+        CachedClaudeUsageEntry {
+            timestamp: "2026-07-14T10:00:00Z".parse().unwrap(),
             message_id: msg.map(str::to_owned),
             request_id: req.map(str::to_owned),
             is_sidechain,
@@ -4149,8 +4141,11 @@ mod tests {
                 ..Default::default()
             },
             model: Some("claude-sonnet-4-20250514".into()),
-        };
+        }
+    }
 
+    #[test]
+    fn claude_dedup_preserves_none_ids_paths_ordering_and_sidechain_transitions() {
         let cache = ClaudeUsageCache {
             version: CLAUDE_CACHE_VERSION,
             files: BTreeMap::from([
@@ -4158,39 +4153,39 @@ mod tests {
                     "a.jsonl".into(),
                     claude_file(vec![
                         // None message_id entries are always preserved in order.
-                        make(None, None, false, 1, false),
-                        make(None, Some("r1"), true, 2, false),
+                        dedup_entry(None, None, false, 1, false),
+                        dedup_entry(None, Some("r1"), true, 2, false),
                         // m1 starts as sidechain (r1, 10), replaced by richer sidechain (r2, 20),
                         // then replaced by original (r3, 5) from b.jsonl, then old r1 returns as original.
-                        make(Some("m1"), Some("r1"), true, 10, false),
-                        make(Some("m1"), Some("r2"), true, 20, false),
+                        dedup_entry(Some("m1"), Some("r1"), true, 10, false),
+                        dedup_entry(Some("m1"), Some("r2"), true, 20, false),
                         // m2 starts as sidechain (None, 10); an original with the exact same
                         // request_id (None) must NOT replace it.
-                        make(Some("m2"), None, true, 10, false),
+                        dedup_entry(Some("m2"), None, true, 10, false),
                         // m3 tests equal-token has_speed tiebreak on sidechains.
-                        make(Some("m3"), Some("s1"), true, 50, false),
+                        dedup_entry(Some("m3"), Some("s1"), true, 50, false),
                     ]),
                 ),
                 (
                     "b.jsonl".into(),
                     claude_file(vec![
-                        make(Some("m1"), Some("r3"), false, 5, false),
+                        dedup_entry(Some("m1"), Some("r3"), false, 5, false),
                         // Later sidechain with huge tokens cannot beat an original.
-                        make(Some("m1"), Some("r4"), true, 999, true),
+                        dedup_entry(Some("m1"), Some("r4"), true, 999, true),
                         // Old replaced sidechain request_id reappearing as an original is kept.
-                        make(Some("m1"), Some("r1"), false, 7, false),
+                        dedup_entry(Some("m1"), Some("r1"), false, 7, false),
                         // Exact repeat of an extra original is dropped.
-                        make(Some("m1"), Some("r1"), false, 777, true),
+                        dedup_entry(Some("m1"), Some("r1"), false, 777, true),
                         // Extra original with None request_id is kept once, second is dropped.
-                        make(Some("m1"), None, false, 8, false),
-                        make(Some("m1"), None, false, 888, false),
+                        dedup_entry(Some("m1"), None, false, 8, false),
+                        dedup_entry(Some("m1"), None, false, 888, false),
                         // Exact repeat of m2's first slot keeps the sidechain.
-                        make(Some("m2"), None, false, 999, true),
+                        dedup_entry(Some("m2"), None, false, 999, true),
                         // m3 sidechain tiebreak: has_speed true replaces false; false does not replace true.
-                        make(Some("m3"), Some("s2"), true, 50, true),
-                        make(Some("m3"), Some("s3"), true, 50, false),
+                        dedup_entry(Some("m3"), Some("s2"), true, 50, true),
+                        dedup_entry(Some("m3"), Some("s3"), true, 50, false),
                         // Another None message_id at the end.
-                        make(None, None, false, 3, false),
+                        dedup_entry(None, None, false, 3, false),
                     ]),
                 ),
             ]),
@@ -4231,37 +4226,18 @@ mod tests {
 
     #[test]
     fn claude_dedup_matches_reference_exhaustively_and_across_random_caches() {
-        let ts: DateTime<Utc> = "2026-07-14T10:00:00Z".parse().unwrap();
-        let make = |msg: Option<&str>,
-                    req: Option<&str>,
-                    is_sidechain: bool,
-                    tokens: u64,
-                    has_speed: bool| CachedClaudeUsageEntry {
-            timestamp: ts,
-            message_id: msg.map(str::to_owned),
-            request_id: req.map(str::to_owned),
-            is_sidechain,
-            has_speed,
-            usage: TokenUsage {
-                input_tokens: tokens,
-                requests: 1,
-                ..Default::default()
-            },
-            model: Some("claude-sonnet-4-20250514".into()),
-        };
-
         // Exhaustive check over all length-1..=4 sequences of representative
         // shapes sharing one message_id (plus None).
         let alphabet = [
-            make(None, Some("r1"), false, 10, false),
-            make(Some("m"), None, false, 10, false),
-            make(Some("m"), None, true, 10, false),
-            make(Some("m"), Some("r1"), false, 10, false),
-            make(Some("m"), Some("r1"), true, 10, false),
-            make(Some("m"), Some("r1"), true, 20, false),
-            make(Some("m"), Some("r2"), false, 10, false),
-            make(Some("m"), Some("r2"), true, 10, true),
-            make(Some("m"), Some("r2"), true, 20, false),
+            dedup_entry(None, Some("r1"), false, 10, false),
+            dedup_entry(Some("m"), None, false, 10, false),
+            dedup_entry(Some("m"), None, true, 10, false),
+            dedup_entry(Some("m"), Some("r1"), false, 10, false),
+            dedup_entry(Some("m"), Some("r1"), true, 10, false),
+            dedup_entry(Some("m"), Some("r1"), true, 20, false),
+            dedup_entry(Some("m"), Some("r2"), false, 10, false),
+            dedup_entry(Some("m"), Some("r2"), true, 10, true),
+            dedup_entry(Some("m"), Some("r2"), true, 20, false),
         ];
         let base = alphabet.len();
         for len in 1..=4 {
@@ -4298,7 +4274,7 @@ mod tests {
                 let count = next() % 24;
                 let mut entries = Vec::with_capacity(count);
                 for _ in 0..count {
-                    entries.push(make(
+                    entries.push(dedup_entry(
                         msgs[next() % msgs.len()],
                         reqs[next() % reqs.len()],
                         (next() & 1) == 1,

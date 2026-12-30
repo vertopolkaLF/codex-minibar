@@ -481,44 +481,47 @@ pub(crate) fn provider_cards<'a>(
         .flatten();
     let mut fable_merged = false;
     let limits_start = cards.len();
-    for section in popup_sections(kind, limits, false)
+    use crate::providers::registry::{LimitSectionKind, limit_section_brick_id};
+    let monthly =
+        crate::providers::registry::descriptor(kind).monthly_only || limits.is_free_plan();
+    let sections = [
+        (!monthly && !limits.five_hour_disabled()).then_some(LimitSectionKind::FiveHour),
+        (!limits.secondary.is_empty()).then_some(if monthly {
+            LimitSectionKind::Monthly
+        } else {
+            LimitSectionKind::Weekly
+        }),
+    ];
+    for section in sections
         .into_iter()
+        .flatten()
         .filter(|_| !key_rows_only && !key_lanes)
     {
-        if !matches!(
-            section,
-            PopupSection::Monthly | PopupSection::FiveHour | PopupSection::Weekly
-        ) {
-            continue;
-        }
-        let Some(brick_id) = section_brick_id(kind, section) else {
+        let Some(brick_id) = limit_section_brick_id(kind, section).filter(|id| visible(id)) else {
             continue;
         };
-        if !visible(&brick_id) {
-            continue;
-        }
-        let (title, window, usage_amount, disabled) = match section {
-            PopupSection::Monthly => (
+        let (metric, title, window, usage_amount) = match section {
+            LimitSectionKind::Monthly => (
+                "monthly",
                 monthly_label,
                 &limits.secondary,
                 limits.secondary_usage_amount.as_ref(),
-                false,
             ),
-            PopupSection::FiveHour => (
+            LimitSectionKind::FiveHour => (
+                "five-hour",
                 primary_label,
                 &limits.primary,
                 limits.primary_usage_amount.as_ref(),
-                limits.five_hour_disabled(),
             ),
-            _ => (
+            LimitSectionKind::Weekly => (
+                "weekly",
                 secondary_label,
                 &limits.secondary,
                 limits.secondary_usage_amount.as_ref(),
-                false,
             ),
         };
         let overlay = fable
-            .filter(|_| section == PopupSection::Weekly)
+            .filter(|_| section == LimitSectionKind::Weekly)
             .map(|limit| LimitOverlay {
                 title: crate::providers::registry::additional_label(limit),
                 window: &limit.window,
@@ -526,12 +529,12 @@ pub(crate) fn provider_cards<'a>(
             });
         fable_merged |= overlay.is_some();
         cards.push(Card::Limit {
-            key: card_key(provider, section.key()),
+            key: card_key(provider, metric),
             brick_id,
             title: title.to_uppercase(),
             window,
             usage_amount,
-            disabled,
+            disabled: false,
             overlay,
         });
     }
@@ -706,10 +709,9 @@ fn key_matches_source(
 ) -> bool {
     use crate::providers::registry::MetricSource;
     match source {
-        MetricSource::Primary => key == card_key(provider, PopupSection::FiveHour.key()),
+        MetricSource::Primary => key == card_key(provider, "five-hour"),
         MetricSource::Secondary => {
-            key == card_key(provider, PopupSection::Weekly.key())
-                || key == card_key(provider, PopupSection::Monthly.key())
+            key == card_key(provider, "weekly") || key == card_key(provider, "monthly")
         }
         MetricSource::Additional(id) => key == card_key(provider, &format!("additional-{id}")),
     }
@@ -755,35 +757,14 @@ fn group_provider_limits<'a>(
     ];
     let mut grouped: Vec<[Option<Card<'a>>; 2]> = vec![Default::default(); groups.len()];
     let mut rest = Vec::new();
-    for card in cards.drain(start..) {
-        let slot = match &card {
-            Card::Limit { key, .. } => slot_of(key),
-            _ => None,
-        };
-        match (card, slot) {
-            (
-                Card::Limit {
-                    key,
-                    brick_id,
-                    window,
-                    usage_amount,
-                    disabled,
-                    overlay,
-                    ..
-                },
-                Some((family_index, cadence)),
-            ) => {
-                grouped[family_index][cadence] = Some(Card::Limit {
-                    key,
-                    brick_id,
-                    title: titles[cadence].clone(),
-                    window,
-                    usage_amount,
-                    disabled,
-                    overlay,
-                });
-            }
-            (other, _) => rest.push(other),
+    for mut card in cards.drain(start..) {
+        if let Card::Limit { key, title, .. } = &mut card
+            && let Some((family, cadence)) = slot_of(key)
+        {
+            title.clone_from(&titles[cadence]);
+            grouped[family][cadence] = Some(card);
+        } else {
+            rest.push(card);
         }
     }
     for (descriptor, group) in groups.iter().zip(grouped) {
@@ -1271,14 +1252,33 @@ pub(crate) fn provider_tabs(ui: &UiState) -> Vec<PopupView> {
 }
 
 /// Provider tabs are shown only when there is more than one to choose from.
-pub(crate) fn show_provider_tabs_for_settings(settings: &Settings) -> bool {
+pub(crate) fn show_provider_tabs(settings: &Settings) -> bool {
     let tabs = provider_tab_views(&settings.instances, settings.popup_tab_mode);
     tabs.len() > 1 || matches!(tabs.first(), Some(PopupView::Accounts(_)))
 }
 
-/// Provider tabs are shown only when there is more than one to choose from.
-pub(crate) fn show_provider_tabs(ui: &UiState) -> bool {
-    show_provider_tabs_for_settings(&ui.settings)
+// Named groups have no driver-wide preference. A missing selection on
+// the shared switcher means its combined overview, including on restart.
+pub(super) fn shared_switcher(settings: &Settings, anchor: ProviderId) -> bool {
+    settings.popup_tab_mode == PopupTabMode::GroupedSwitcher
+        && settings
+            .instance(anchor)
+            .is_some_and(|instance| !instance.is_standalone() && instance.group_name().is_none())
+}
+
+pub(super) fn saved_account_selection(
+    settings: &Settings,
+    anchor: ProviderId,
+    members: &[ProviderId],
+) -> Option<ProviderId> {
+    if !shared_switcher(settings, anchor) {
+        return None;
+    }
+    let selected = settings.grouped_tab_selection.get(anchor.kind().id())?;
+    members
+        .iter()
+        .copied()
+        .find(|member| member.id() == selected)
 }
 
 /// The instance a grouped switcher shows: the persisted choice while it is
@@ -1380,7 +1380,7 @@ pub(crate) fn in_multi_account_group(
 
 /// Every Home block in its saved position, including hidden ones so they
 /// keep their slot. New instances join after their driver's last block.
-pub(crate) fn home_widget_order_for_settings(settings: &Settings) -> Vec<HomeWidgetId> {
+pub(crate) fn home_widget_order(settings: &Settings) -> Vec<HomeWidgetId> {
     let mut available = vec![HomeWidgetId::total_spend()];
     for instance in &settings.instances {
         if instance.enabled && in_multi_account_group(&settings.instances, instance) {
@@ -1413,15 +1413,9 @@ pub(crate) fn home_widget_order_for_settings(settings: &Settings) -> Vec<HomeWid
     order
 }
 
-/// Every Home block in its saved position, including hidden ones so they
-/// keep their slot. New instances join after their driver's last block.
-pub(crate) fn home_widget_order(ui: &UiState) -> Vec<HomeWidgetId> {
-    home_widget_order_for_settings(&ui.settings)
-}
-
 /// The anchor instance of a Home group overview block, when the group has 2+
 /// enabled accounts and its combined overview is enabled on Home.
-pub(crate) fn home_widget_group_anchor_for_settings(
+pub(crate) fn home_widget_group_anchor(
     settings: &Settings,
     widget: &HomeWidgetId,
 ) -> Option<ProviderId> {
@@ -1449,14 +1443,8 @@ pub(crate) fn home_widget_group_anchor_for_settings(
     Some(first.provider_id())
 }
 
-/// The anchor instance of a Home group overview block, when the group has 2+
-/// enabled accounts and its combined overview is enabled on Home.
-pub(crate) fn home_widget_group_anchor(ui: &UiState, widget: &HomeWidgetId) -> Option<ProviderId> {
-    home_widget_group_anchor_for_settings(&ui.settings, widget)
-}
-
 /// The instance behind an individual Home block, when it is shown on Home.
-pub(crate) fn home_widget_provider_for_settings(
+pub(crate) fn home_widget_provider(
     settings: &Settings,
     widget: &HomeWidgetId,
 ) -> Option<ProviderId> {
@@ -1477,49 +1465,30 @@ pub(crate) fn home_widget_provider_for_settings(
     .then(|| instance.provider_id())
 }
 
-/// The instance behind an individual Home block, when it is shown on Home.
-pub(crate) fn home_widget_provider(ui: &UiState, widget: &HomeWidgetId) -> Option<ProviderId> {
-    home_widget_provider_for_settings(&ui.settings, widget)
-}
-
-pub(crate) fn visible_home_widgets_for_settings(
-    settings: &Settings,
-    show_spend: bool,
-) -> Vec<HomeWidgetId> {
-    home_widget_order_for_settings(settings)
+pub(crate) fn visible_home_widgets(settings: &Settings, show_spend: bool) -> Vec<HomeWidgetId> {
+    home_widget_order(settings)
         .into_iter()
         .filter(|widget| {
             if widget.is_total_spend() {
                 show_spend
             } else if widget.parse_group().is_some() {
-                home_widget_group_anchor_for_settings(settings, widget).is_some()
+                home_widget_group_anchor(settings, widget).is_some()
             } else {
-                home_widget_provider_for_settings(settings, widget).is_some()
+                home_widget_provider(settings, widget).is_some()
             }
         })
         .collect()
 }
 
-pub(crate) fn visible_home_widgets(ui: &UiState, show_spend: bool) -> Vec<HomeWidgetId> {
-    visible_home_widgets_for_settings(&ui.settings, show_spend)
-}
-
-pub(crate) fn home_widget_right_column_for_settings(
-    settings: &Settings,
-    show_spend: bool,
-) -> Vec<HomeWidgetId> {
+pub(crate) fn home_widget_right_column(settings: &Settings, show_spend: bool) -> Vec<HomeWidgetId> {
     if let Some(right) = &settings.popup_home_right_column {
         return right.clone();
     }
-    visible_home_widgets_for_settings(settings, show_spend)
+    visible_home_widgets(settings, show_spend)
         .into_iter()
         .skip(1)
         .step_by(2)
         .collect()
-}
-
-pub(crate) fn home_widget_right_column(ui: &UiState, show_spend: bool) -> Vec<HomeWidgetId> {
-    home_widget_right_column_for_settings(&ui.settings, show_spend)
 }
 
 pub(crate) fn home_widget_drop_layout(
@@ -1532,14 +1501,14 @@ pub(crate) fn home_widget_drop_layout(
     if column.is_some_and(|column| column > 1) {
         return None;
     }
-    let visible = visible_home_widgets(ui, show_spend);
+    let visible = visible_home_widgets(&ui.settings, show_spend);
     let from = visible.iter().position(|w| w == active)?;
     let to = visible.iter().position(|w| w == over)?;
     let mut moved = visible.clone();
     let item = moved.remove(from);
     moved.insert(to, item);
     let mut sequence = moved.into_iter();
-    let order = home_widget_order(ui)
+    let order = home_widget_order(&ui.settings)
         .into_iter()
         .map(|w| {
             if visible.contains(&w) {
@@ -1549,7 +1518,7 @@ pub(crate) fn home_widget_drop_layout(
             }
         })
         .collect::<Vec<_>>();
-    let mut right = home_widget_right_column(ui, show_spend);
+    let mut right = home_widget_right_column(&ui.settings, show_spend);
     let old_right = right.clone();
     if let Some(column) = column
         && right.contains(active) != (column == 1)
@@ -1559,7 +1528,7 @@ pub(crate) fn home_widget_drop_layout(
             right.push(active.clone());
         }
     }
-    (order != home_widget_order(ui) || right != old_right).then_some((order, right))
+    (order != home_widget_order(&ui.settings) || right != old_right).then_some((order, right))
 }
 
 /// What an account's bar says about its login.

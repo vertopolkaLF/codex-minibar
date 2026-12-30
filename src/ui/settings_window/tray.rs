@@ -13,7 +13,6 @@ use super::window::SettingsWindow;
 use crate::settings::{
     Choice, ProviderId, TimeFormat, TrayIndicator, TrayPresentation, TrayWidget, TrayWidgetKind,
 };
-use crate::ui::gui::color::rgb8;
 use crate::ui::gui::kit::{self, Button, Kit, Row};
 
 fn presentation_label(presentation: TrayPresentation) -> &'static str {
@@ -96,10 +95,11 @@ fn encode_png(pixels: &[u8]) -> Option<Vec<u8>> {
 impl SettingsWindow {
     /// The widget rendered exactly as the tray draws it, with sample quotas.
     fn tray_preview(&mut self, widget: &TrayWidget, size: f32) -> AnyElement {
+        let light = crate::platform::win32::shell_uses_light_theme();
         let key = PreviewKey {
             widget: widget.clone(),
             accent: crate::ui::theme::current_accent_rgb(),
-            light: crate::platform::win32::shell_uses_light_theme(),
+            light,
             time_format: TimeFormat::current(),
             minute: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -122,11 +122,7 @@ impl SettingsWindow {
             }
         };
         // The tray paints over the taskbar; give the preview the same plate.
-        let plate = if crate::platform::win32::shell_uses_light_theme() {
-            rgb8((0xEE, 0xEE, 0xEE))
-        } else {
-            rgb8((0x1C, 0x1C, 0x1C))
-        };
+        let plate = super::taskbar::taskbar_plate(light);
         div()
             .size(px(size + 12.0))
             .flex_none()
@@ -286,9 +282,6 @@ impl SettingsWindow {
                     let mut variant = widget.clone();
                     variant.id = format!("{}::style-{choice}", widget.id);
                     variant.presentation = TrayPresentation::from_index(choice);
-                    if variant.presentation.is_reset_clock() {
-                        variant.indicators.truncate(1);
-                    }
                     variant.normalize();
                     self.tray_preview(&variant, 24.0)
                 };
@@ -327,11 +320,8 @@ impl SettingsWindow {
                 return;
             };
             widget.presentation = TrayPresentation::from_index(choice);
-            if widget.presentation.is_reset_clock() {
-                widget.indicators.truncate(1);
-                if widget.indicators.is_empty() {
-                    widget.indicators.push(default_indicator(fallback));
-                }
+            if widget.presentation.is_reset_clock() && widget.indicators.is_empty() {
+                widget.indicators.push(default_indicator(fallback));
             }
         });
     }

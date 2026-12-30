@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 #[cfg(windows)]
 pub(crate) mod login_child;
@@ -247,7 +247,7 @@ pub(crate) fn search_launchers(
     let mut seen = HashSet::new();
     ordered
         .into_iter()
-        .filter(|path| path.is_absolute() && path.is_file() && is_executable(path))
+        .filter(|path| path.is_absolute() && is_executable(path))
         .filter(|path| seen.insert(path_identity(path)))
         .collect()
 }
@@ -261,8 +261,7 @@ fn is_executable(path: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let _ = path;
-        true
+        path.is_file()
     }
 }
 
@@ -384,6 +383,198 @@ impl LoginControl {
         );
         Ok(())
     }
+}
+
+/// Remove only old login directories directly under this provider's root.
+pub(crate) fn cleanup_login_root(root: &Path, provider: &str) -> Result<()> {
+    let metadata = match std::fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("read {provider} sign-in directory"));
+        }
+    };
+    ensure!(
+        metadata.is_dir() && !is_link(&metadata),
+        "{provider} sign-in directory must not be a link."
+    );
+    let root = root.canonicalize()?;
+    for entry in std::fs::read_dir(&root)? {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with("login-") {
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        if !metadata.is_dir() || is_link(&metadata) {
+            continue;
+        }
+        let path = entry.path().canonicalize()?;
+        ensure!(
+            path.parent() == Some(root.as_path()),
+            "{provider} sign-in directory escaped its root."
+        );
+        std::fs::remove_dir_all(path)?;
+    }
+    let _ = std::fs::remove_dir(&root);
+    Ok(())
+}
+
+/// Wait for the isolated browser sign-in and reserve the right to save it.
+pub(crate) fn wait_for_login(
+    command: Command,
+    control: &LoginControl,
+    provider: &str,
+    process_name: &str,
+    timeout_hint: &str,
+    retry_hint: &str,
+) -> Result<()> {
+    #[cfg(windows)]
+    let mut child = crate::providers::support::login_child::LoginChild::spawn(&command)?;
+    #[cfg(not(windows))]
+    let mut child = crate::platform::linux::login_child::LoginChild::spawn_login(command)?;
+    let started = Instant::now();
+    loop {
+        if control.cancelled() || started.elapsed() >= Duration::from_secs(300) {
+            let _ = child.kill();
+            let _ = child.wait();
+            ensure!(!control.cancelled(), "{provider} sign-in cancelled.");
+            bail!(
+                "{provider} sign-in timed out. Finish the browser login within five minutes{timeout_hint}"
+            );
+        }
+        let status = match child.try_wait() {
+            Ok(status) => status,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("Could not wait for {process_name} sign-in.");
+            }
+        };
+        if let Some(status) = status {
+            ensure!(
+                status.success(),
+                "{provider} sign-in did not finish (exit {}). {retry_hint}",
+                status.code().unwrap_or(-1)
+            );
+            return control.begin_save();
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
+pub(super) fn retention_cutoff(now: chrono::DateTime<chrono::Utc>) -> std::time::SystemTime {
+    std::time::SystemTime::from(now)
+        .checked_sub(Duration::from_secs(
+            u64::from(crate::platform::local_time::RETENTION_DAYS) * 24 * 60 * 60,
+        ))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+}
+
+/// A missing credential and a present but empty blob have different meanings.
+#[cfg(windows)]
+pub(super) fn generic_credential(target: &str) -> io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::ERROR_NOT_FOUND,
+        Security::Credentials::{CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW},
+    };
+
+    struct Credential(*mut CREDENTIALW);
+
+    impl Drop for Credential {
+        fn drop(&mut self) {
+            // SAFETY: CredReadW allocated this buffer for CredFree.
+            unsafe { CredFree(self.0.cast()) };
+        }
+    }
+
+    let target: Vec<u16> = std::ffi::OsStr::new(target)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: target is NUL-terminated and raw points to writable storage.
+    if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) } == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    let credential = Credential(raw);
+    // SAFETY: the structure and blob returned by CredReadW live until CredFree.
+    let credential = unsafe { &*credential.0 };
+    if credential.CredentialBlob.is_null() || credential.CredentialBlobSize == 0 {
+        return Ok(Some(zeroize::Zeroizing::new(Vec::new())));
+    }
+    // SAFETY: the blob is non-null and CredReadW returned this byte length.
+    let blob = unsafe {
+        std::slice::from_raw_parts(
+            credential.CredentialBlob,
+            credential.CredentialBlobSize as usize,
+        )
+    };
+    Ok(Some(zeroize::Zeroizing::new(blob.to_vec())))
+}
+
+#[cfg(test)]
+type RecordedRequests = Vec<(String, serde_json::Value)>;
+#[cfg(test)]
+pub(crate) fn mock_api(
+    responses: Vec<(u16, serde_json::Value)>,
+) -> (String, std::thread::JoinHandle<RecordedRequests>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let peer = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (status, response) in responses {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "quota request timed out"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept quota request: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(|length| length.parse::<usize>().unwrap())
+                })
+                .unwrap();
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            requests.push((headers, serde_json::from_slice(&body).unwrap()));
+            let response = response.to_string();
+            write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        }
+        requests
+    });
+    (base, peer)
 }
 
 #[cfg(test)]
@@ -607,14 +798,9 @@ mod tests {
             known: Vec::new(),
             user_bins: false,
         };
-        assert!(
-            !find_cli(
-                Some(Path::new("definitely-not-a-real-codex-binary")),
-                &search
-            )
-            .iter()
-            .any(|path| path.ends_with("definitely-not-a-real-codex-binary"))
-        );
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        assert!(search_launchers(Some(&missing), &search, &[], &[]).is_empty());
     }
 
     #[test]

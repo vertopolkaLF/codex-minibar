@@ -177,31 +177,20 @@ fn window_for_series<'a>(
                 .map(Cow::Borrowed),
         },
         ProviderKind::OpenCodeGo if !limits.opencode_go_keys.is_empty() => {
-            if let Some(key_id) = id
+            let (key_id, period) = id
                 .strip_prefix("key:")
-                .and_then(|rest| rest.strip_suffix(":session"))
-            {
-                return limits
-                    .opencode_go_keys
-                    .iter()
-                    .find(|key| key.id == key_id && key.error.is_none())
-                    .map(|key| Cow::Borrowed(&key.rolling));
-            }
-            if let Some(key_id) = id
-                .strip_prefix("key:")
-                .and_then(|rest| rest.strip_suffix(":monthly"))
-            {
-                return limits
-                    .opencode_go_keys
-                    .iter()
-                    .find(|key| key.id == key_id && key.error.is_none())
-                    .and_then(|key| key.monthly.as_ref().map(Cow::Borrowed));
-            }
-            limits
+                .and_then(|rest| rest.rsplit_once(':'))
+                .filter(|(_, period)| matches!(*period, "session" | "monthly"))
+                .unwrap_or((id, "weekly"));
+            let key = limits
                 .opencode_go_keys
                 .iter()
-                .find(|key| key.id == id && key.error.is_none())
-                .map(|key| Cow::Borrowed(&key.weekly))
+                .find(|key| key.id == key_id && key.error.is_none())?;
+            Some(Cow::Borrowed(match period {
+                "session" => &key.rolling,
+                "monthly" => key.monthly.as_ref()?,
+                _ => &key.weekly,
+            }))
         }
         _ => match id {
             WEEKLY_SERIES_ID => Some(Cow::Borrowed(&limits.secondary)),
@@ -428,7 +417,6 @@ pub fn record(kind: ProviderKind, previous: &RateLimits, next: &RateLimits) -> V
             for limit in &next.additional_limits {
                 if limit.id == ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID
                     || limit.id == ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID
-                    || !is_trackable_additional(kind, &limit.id)
                 {
                     continue;
                 }

@@ -53,11 +53,9 @@ impl Rates {
         );
         ensure!(self.rates.get("USD") == Some(&1.0), "missing USD base rate");
         ensure!(
-            !self.rates.is_empty()
-                && self
-                    .rates
-                    .values()
-                    .all(|r| r.is_finite() && *r > 0.0 && *r < 1e12),
+            self.rates
+                .values()
+                .all(|r| r.is_finite() && *r > 0.0 && *r < 1e12),
             "invalid exchange rate"
         );
         Ok(())
@@ -97,10 +95,12 @@ pub fn select(code: &str, symbol: &str, after: bool) {
 }
 /// A symbol as typed, capped at [`SYMBOL_MAX_CHARS`]; blank means none.
 pub fn clean_symbol(symbol: &str) -> String {
-    if symbol.trim().is_empty() {
-        return String::new();
+    let capped: String = symbol.chars().take(SYMBOL_MAX_CHARS).collect();
+    if capped.trim().is_empty() {
+        String::new()
+    } else {
+        capped
     }
-    symbol.chars().take(SYMBOL_MAX_CHARS).collect()
 }
 /// The symbol shown for `code` when the user set none.
 pub fn default_symbol(code: &str) -> &str {
@@ -121,7 +121,7 @@ pub fn initialize(path: PathBuf) {
             let state = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
             let now = chrono::Utc::now().timestamp();
             let due = state.rates.as_ref().map_or(0, |r| r.time_next_update_unix);
-            if state.selected == "USD" || now < due.max(retry_at) {
+            if state.selected.is_empty() || state.selected == "USD" || now < due.max(retry_at) {
                 let _ = STATE.1.wait_timeout(state, Duration::from_secs(60));
                 continue;
             }
@@ -354,6 +354,7 @@ mod tests {
     #[test]
     fn blank_symbols_reset_and_long_ones_are_capped() {
         assert_eq!(clean_symbol("   "), "");
+        assert_eq!(clean_symbol("        $"), "");
         assert_eq!(clean_symbol(" \u{20bd}"), " \u{20bd}");
         assert_eq!(
             clean_symbol("abcdefghijk").chars().count(),
@@ -405,13 +406,7 @@ mod tests {
     }
     #[test]
     fn rejects_invalid_rates_and_cache_roundtrips() {
-        let mut rates = Rates {
-            result: "success".into(),
-            base_code: "USD".into(),
-            time_last_update_unix: 1,
-            time_next_update_unix: 2,
-            rates: BTreeMap::from([("USD".into(), 1.0), ("RUB".into(), 90.0)]),
-        };
+        let mut rates = rub_state("", false).rates.unwrap();
         rates.validate().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rates.json");

@@ -9,7 +9,9 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Local};
+use chrono::{Local, NaiveDateTime};
+
+const ARCHIVE_FORMAT: &str = "%Y-%m-%d_%H-%M-%S";
 
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 const MAX_ARCHIVED_LOGS: usize = 10;
@@ -43,52 +45,78 @@ pub fn initialize(path: &Path) -> Result<PathBuf> {
 }
 
 fn rotate_log(path: &Path) -> Result<()> {
-    if path.exists() {
-        let archive = next_archive_path(path, Local::now())?;
-        fs::rename(path, &archive)
-            .with_context(|| format!("archive {} as {}", path.display(), archive.display()))?;
-    }
-    prune_archived_logs(path)?;
-    Ok(())
-}
-
-fn next_archive_path(path: &Path, now: DateTime<Local>) -> Result<PathBuf> {
-    let directory = path.parent().context("log path has no parent")?;
-    let timestamp = now.format("%Y-%m-%d_%H-%M-%S");
-    let mut suffix = 0usize;
-    loop {
-        let name = if suffix == 0 {
-            format!("{timestamp}-log.txt")
-        } else {
-            format!("{timestamp}-{suffix}-log.txt")
-        };
-        let candidate = directory.join(name);
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-        suffix += 1;
-    }
-}
-
-fn prune_archived_logs(path: &Path) -> Result<()> {
     let directory = path.parent().context("log path has no parent")?;
     let mut archives = fs::read_dir(directory)
         .with_context(|| format!("list {}", directory.display()))?
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .filter(|entry| is_archive_name(&entry.file_name().to_string_lossy()))
+        .filter_map(|entry| Some((archive_key(entry.file_name().to_str()?)?, entry.path())))
         .collect::<Vec<_>>();
-    archives.sort_by_key(|entry| entry.file_name());
+
+    if path.exists() {
+        use chrono::Timelike;
+        let now = Local::now().naive_local().with_nanosecond(0).unwrap();
+        let timestamp = now.format(ARCHIVE_FORMAT);
+        // Pruning can leave gaps in a burst of rotations within one second.
+        let mut last = archives
+            .iter()
+            .filter_map(|((time, n), _)| (*time == now).then_some(*n))
+            .max();
+        loop {
+            let suffix = match last {
+                None => 0,
+                Some(n) => n.checked_add(1).context("log archive index overflow")?,
+            };
+            let name = if suffix == 0 {
+                format!("{timestamp}-log.txt")
+            } else {
+                format!("{timestamp}-{suffix}-log.txt")
+            };
+            let archive = directory.join(name);
+            match archive.symlink_metadata() {
+                Ok(_) => {
+                    last = Some(suffix);
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            fs::rename(path, &archive)
+                .with_context(|| format!("archive {} as {}", path.display(), archive.display()))?;
+            archives.push(((now, suffix), archive));
+            break;
+        }
+    }
+    archives.sort_unstable_by_key(|(key, _)| *key);
     let excess = archives.len().saturating_sub(MAX_ARCHIVED_LOGS);
-    for archive in archives.into_iter().take(excess) {
-        fs::remove_file(archive.path())
-            .with_context(|| format!("remove old log archive {}", archive.path().display()))?;
+    for (_, archive) in archives.into_iter().take(excess) {
+        fs::remove_file(&archive)
+            .with_context(|| format!("remove old log archive {}", archive.display()))?;
     }
     Ok(())
 }
 
+fn archive_key(name: &str) -> Option<(NaiveDateTime, usize)> {
+    let stem = name.strip_suffix("-log.txt")?;
+    let (timestamp, suffix) = stem.split_at_checked("0000-00-00_00-00-00".len())?;
+    let time = NaiveDateTime::parse_from_str(timestamp, ARCHIVE_FORMAT).ok()?;
+    if time.format(ARCHIVE_FORMAT).to_string() != timestamp {
+        return None;
+    }
+    let index = if suffix.is_empty() {
+        0
+    } else {
+        let digits = suffix.strip_prefix('-')?;
+        if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()?
+    };
+    Some((time, index))
+}
+
 pub(crate) fn is_archive_name(name: &str) -> bool {
-    name.ends_with("-log.txt") && name.len() >= "0000-00-00_00-00-00-log.txt".len()
+    archive_key(name).is_some()
 }
 
 pub fn path() -> Option<&'static Path> {
@@ -166,9 +194,7 @@ fn tail_lines_from_source<S: TailSource>(
     initial_chunk_size: usize,
     max_chunk_size: usize,
 ) -> io::Result<String> {
-    if max_lines == 0 {
-        return Ok(String::new());
-    }
+    debug_assert!(max_lines > 0);
     let initial_chunk_size = initial_chunk_size.max(1);
     let max_chunk_size = max_chunk_size.max(initial_chunk_size);
 
@@ -242,7 +268,8 @@ fn tail_lines_from_source<S: TailSource>(
             continue;
         }
 
-        let tail_bytes = assemble_all_chunks(chunks);
+        let earliest = chunks.pop().unwrap_or_default();
+        let tail_bytes = assemble_tail(earliest, 0, chunks);
         return decode_tail_bytes(tail_bytes);
     }
 
@@ -282,19 +309,6 @@ fn assemble_tail(mut earliest: Vec<u8>, start: usize, later_chunks: Vec<Vec<u8>>
     out
 }
 
-fn assemble_all_chunks(mut chunks: Vec<Vec<u8>>) -> Vec<u8> {
-    if chunks.len() == 1 {
-        return chunks.pop().unwrap_or_default();
-    }
-
-    let total_len = chunks.iter().map(Vec::len).sum::<usize>();
-    let mut out = Vec::with_capacity(total_len);
-    for chunk in chunks.into_iter().rev() {
-        out.extend_from_slice(&chunk);
-    }
-    out
-}
-
 fn decode_tail_bytes(tail_bytes: Vec<u8>) -> io::Result<String> {
     let mut text = String::from_utf8(tail_bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -311,9 +325,6 @@ fn decode_tail_bytes(tail_bytes: Vec<u8>) -> io::Result<String> {
 }
 
 fn tail_lines_forward<R: Read>(reader: &mut R, max_lines: usize) -> io::Result<String> {
-    if max_lines == 0 {
-        return Ok(String::new());
-    }
     let mut lines = VecDeque::new();
     for line in BufReader::new(reader).lines() {
         let line = line?;
@@ -405,6 +416,37 @@ mod tests {
             .filter(|entry| is_archive_name(&entry.file_name().to_string_lossy()))
             .count();
         assert_eq!(archives, MAX_ARCHIVED_LOGS);
+    }
+
+    #[test]
+    fn rotation_ignores_lookalikes_and_prunes_by_numeric_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = "2026-07-28_23-00-00";
+        let foreign = [
+            "0000-my-important-notes-log.txt",
+            "2026-07-28_23-00-00-01-log.txt",
+            "2026-07-28_23-00-00-0-log.txt",
+            "2026-07-28_23-00-00-copy-log.txt",
+            "2026-02-30_23-00-00-log.txt",
+        ];
+        for name in foreign {
+            assert!(!is_archive_name(name));
+            fs::write(dir.path().join(name), "keep").unwrap();
+        }
+        let oldest = dir.path().join(format!("{base}-log.txt"));
+        fs::write(&oldest, "old").unwrap();
+        for n in 1..=11 {
+            fs::write(dir.path().join(format!("{base}-{n}-log.txt")), "archive").unwrap();
+        }
+        rotate_log(&dir.path().join("log.txt")).unwrap();
+        assert!(!oldest.exists());
+        assert!(!dir.path().join(format!("{base}-1-log.txt")).exists());
+        for n in 2..=11 {
+            assert!(dir.path().join(format!("{base}-{n}-log.txt")).exists());
+        }
+        for name in foreign {
+            assert_eq!(fs::read_to_string(dir.path().join(name)).unwrap(), "keep");
+        }
     }
 
     fn legacy_tail_lines_from_path(path: &Path, max_lines: usize) -> Result<String> {
@@ -755,8 +797,6 @@ mod tests {
             let mut file = fs::File::create(&path).unwrap();
             let mut writer = io::BufWriter::new(&mut file);
             for idx in 0..line_count {
-                // Exactly 128 bytes/line: "[2026-12-29 00:00:00] " (22) + "line 00000000 " (14)
-                // + pad (88) + " end\n" (5) -> adjust to 128 bytes.
                 writeln!(writer, "[2026-12-29 00:00:00] line {idx:08} {pad_ascii} ok").unwrap();
             }
             writer.flush().unwrap();

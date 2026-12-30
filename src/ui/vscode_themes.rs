@@ -9,7 +9,7 @@
 pub mod open_vsx;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Read,
     path::Path,
     sync::{
@@ -18,6 +18,7 @@ use std::{
     },
 };
 
+use crate::jsonc::parse_jsonc;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -142,6 +143,9 @@ pub fn parse_hex_color(value: &str) -> Option<[u8; 4]> {
 
 pub type Library = Arc<Vec<Arc<VsCodeTheme>>>;
 
+// Serialize publication and removal without holding the render-side lock
+// during filesystem operations.
+static LIBRARY_EDITS: Mutex<()> = Mutex::new(());
 static LIBRARY: OnceLock<RwLock<Library>> = OnceLock::new();
 static SELECTED: Mutex<Option<Arc<VsCodeTheme>>> = Mutex::new(None);
 
@@ -245,7 +249,11 @@ fn load_library() -> Vec<Arc<VsCodeTheme>> {
     let Ok(dir) = crate::platform::paths::vscode_themes() else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    load_library_from(&dir)
+}
+
+fn load_library_from(dir: &Path) -> Vec<Arc<VsCodeTheme>> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut themes = entries
@@ -271,19 +279,45 @@ fn sort_library(themes: &mut [Arc<VsCodeTheme>]) {
 pub fn install(themes: Vec<VsCodeTheme>) -> Result<Vec<String>> {
     let dir = crate::platform::paths::vscode_themes()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+    install_in(&dir, themes, library_cell())
+}
+
+fn install_in(
+    dir: &Path,
+    themes: Vec<VsCodeTheme>,
+    library: &RwLock<Library>,
+) -> Result<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut staged = Vec::with_capacity(themes.len());
     for theme in &themes {
+        if sanitize_id(&theme.id) != theme.id || !seen.insert(&theme.id) {
+            bail!("invalid or duplicate theme id: {}", theme.id);
+        }
         let path = dir.join(format!("{}.json", theme.id));
-        let temp = path.with_extension("json.tmp");
+        let temp = tempfile::NamedTempFile::new_in(dir)?.into_temp_path();
         std::fs::write(&temp, serde_json::to_vec_pretty(theme)?)
-            .with_context(|| format!("could not write {}", temp.display()))?;
-        std::fs::rename(&temp, &path)
-            .with_context(|| format!("could not write {}", path.display()))?;
+            .with_context(|| format!("could not stage {}", path.display()))?;
+        staged.push((temp, path));
+    }
+    let _edit = LIBRARY_EDITS
+        .lock()
+        .map_err(|_| anyhow::anyhow!("theme edit lock poisoned"))?;
+    for (temp, path) in staged {
+        if let Err(error) = temp.persist(&path) {
+            // A filesystem can reject a later rename. Reconcile any files
+            // already published before propagating the failure.
+            let current = Arc::new(load_library_from(dir));
+            *library
+                .write()
+                .map_err(|_| anyhow::anyhow!("theme library lock poisoned"))? = current;
+            return Err(error.error).with_context(|| format!("could not write {}", path.display()));
+        }
     }
     let ids = themes
         .iter()
         .map(|theme| theme.id.clone())
         .collect::<Vec<_>>();
-    let mut library = library_cell()
+    let mut library = library
         .write()
         .map_err(|_| anyhow::anyhow!("theme library lock poisoned"))?;
     let mut next = library
@@ -299,6 +333,9 @@ pub fn install(themes: Vec<VsCodeTheme>) -> Result<Vec<String>> {
 
 /// Delete an installed theme.
 pub fn remove(id: &str) -> Result<()> {
+    let _edit = LIBRARY_EDITS
+        .lock()
+        .map_err(|_| anyhow::anyhow!("theme edit lock poisoned"))?;
     let path = crate::platform::paths::vscode_themes()?.join(format!("{}.json", sanitize_id(id)));
     match std::fs::remove_file(&path) {
         Ok(()) => {}
@@ -406,6 +443,7 @@ pub(crate) fn themes_from_vsix(bytes: &[u8], source: ThemeSource) -> Result<Vec<
     let read = |path: &str| files.get(path).cloned();
     let mut themes = Vec::new();
     let mut failures = Vec::new();
+    let mut ids = HashSet::new();
     for contribution in contributions {
         let Some(path) = contribution.get("path").and_then(Value::as_str) else {
             continue;
@@ -435,8 +473,15 @@ pub(crate) fn themes_from_vsix(bytes: &[u8], source: ThemeSource) -> Result<Vec<
             .and_then(ThemeKind::from_ui_theme)
             .or(resolved.kind)
             .unwrap_or_else(|| infer_kind(&resolved.colors));
+        let base = sanitize_id(&format!("{}.{}.{}", info.publisher, info.name, theme_id));
+        let mut id = base.clone();
+        let mut suffix = 2;
+        while !ids.insert(id.clone()) {
+            id = format!("{base}-{suffix}");
+            suffix += 1;
+        }
         themes.push(VsCodeTheme {
-            id: sanitize_id(&format!("{}.{}.{}", info.publisher, info.name, theme_id)),
+            id,
             label,
             extension: info
                 .display_name
@@ -625,88 +670,6 @@ fn sanitize_id(value: &str) -> String {
     if id.is_empty() { "theme".into() } else { id }
 }
 
-/// JSON with comments and trailing commas, as VS Code accepts it.
-fn parse_jsonc(data: &[u8]) -> Result<Value> {
-    let text = String::from_utf8_lossy(data);
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    Ok(serde_json::from_str(&strip_jsonc(text))?)
-}
-
-fn strip_jsonc(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                out.push(ch);
-                while let Some(ch) = chars.next() {
-                    out.push(ch);
-                    match ch {
-                        '\\' => {
-                            if let Some(escaped) = chars.next() {
-                                out.push(escaped);
-                            }
-                        }
-                        '"' => break,
-                        _ => {}
-                    }
-                }
-            }
-            '/' if chars.peek() == Some(&'/') => {
-                for ch in chars.by_ref() {
-                    if ch == '\n' {
-                        out.push('\n');
-                        break;
-                    }
-                }
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut previous = '\0';
-                for ch in chars.by_ref() {
-                    if previous == '*' && ch == '/' {
-                        break;
-                    }
-                    previous = ch;
-                }
-                out.push(' ');
-            }
-            _ => out.push(ch),
-        }
-    }
-    // Drop commas that only precede a closing bracket.
-    let mut cleaned = String::with_capacity(out.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    let bytes = out.char_indices().collect::<Vec<_>>();
-    for (index, &(_, ch)) in bytes.iter().enumerate() {
-        if in_string {
-            cleaned.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-        } else if ch == ',' {
-            let next = bytes[index + 1..]
-                .iter()
-                .map(|&(_, ch)| ch)
-                .find(|ch| !ch.is_whitespace());
-            if matches!(next, Some('}' | ']')) {
-                continue;
-            }
-        }
-        cleaned.push(ch);
-    }
-    cleaned
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,7 +735,7 @@ mod tests {
             "b": [1, 2,],
             "c": "trailing, }",
         }"#;
-        let value: Value = serde_json::from_str(&strip_jsonc(text)).unwrap();
+        let value = parse_jsonc(text.as_bytes()).unwrap();
         assert_eq!(value["a"], "http://x");
         assert_eq!(value["b"], serde_json::json!([1, 2]));
         assert_eq!(value["c"], "trailing, }");
@@ -811,7 +774,9 @@ mod tests {
                 br#"{ "name": "night", "publisher": "Acme", "displayName": "%display%",
                      "contributes": { "themes": [
                         { "label": "Night", "uiTheme": "vs-dark", "path": "./themes/night.json" },
-                        { "label": "Day", "uiTheme": "vs", "path": "./themes/day.json" } ] } }"#,
+                        { "label": "Day", "uiTheme": "vs", "path": "./themes/day.json" },
+                        { "label": "A B", "path": "./themes/day.json" },
+                        { "label": "A-B", "path": "./themes/night.json" } ] } }"#,
             )
             .unwrap();
             zip.start_file("extension/package.nls.json", options)
@@ -840,7 +805,21 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(themes.len(), 2);
+        assert_eq!(themes.len(), 4);
+        assert_eq!(themes[2].id, "acme.night.a-b");
+        assert_eq!(themes[3].id, "acme.night.a-b-2");
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let library = RwLock::new(Library::default());
+        let blocked = dir.join(format!("{}.json", themes[1].id));
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(install_in(dir, themes.clone(), &library).is_err());
+        assert_eq!(library.read().unwrap().as_ref(), &load_library_from(dir));
+        assert_eq!(library.read().unwrap().len(), 1);
+        std::fs::remove_dir(blocked).unwrap();
+        let installed = install_in(dir, themes.clone(), &library).unwrap();
+        assert_eq!(installed.len(), 4);
+        assert_eq!(library.read().unwrap().as_ref(), &load_library_from(dir));
         assert_eq!(themes[0].id, "acme.night.night");
         assert_eq!(themes[0].kind, ThemeKind::Dark);
         assert_eq!(themes[0].extension.as_deref(), Some("Acme Themes"));

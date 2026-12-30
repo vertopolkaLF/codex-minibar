@@ -12,7 +12,6 @@
 use std::{
     io::{self, BufRead, BufReader, Write},
     net::{TcpStream, ToSocketAddrs},
-    path::PathBuf,
     time::Duration,
 };
 
@@ -286,18 +285,23 @@ pub fn run_cli() -> i32 {
 fn parse_args(arguments: &[String]) -> Result<Parsed> {
     let mut options = Options::default();
     let mut index = 0;
-    let value = |index: &mut usize, flag: &str| -> Result<String> {
-        *index += 1;
-        arguments
-            .get(*index)
-            .cloned()
-            .with_context(|| format!("{flag} needs a value"))
-    };
     while index < arguments.len() {
         let argument = arguments[index].as_str();
         let (flag, inline) = match argument.split_once('=') {
-            Some((flag, inline)) if flag.starts_with("--") => (flag, Some(inline.to_owned())),
+            Some((flag, inline)) if flag.starts_with("--") => (flag, Some(inline)),
             _ => (argument, None),
+        };
+        let required = |index: &mut usize| -> Result<&str> {
+            inline
+                .or_else(|| {
+                    *index += 1;
+                    arguments
+                        .get(*index)
+                        .map(String::as_str)
+                        .filter(|value| !value.starts_with('-'))
+                })
+                .filter(|value| !value.trim().is_empty())
+                .with_context(|| format!("{flag} needs a value"))
         };
         match flag {
             "-h" | "--help" => return Ok(Parsed::Help),
@@ -306,10 +310,7 @@ fn parse_args(arguments: &[String]) -> Result<Parsed> {
             "--polybar" => options.format = Format::Polybar,
             "--text" => options.format = Format::Text,
             "-f" | "--format" => {
-                let format = match inline {
-                    Some(inline) => inline,
-                    None => value(&mut index, flag)?,
-                };
+                let format = required(&mut index)?;
                 options.format = match format.to_ascii_lowercase().as_str() {
                     "text" => Format::Text,
                     "json" => Format::Json,
@@ -319,11 +320,8 @@ fn parse_args(arguments: &[String]) -> Result<Parsed> {
                 };
             }
             "-p" | "--provider" => {
-                let provider = match inline {
-                    Some(inline) => inline,
-                    None => value(&mut index, flag)?,
-                };
-                options.providers.push(provider);
+                let provider = required(&mut index)?;
+                options.providers.push(provider.to_owned());
             }
             "-w" | "--watch" => {
                 let seconds = match inline {
@@ -331,7 +329,7 @@ fn parse_args(arguments: &[String]) -> Result<Parsed> {
                     None => match arguments.get(index + 1) {
                         Some(next) if !next.starts_with('-') => {
                             index += 1;
-                            Some(next.clone())
+                            Some(next.as_str())
                         }
                         _ => None,
                     },
@@ -345,10 +343,7 @@ fn parse_args(arguments: &[String]) -> Result<Parsed> {
                 options.watch = Some(Duration::from_secs(seconds.max(MIN_WATCH_SECONDS)));
             }
             "--warning" | "--critical" => {
-                let raw = match inline {
-                    Some(inline) => inline,
-                    None => value(&mut index, flag)?,
-                };
+                let raw = required(&mut index)?;
                 let percent = raw
                     .trim_end_matches('%')
                     .parse::<u8>()
@@ -386,13 +381,9 @@ struct Endpoint {
     token: String,
 }
 
-fn endpoint_path() -> Result<PathBuf> {
-    crate::platform::paths::streamdeck_endpoint()
-}
-
 /// Asks the running app for its report over the loopback bridge.
 fn fetch_report() -> Result<Report> {
-    fetch_report_from(&endpoint_path()?)
+    fetch_report_from(&crate::platform::paths::streamdeck_endpoint()?)
 }
 
 fn fetch_report_from(path: &std::path::Path) -> Result<Report> {
@@ -703,6 +694,9 @@ mod tests {
         assert!(parse_args(&args(&["--warning", "101"])).is_err());
         assert!(parse_args(&args(&["--bogus"])).is_err());
         assert!(parse_args(&args(&["--provider"])).is_err());
+        assert!(parse_args(&args(&["--provider", "--json"])).is_err());
+        assert!(parse_args(&args(&["-p", "-h"])).is_err());
+        assert!(parse_args(&args(&["--provider="])).is_err());
     }
 
     #[test]

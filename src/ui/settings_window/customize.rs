@@ -45,6 +45,7 @@ impl SettingsWindow {
         let show_edit_button = self.settings.show_edit_home_button;
         let topmost = cfg!(windows) || cx.compositor_name() == "X11";
         let floating = kit::card_of(k, |k| {
+            #[cfg(windows)]
             let reset = Button::new(
                 "popup-reset-position",
                 crate::i18n::tr("popup-reset-position"),
@@ -53,7 +54,7 @@ impl SettingsWindow {
                 this.edit(cx, |s| s.popup_position = None)
             }))
             .render(k);
-            let mut rows = vec![
+            vec![
                 bool_row(
                     self,
                     k,
@@ -118,15 +119,12 @@ impl SettingsWindow {
                         })
                     }),
                 ),
+                #[cfg(windows)]
                 Row::new("popup-position", crate::i18n::tr("popup-position"))
                     .description(k, crate::i18n::tr("popup-position-description"))
                     .trailing(reset)
                     .render(k),
-            ];
-            if !cfg!(windows) {
-                rows.remove(3);
-            }
-            rows
+            ]
         });
         let layout = kit::card_of(k, |k| {
             // Starting edit mode here works whether or not the bottom bar

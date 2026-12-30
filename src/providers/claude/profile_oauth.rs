@@ -4,11 +4,9 @@
 use std::{
     path::Path,
     process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 use crate::providers::support::{LoginControl, is_link};
@@ -61,45 +59,13 @@ fn read_login(directory: &Path) -> Result<()> {
     session.validate()
 }
 
-fn login_root() -> Result<std::path::PathBuf> {
-    crate::platform::paths::claude_logins()
-}
-
 /// Removes temporary sign-in folders left by earlier versions. Never follows
 /// reparse points.
 pub(crate) fn cleanup_abandoned_logins() -> Result<()> {
-    cleanup_root(&login_root()?)
-}
-
-fn cleanup_root(root: &Path) -> Result<()> {
-    let metadata = match std::fs::symlink_metadata(root) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).context("read Claude sign-in directory"),
-    };
-    ensure!(
-        metadata.is_dir() && !is_link(&metadata),
-        "Claude sign-in directory must not be a link."
-    );
-    let root = root.canonicalize()?;
-    for entry in std::fs::read_dir(&root)? {
-        let entry = entry?;
-        if !entry.file_name().to_string_lossy().starts_with("login-") {
-            continue;
-        }
-        let metadata = std::fs::symlink_metadata(entry.path())?;
-        if !metadata.is_dir() || is_link(&metadata) {
-            continue;
-        }
-        let path = entry.path().canonicalize()?;
-        ensure!(
-            path.parent() == Some(root.as_path()),
-            "Claude sign-in directory escaped its root."
-        );
-        std::fs::remove_dir_all(path)?;
-    }
-    let _ = std::fs::remove_dir(&root);
-    Ok(())
+    crate::providers::support::cleanup_login_root(
+        &crate::platform::paths::claude_logins()?,
+        "Claude",
+    )
 }
 
 /// Runs `claude auth login` with `folder` as `CLAUDE_CONFIG_DIR`. The browser
@@ -127,39 +93,15 @@ pub(crate) fn login(explicit: Option<&Path>, folder: &Path, control: &LoginContr
         "The config folder must not be a link."
     );
     let command = login_command(&executable, folder);
-    #[cfg(windows)]
-    let mut child = crate::providers::support::login_child::LoginChild::spawn(&command)?;
-    #[cfg(not(windows))]
-    let mut child = crate::platform::linux::login_child::LoginChild::spawn_login(command)?;
-    let started = Instant::now();
-    loop {
-        if control.cancelled() || started.elapsed() >= Duration::from_secs(300) {
-            let _ = child.kill();
-            let _ = child.wait();
-            ensure!(!control.cancelled(), "Claude sign-in cancelled.");
-            bail!(
-                "Claude sign-in timed out. Finish the browser login within five minutes, or switch Source to Manual and paste a token."
-            );
-        }
-        let status = match child.try_wait() {
-            Ok(status) => status,
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("Could not wait for Claude Code sign-in.");
-            }
-        };
-        if let Some(status) = status {
-            ensure!(
-                status.success(),
-                "Claude sign-in did not finish (exit {}). Try again.",
-                status.code().unwrap_or(-1)
-            );
-            control.begin_save()?;
-            return read_login(folder);
-        }
-        thread::sleep(Duration::from_millis(150));
-    }
+    crate::providers::support::wait_for_login(
+        command,
+        control,
+        "Claude",
+        "Claude Code",
+        ", or switch Source to Manual and paste a token.",
+        "Try again.",
+    )?;
+    read_login(folder)
 }
 
 #[cfg(test)]
@@ -191,7 +133,7 @@ printf '%s' '{"claudeAiOauth":{"accessToken":"sk-ant-oat-fixture","refreshToken"
         let keep = root.path().join("unrelated");
         std::fs::create_dir(&keep).unwrap();
         std::fs::write(root.path().join("login-file"), "keep").unwrap();
-        cleanup_root(root.path()).unwrap();
+        crate::providers::support::cleanup_login_root(root.path(), "Claude").unwrap();
         assert!(!login.exists());
         assert!(keep.exists());
         assert!(root.path().join("login-file").exists());

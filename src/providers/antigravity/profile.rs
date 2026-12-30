@@ -440,16 +440,9 @@ mod tests {
         assert!(matches!(work.credential(), Ok(Credential::Acp(_))));
         assert!(!personal.signed_in());
 
-        let token_file = |directory: &std::path::Path, token: &str, expiry| {
-            fs::write(
-                directory.join("antigravity-oauth-token"),
-                json!({"token": {"access_token": token, "expiry": expiry}}).to_string(),
-            )
-            .unwrap();
-        };
         let expiry = (Utc::now() + Duration::hours(1)).timestamp();
-        token_file(&work_acp, "work-token", expiry);
-        token_file(&personal_acp, "personal-token", expiry);
+        write_token(&work.home, "work-token", expiry);
+        write_token(&personal.home, "personal-token", expiry);
         let agent = ureq::Agent::new();
         assert_eq!(
             work.session(&agent, None).unwrap().0.access_token,
@@ -459,7 +452,7 @@ mod tests {
             personal.session(&agent, None).unwrap().0.access_token,
             "personal-token"
         );
-        token_file(&work_acp, "expired-token", 1);
+        write_token(&work.home, "expired-token", 1);
         assert!(
             work.session(&agent, None)
                 .err()

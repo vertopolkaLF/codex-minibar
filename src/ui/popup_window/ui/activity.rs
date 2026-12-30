@@ -335,10 +335,8 @@ pub(crate) fn short_model_name(model: &str) -> String {
             }
             _ => {
                 let mut chars = part.chars();
-                words.push(match chars.next() {
-                    Some(first) => first.to_uppercase().chain(chars).collect(),
-                    None => String::new(),
-                });
+                let first = chars.next().expect("empty parts are filtered");
+                words.push(first.to_uppercase().chain(chars).collect());
             }
         }
         previous_numeric = is_numeric;
@@ -491,7 +489,7 @@ impl ModelData {
         (rows, total)
     }
 
-    /// Stacked segments of one day, largest last so it sits on top.
+    /// Stacked segments in stable model-name order.
     fn segments(
         &self,
         date: NaiveDate,
@@ -514,6 +512,34 @@ enum ModelLoad {
     Failed(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModelKey {
+    members: Option<Vec<ProviderId>>,
+    revision: u64,
+    today: NaiveDate,
+    history_days: u16,
+    daily_len: usize,
+    history: TokenUsage,
+}
+
+impl ModelKey {
+    fn new(
+        members: Option<&[ProviderId]>,
+        revision: u64,
+        today: NaiveDate,
+        stats: &UsageStatistics,
+    ) -> Self {
+        Self {
+            members: members.map(<[_]>::to_vec),
+            revision,
+            today,
+            history_days: stats.history_days,
+            daily_len: stats.daily.len(),
+            history: stats.history.clone(),
+        }
+    }
+}
+
 pub(crate) struct ChartState {
     requested: Selection,
     by_model: bool,
@@ -521,7 +547,7 @@ pub(crate) struct ChartState {
     models_menu: bool,
     model_page: usize,
     hovered: Option<NaiveDate>,
-    model_key: Option<String>,
+    model_key: Option<ModelKey>,
     models: Option<ModelLoad>,
     _task: Option<Task<()>>,
     buckets: Option<BucketCache>,
@@ -621,43 +647,40 @@ impl PopupRoot {
         &mut self,
         chart: &str,
         provider: ProviderId,
-        members: &[ProviderId],
+        members: Option<&[ProviderId]>,
         statistics: &UsageStatistics,
         today: NaiveDate,
         bounds: &[Bucket],
         cx: &mut Context<Self>,
     ) {
-        let key = format!(
-            "{}|{}|{}|{}|{}|{}",
-            today,
-            members.len(),
-            statistics.history_days,
-            statistics.daily.len(),
-            statistics.history.total_tokens(),
-            statistics.history.requests
-        );
+        let key = ModelKey::new(members, self.ui.usage_revision, today, statistics);
         let Some(state) = self.charts.get_mut(chart) else {
             return;
         };
-        if state.model_key.as_deref() == Some(key.as_str()) {
+        if state.model_key.as_ref() == Some(&key) {
             return;
         }
-        state.model_key = Some(key.clone());
-        if state.models.is_none() {
+        // Keep the old plot during a refresh of the same scope only.
+        if state.models.is_none()
+            || state
+                .model_key
+                .as_ref()
+                .is_some_and(|old| old.members != key.members)
+        {
             state.models = Some(ModelLoad::Loading);
         }
+        state.model_key = Some(key.clone());
         let account = statistics.account_id.clone();
         let bounds = bounds.to_vec();
         let chart = chart.to_owned();
-        let members = members.to_vec();
+        let members = key.members.clone();
         state._task = Some(cx.spawn(async move |this, cx| {
             let first = bounds.first().map_or(today, |bucket| bucket.first);
-            let query_bounds = bounds.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     crate::store::with_store(|store| {
-                        if members.len() > 1 {
+                        if let Some(members) = members {
                             let mut all_rows = Vec::new();
                             for member in &members {
                                 all_rows.extend(store.load_model_daily(*member, first, today)?);
@@ -677,7 +700,7 @@ impl PopupRoot {
                             store.load_model_daily(provider, first, today)
                         }
                     })
-                    .map(|rows| Arc::new(group_models(rows, &query_bounds, provider.kind())))
+                    .map(|rows| Arc::new(group_models(rows, &bounds, provider.kind())))
                     .map_err(|error| {
                         crate::i18n::format(
                             "could-not-load-model-data-error",
@@ -688,7 +711,7 @@ impl PopupRoot {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(state) = this.charts.get_mut(&chart)
-                    && state.model_key.as_deref() == Some(key.as_str())
+                    && state.model_key.as_ref() == Some(&key)
                 {
                     state.models = Some(match result {
                         Ok(data) => ModelLoad::Ready(data),
@@ -707,13 +730,13 @@ impl PopupRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.render_group_activity_card(provider, &[provider], statistics, window, cx)
+        self.render_group_activity_card(provider, None, statistics, window, cx)
     }
 
     pub(super) fn render_group_activity_card(
         &mut self,
         provider: ProviderId,
-        members: &[ProviderId],
+        members: Option<&[ProviderId]>,
         statistics: &UsageStatistics,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -846,9 +869,7 @@ impl PopupRoot {
             };
             if by_model && value > 0 {
                 if let Some(models) = models.as_ref() {
-                    for (color, weight) in models.segments(date, cost_mode, palette.dark, &hidden) {
-                        bar_style.segments.push((color, weight));
-                    }
+                    bar_style.segments = models.segments(date, cost_mode, palette.dark, &hidden);
                 }
             } else if cost_mode || value == 0 {
                 bar_style.background =
@@ -872,7 +893,7 @@ impl PopupRoot {
             let bar = if let Some(bar) = existing {
                 bar.update(cx, |bar, cx| {
                     if bar.style != bar_style {
-                        bar.style = bar_style.clone();
+                        bar.style = bar_style;
                         cx.notify();
                     }
                 });
@@ -1226,10 +1247,7 @@ impl PopupRoot {
             let chart_key = chart.to_owned();
             let toggle: LegendClick = Box::new(move |this, _| {
                 if let Some(state) = this.charts.get_mut(&chart_key) {
-                    let current = Selection {
-                        cost: availability.selection(state.requested).cost,
-                        ..state.requested
-                    };
+                    let current = availability.selection(state.requested);
                     state.requested = current.with_series(series, !current.selected(series));
                 }
             });
@@ -1383,6 +1401,10 @@ impl PopupRoot {
             let chart_key = chart.to_owned();
             let panel = div()
                 .id(eid(format!("models-menu-{chart}")))
+                .max_h(px(
+                    (self.host.height.position as f32 - 20.0).clamp(36.0, 250.0)
+                ))
+                .overflow_y_scroll()
                 .occlude()
                 .mb(px(4.0 + (1.0 - reveal) * 4.0))
                 .p(px(4.0))
@@ -1436,9 +1458,7 @@ impl PopupRoot {
         if by_model && let Some(models) = models {
             let (rows, total) = models.page_rows(bucket.first, cost, dark, page, hidden);
             let page = page.min(models.pages(bucket.first, hidden).saturating_sub(1));
-            let footer = if rows.is_empty() {
-                Some(crate::i18n::tr("no-model-data").into())
-            } else if total > MODEL_PAGE_SIZE {
+            let footer = if total > MODEL_PAGE_SIZE {
                 Some(crate::i18n::format(
                     "of-total-models-scroll-for-more",
                     &[
@@ -1617,6 +1637,21 @@ mod cache_tests {
     }
 
     #[test]
+    fn model_cache_distinguishes_single_member_groups_revisions_and_costs() {
+        let today = NaiveDate::from_ymd_opt(2026, 10, 6).unwrap();
+        let mut stats = UsageStatistics::default();
+        let first = ProviderId::primary(ProviderKind::Codex);
+        let second = ProviderId::new(ProviderKind::Codex, "codex-other");
+        let group = ModelKey::new(Some(&[second]), 1, today, &stats);
+        assert_eq!(group.members.as_deref(), Some([second].as_slice()));
+        assert_ne!(group, ModelKey::new(None, 1, today, &stats));
+        assert_ne!(group, ModelKey::new(Some(&[first]), 1, today, &stats));
+        assert_ne!(group, ModelKey::new(Some(&[second]), 2, today, &stats));
+        stats.history.estimated_cost_microusd = 123;
+        assert_ne!(group, ModelKey::new(Some(&[second]), 1, today, &stats));
+    }
+
+    #[test]
     fn hiding_releases_model_and_bucket_data_but_preserves_chart_choices() {
         let today = NaiveDate::from_ymd_opt(2026, 10, 6).unwrap();
         let mut state = ChartState::new(true);
@@ -1626,7 +1661,7 @@ mod cache_tests {
         let models = Arc::new(ModelData::default());
         let model_data = Arc::downgrade(&models);
         state.models = Some(ModelLoad::Ready(models));
-        state.model_key = Some("loaded".into());
+        state.model_key = Some(ModelKey::new(None, 0, today, &UsageStatistics::default()));
         state.release_data();
         assert!(bucket_data.upgrade().is_none());
         assert!(model_data.upgrade().is_none());
@@ -1702,6 +1737,13 @@ mod legend_tests {
             series: 0b010,
             cost: false,
         };
-        assert_eq!(cache_only.selection(requested).mask, 0b010);
+        let shown = cache_only.selection(requested);
+        assert_eq!(shown.mask, 0b010);
+        let hidden = cache_only.selection(shown.with_series(Series::Cache, false));
+        assert_eq!(hidden.mask, 0);
+        assert_eq!(
+            cache_only.selection(hidden.with_series(Series::Cache, true)),
+            shown
+        );
     }
 }

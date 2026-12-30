@@ -2,12 +2,10 @@
 //! `CODEX_HOME`. Codex keeps and refreshes the login there; Minibar only reads
 //! it.
 use crate::providers::support::{LoginControl, is_link};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
 };
 
 /// Environment variables that would make Codex ignore the folder's login.
@@ -118,45 +116,10 @@ fn read_login(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-fn login_root() -> Result<std::path::PathBuf> {
-    crate::platform::paths::codex_logins()
-}
-
 /// Removes temporary sign-in folders left by earlier versions. Never follows
 /// reparse points.
-pub(crate) fn cleanup_abandoned_logins() -> Result<()> {
-    cleanup_root(&login_root()?)
-}
-
-fn cleanup_root(root: &Path) -> Result<()> {
-    let metadata = match std::fs::symlink_metadata(root) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).context("read Codex sign-in directory"),
-    };
-    ensure!(
-        metadata.is_dir() && !is_link(&metadata),
-        "Codex sign-in directory must not be a link."
-    );
-    let root = root.canonicalize()?;
-    for entry in std::fs::read_dir(&root)? {
-        let entry = entry?;
-        if !entry.file_name().to_string_lossy().starts_with("login-") {
-            continue;
-        }
-        let metadata = std::fs::symlink_metadata(entry.path())?;
-        if !metadata.is_dir() || is_link(&metadata) {
-            continue;
-        }
-        let path = entry.path().canonicalize()?;
-        ensure!(
-            path.parent() == Some(root.as_path()),
-            "Codex sign-in directory escaped its root."
-        );
-        std::fs::remove_dir_all(path)?;
-    }
-    let _ = std::fs::remove_dir(&root);
-    Ok(())
+pub fn cleanup_abandoned_logins() -> Result<()> {
+    crate::providers::support::cleanup_login_root(&crate::platform::paths::codex_logins()?, "Codex")
 }
 
 /// Runs `codex login` with `folder` as `CODEX_HOME`.
@@ -182,39 +145,15 @@ pub(crate) fn login(explicit: Option<&Path>, folder: &Path, control: &LoginContr
         "The config folder must not be a link."
     );
     let command = login_command(executable, folder);
-    #[cfg(windows)]
-    let mut child = crate::providers::support::login_child::LoginChild::spawn(&command)?;
-    #[cfg(not(windows))]
-    let mut child = crate::platform::linux::login_child::LoginChild::spawn_login(command)?;
-    let started = Instant::now();
-    loop {
-        if control.cancelled() || started.elapsed() >= Duration::from_secs(300) {
-            let _ = child.kill();
-            let _ = child.wait();
-            ensure!(!control.cancelled(), "Codex sign-in cancelled.");
-            bail!(
-                "Codex sign-in timed out. Finish the browser login within five minutes. Try again after closing an unfinished sign-in."
-            );
-        }
-        let status = match child.try_wait() {
-            Ok(status) => status,
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("Could not wait for Codex sign-in.");
-            }
-        };
-        if let Some(status) = status {
-            ensure!(
-                status.success(),
-                "Codex sign-in did not finish (exit {}). Try signing in again.",
-                status.code().unwrap_or(-1)
-            );
-            control.begin_save()?;
-            return read_login(folder);
-        }
-        thread::sleep(Duration::from_millis(150));
-    }
+    crate::providers::support::wait_for_login(
+        command,
+        control,
+        "Codex",
+        "Codex",
+        ". Try again after closing an unfinished sign-in.",
+        "Try signing in again.",
+    )?;
+    read_login(folder)
 }
 
 #[cfg(test)]

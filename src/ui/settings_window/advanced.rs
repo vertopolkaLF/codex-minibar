@@ -102,19 +102,27 @@ impl SettingsWindow {
             )]
         });
         let game_mode = self.settings.game_mode;
-        let games = self.games_card(k, cx);
         let games = kit::collapsible(
             k,
             fx::key("advanced-game-mode-games"),
             game_mode == GameMode::Automatic,
-            move |_| div().pt(px(8.0)).child(games).into_any_element(),
+            |k| {
+                div()
+                    .pt(px(8.0))
+                    .child(self.games_card(k, cx))
+                    .into_any_element()
+            },
         );
         let performance = kit::card_of(k, |k| {
             vec![kit::dropdown_row(
                 k,
                 "advanced-game-mode",
                 crate::i18n::tr("game-mode"),
-                Some(crate::i18n::tr("game-mode-description")),
+                Some(crate::i18n::tr(if cfg!(windows) {
+                    "game-mode-description"
+                } else {
+                    "linux-game-mode-description"
+                })),
                 GameMode::ALL
                     .iter()
                     .map(|mode| SharedString::from(mode.label()))
@@ -303,9 +311,13 @@ impl SettingsWindow {
             let Ok(Ok(Some(path))) = prompt.await else {
                 return;
             };
-            let result = crate::platform::paths::settings()
-                .and_then(|current| Settings::read(&current))
-                .and_then(|settings| settings.save(&path));
+            let Ok(settings) = this.update(cx, |this, _| this.settings.clone()) else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move { settings.save(&path) })
+                .await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => this.show_notice(crate::i18n::tr("settings-exported"), cx),
                 Err(error) => {
@@ -380,10 +392,8 @@ impl SettingsWindow {
         });
         let reset = Self::h(cx, |this, (), window, cx| {
             this.confirm_reset = false;
-            let settings = Settings::default();
-            let replacement = settings.clone();
-            let outcome = crate::settings::store::queue_fallible(move |current| {
-                *current = replacement;
+            let outcome = crate::settings::store::queue_fallible(|current| {
+                *current = Settings::default();
                 Ok(())
             });
             cx.spawn_in(window, async move |this, cx| {
@@ -391,10 +401,9 @@ impl SettingsWindow {
                     .background_executor()
                     .spawn(async move { crate::settings::store::wait(outcome) })
                     .await;
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = this.update_in(cx, |_, window, cx| {
                     match result {
                         Ok(()) => {
-                            this.settings = settings;
                             // Resetting returns to the same first-launch path as a
                             // new install; onboarding replaces this window.
                             window.remove_window();

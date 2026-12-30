@@ -356,9 +356,7 @@ fn is_https(url: &str) -> bool {
 /// Images must live next to the summary: a plain relative path without
 /// parent segments, query or scheme.
 pub(crate) fn is_release_relative(src: &str) -> bool {
-    !src.is_empty()
-        && !src.contains(['\\', '?', '#', ':'])
-        && !src.starts_with('/')
+    !src.contains(['\\', '?', '#', ':'])
         && src
             .split('/')
             .all(|segment| !segment.is_empty() && segment != "." && segment != "..")

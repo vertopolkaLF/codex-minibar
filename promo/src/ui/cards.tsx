@@ -5,7 +5,7 @@ import { Layout, Pace, Quota, Strings } from "../data";
 
 const RESET_ICON = "fluent-arrow-clockwise-dashes-16-regular";
 
-const titleOf = (q: Quota, s: Strings) =>
+export const titleOf = (q: Quota, s: Strings) =>
   (q.title === "session" ? s.session : q.title === "weekly" ? s.weekly : q.title).toUpperCase();
 
 export const PaceStatus: React.FC<{ pace?: Pace; p: Palette; s: Strings }> = ({ pace, p, s }) => {
@@ -35,7 +35,7 @@ export const PaceStatus: React.FC<{ pace?: Pace; p: Palette; s: Strings }> = ({ 
   );
 };
 
-const ResetStatus: React.FC<{ value: string; p: Palette; size?: number }> = ({ value, p, size = 14 }) => (
+export const ResetStatus: React.FC<{ value: string; p: Palette; size?: number }> = ({ value, p, size = 14 }) => (
   <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
     <Icon name={RESET_ICON} size={size === 14 ? 14 : 12} color={p.textSecondary} />
     <T size={size} color={p.textPrimary}>
@@ -46,7 +46,7 @@ const ResetStatus: React.FC<{ value: string; p: Palette; size?: number }> = ({ v
 
 /// Accent fill across the card, interval ticks on the bottom edge and the
 /// pace marker on the top edge (compact_progress_layers).
-const FillLayers: React.FC<{ q: Quota; p: Palette; fill: number }> = ({ q, p, fill }) => (
+export const FillLayers: React.FC<{ q: Quota; p: Palette; fill: number; color?: string; pace?: boolean }> = ({ q, p, fill, color = p.accent, pace = true }) => (
   <>
     {fill > 0 && (
       <div
@@ -61,7 +61,7 @@ const FillLayers: React.FC<{ q: Quota; p: Palette; fill: number }> = ({ q, p, fi
             position: "absolute",
             inset: 0,
             borderRadius: p.cardRadius - 1,
-            background: `color-mix(in srgb, ${p.accent} 20%, transparent)`,
+            background: `color-mix(in srgb, ${color} 20%, transparent)`,
           }}
         />
       </div>
@@ -77,7 +77,7 @@ const FillLayers: React.FC<{ q: Quota; p: Palette; fill: number }> = ({ q, p, fi
         ))}
       </div>
     )}
-    {q.pace && (
+    {pace && q.pace && (
       <div
         style={{
           position: "absolute",
@@ -118,12 +118,12 @@ export const QuotaCard: React.FC<CardProps> = ({ q, p, s, fill, style }) => {
                 {titleOf(q, s)}
               </T>
               <T size={14} color={p.accent} weight={600}>
-                {s.left(q.left)}
+                {q.notStarted ? s.notStarted : s.left(q.left)}
               </T>
             </div>
             <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 2 }}>
               <PaceStatus pace={q.pace} p={p} s={s} />
-              <ResetStatus value={q.reset} p={p} />
+              {!q.notStarted && <ResetStatus value={q.reset} p={p} />}
             </div>
           </>
         ) : (
@@ -133,9 +133,9 @@ export const QuotaCard: React.FC<CardProps> = ({ q, p, s, fill, style }) => {
             </T>
             <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
               <T size={14} color={p.accent} weight={600}>
-                {s.left(q.left)}
+                {q.notStarted ? s.notStarted : s.left(q.left)}
               </T>
-              <ResetStatus value={q.reset} p={p} />
+              {!q.notStarted && <ResetStatus value={q.reset} p={p} />}
             </div>
           </>
         )}
@@ -164,10 +164,14 @@ export const QuotaLine: React.FC<CardProps> = ({ q, p, s, fill, style }) => (
       <PaceStatus pace={q.pace} p={p} s={s} />
       <div style={{ flex: 1 }} />
       <T size={14} color={p.accent} weight={600}>
-        {s.left(q.left)}
+        {q.notStarted ? s.notStarted : s.left(q.left)}
       </T>
-      <div style={{ width: 4 }} />
-      <ResetStatus value={q.reset} p={p} size={12} />
+      {!q.notStarted && (
+        <>
+          <div style={{ width: 4 }} />
+          <ResetStatus value={q.reset} p={p} size={12} />
+        </>
+      )}
     </div>
   </div>
 );
@@ -296,9 +300,9 @@ export const QuotaTile: React.FC<CardProps> = ({ q, p, s, fill, style }) => (
       </div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <T size={14} color={p.accent} weight={600}>
-          {q.left}%
+          {q.notStarted ? s.notStarted : `${q.left}%`}
         </T>
-        <ResetStatus value={q.reset} p={p} size={12} />
+        {!q.notStarted && <ResetStatus value={q.reset} p={p} size={12} />}
       </div>
     </div>
   </div>

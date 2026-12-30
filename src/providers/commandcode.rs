@@ -19,6 +19,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use super::http::number;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use directories::BaseDirs;
@@ -76,9 +77,11 @@ const PLANS: &[(&str, &str, f64)] = &[
 #[derive(Clone)]
 pub struct CommandCodeClient {
     agent: ureq::Agent,
+    rate_limited: bool,
     provider: ProviderId,
     /// Parsed session logs keyed by path, reused while a file is unchanged.
     sessions: HashMap<PathBuf, SessionLog>,
+    scanned_generation: Option<u64>,
 }
 
 impl CommandCodeClient {
@@ -87,6 +90,8 @@ impl CommandCodeClient {
             agent: ureq::AgentBuilder::new().timeout(REQUEST_TIMEOUT).build(),
             provider,
             sessions: HashMap::new(),
+            scanned_generation: None,
+            rate_limited: false,
         }
     }
 
@@ -109,6 +114,10 @@ impl CommandCodeClient {
 }
 
 impl LimitProvider for CommandCodeClient {
+    fn take_rate_limit_response(&mut self) -> bool {
+        std::mem::take(&mut self.rate_limited)
+    }
+
     fn read_limits(&mut self) -> Result<RateLimits> {
         let auth = load_auth()?;
         // The plan only sizes the monthly row, so its lookup runs alongside
@@ -126,6 +135,9 @@ impl LimitProvider for CommandCodeClient {
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Command Code plan lookup panicked")));
             (credits, subscription)
         });
+        self.rate_limited |= subscription
+            .as_ref()
+            .is_err_and(crate::platform::net::is_rate_limited_error);
         let credits = credits?;
         let subscription = subscription.unwrap_or_else(|error| {
             crate::platform::logger::info(format!("Command Code plan lookup failed: {error:#}"));
@@ -155,17 +167,21 @@ impl UsageProvider for CommandCodeClient {
         let Some(root) = projects_root() else {
             bail!("Command Code home directory is unavailable")
         };
-        let files = session_files(&root);
-        if released_sessions_match(&self.sessions, &files) {
+        let files = session_files(&root)?;
+        let generation = store::usage_clear_generation();
+        if self.scanned_generation == Some(generation)
+            && released_sessions_match(&self.sessions, &files)
+        {
             return self.load_cached_usage_statistics(history_days);
         }
-        // Records from the previous scan were dropped. Re-read every log so a
-        // changed file cannot be rolled up against empty siblings.
-        self.sessions.clear();
-        refresh_sessions(&mut self.sessions, &files);
-        let rollup = rollup(&self.sessions, Utc::now());
+        // Commit only complete scans. An unreadable sibling must not erase
+        // previously stored days or leave a partially refreshed set of stamps.
+        let mut sessions = refresh_sessions(&files)?;
+        let rollup = rollup(&sessions, Utc::now());
         store::with_store(|store| store.save_rollup(self.provider, &rollup, None))?;
-        release_session_records(&mut self.sessions);
+        release_session_records(&mut sessions);
+        self.sessions = sessions;
+        self.scanned_generation = Some(generation);
         Ok(statistics_from_daily(&rollup.daily, history_days))
     }
 }
@@ -456,15 +472,6 @@ fn percent(used: f64, limit: f64) -> u8 {
     (used / limit * 100.0).clamp(0.0, 100.0).round() as u8
 }
 
-fn number(value: Option<&Value>) -> Option<f64> {
-    match value? {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.trim().parse().ok(),
-        _ => None,
-    }
-    .filter(|value: &f64| value.is_finite())
-}
-
 /// Epoch seconds, epoch milliseconds, or RFC 3339. The API reports `0` for a
 /// window that has not started yet, which has no reset time.
 fn timestamp(value: Option<&Value>) -> Option<DateTime<Utc>> {
@@ -490,26 +497,34 @@ fn projects_root() -> Option<PathBuf> {
 
 /// Session transcripts, one folder per project. Checkpoint journals share the
 /// `.jsonl` extension but record file snapshots, not model responses.
-fn session_files(root: &Path) -> Vec<PathBuf> {
-    let Ok(projects) = fs::read_dir(root) else {
-        return Vec::new();
+fn session_files(root: &Path) -> Result<Vec<PathBuf>> {
+    let projects = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("read Command Code projects"),
     };
-    let mut files = projects
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .filter_map(|project| fs::read_dir(project).ok())
-        .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
-        .filter(|path| {
-            path.file_name()
+    let mut files = Vec::new();
+    for project in projects {
+        let project = project?.path();
+        if !fs::metadata(&project)?.is_dir() {
+            continue;
+        }
+        for entry in
+            fs::read_dir(&project).with_context(|| format!("read {}", project.display()))?
+        {
+            let path = entry?.path();
+            if path
+                .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| {
                     name.ends_with(".jsonl") && !name.ends_with(".checkpoints.jsonl")
                 })
-        })
-        .collect::<Vec<_>>();
-    files.sort();
-    files
+            {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -552,43 +567,24 @@ fn release_session_records(sessions: &mut HashMap<PathBuf, SessionLog>) {
     }
 }
 
-/// Re-reads only logs whose size or modification time changed, and forgets
-/// logs the CLI has deleted.
-fn refresh_sessions(sessions: &mut HashMap<PathBuf, SessionLog>, files: &[PathBuf]) {
-    let known = files.iter().collect::<HashSet<_>>();
-    sessions.retain(|path, _| known.contains(path));
-    for path in files {
-        let Ok(metadata) = fs::metadata(path) else {
-            sessions.remove(path);
-            continue;
-        };
-        let modified = metadata.modified().ok();
-        if sessions
-            .get(path)
-            .is_some_and(|log| log.len == metadata.len() && log.modified == modified)
-        {
-            continue;
-        }
-        match read_session(path) {
-            Ok((cwd, records)) => {
-                sessions.insert(
-                    path.clone(),
-                    SessionLog {
-                        len: metadata.len(),
-                        modified,
-                        cwd,
-                        records,
-                    },
-                );
-            }
-            Err(error) => {
-                crate::platform::logger::info(format!(
-                    "Command Code session log {} was skipped: {error:#}",
-                    path.display()
-                ));
-            }
-        }
-    }
+fn refresh_sessions(files: &[PathBuf]) -> Result<HashMap<PathBuf, SessionLog>> {
+    files
+        .iter()
+        .map(|path| {
+            let metadata =
+                fs::metadata(path).with_context(|| format!("inspect {}", path.display()))?;
+            let (cwd, records) = read_session(path)?;
+            Ok((
+                path.clone(),
+                SessionLog {
+                    len: metadata.len(),
+                    modified: metadata.modified().ok(),
+                    cwd,
+                    records,
+                },
+            ))
+        })
+        .collect()
 }
 
 fn read_session(path: &Path) -> Result<(Option<String>, Vec<UsageRecord>)> {
@@ -840,11 +836,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let launcher = directory.path().join("cmdc.cmd");
         fs::write(&launcher, b"fixture").unwrap();
-        #[cfg(not(windows))]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         assert_eq!(cli_available(Some(directory.path())), Some(launcher));
     }
 
@@ -872,10 +863,9 @@ mod tests {
             r#"{"role":"tool","content":[{"type":"tool-result","output":{"value":"no usage here"}}]}"#,
             RESPONSE,
         ]);
-        let files = session_files(root.path());
+        let files = session_files(root.path()).unwrap();
         assert_eq!(files.len(), 1);
-        let mut sessions = HashMap::new();
-        refresh_sessions(&mut sessions, &files);
+        let sessions = refresh_sessions(&files).unwrap();
         let log = &sessions[&files[0]];
         assert_eq!(log.cwd.as_deref(), Some(r"C:\Dev\app"));
         assert_eq!(log.records.len(), 1);
@@ -911,8 +901,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut sessions = HashMap::new();
-        refresh_sessions(&mut sessions, &session_files(root.path()));
+        let sessions = refresh_sessions(&session_files(root.path()).unwrap()).unwrap();
         let now = DateTime::parse_from_rfc3339("2026-10-16T18:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
@@ -927,18 +916,22 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_logs_are_not_reread_and_deleted_logs_are_forgotten() {
+    fn changed_and_deleted_siblings_invalidate_released_sessions() {
         let root = transcript(&[SESSION, RESPONSE]);
-        let files = session_files(root.path());
-        let mut sessions = HashMap::new();
-        refresh_sessions(&mut sessions, &files);
-        // A cached entry that disagrees with the file proves it was reused.
-        sessions.get_mut(&files[0]).unwrap().records.clear();
-        refresh_sessions(&mut sessions, &files);
-        assert!(sessions[&files[0]].records.is_empty());
-
-        refresh_sessions(&mut sessions, &[]);
-        assert!(sessions.is_empty());
+        let sibling = root.path().join("c-dev-app/b.jsonl");
+        fs::write(&sibling, RESPONSE).unwrap();
+        let files = session_files(root.path()).unwrap();
+        let mut sessions = refresh_sessions(&files).unwrap();
+        assert!(!released_sessions_match(&sessions, &files));
+        release_session_records(&mut sessions);
+        assert!(released_sessions_match(&sessions, &files));
+        fs::write(&sibling, "").unwrap();
+        assert!(!released_sessions_match(&sessions, &files));
+        fs::remove_file(&sibling).unwrap();
+        assert!(refresh_sessions(&files).is_err());
+        let remaining = session_files(root.path()).unwrap();
+        assert!(!released_sessions_match(&sessions, &remaining));
+        assert_eq!(refresh_sessions(&remaining).unwrap().len(), 1);
     }
 
     #[test]

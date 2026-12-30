@@ -482,6 +482,7 @@ void main() {
   const systemTheme = window.matchMedia("(prefers-color-scheme: light)");
   let themeTransitionTimer = 0;
 
+  let manualTheme = false;
   const setTheme = (theme, persist = false) => {
     const themeChanged = document.documentElement.dataset.theme !== theme;
     if (themeChanged) {
@@ -493,7 +494,10 @@ void main() {
     }
     document.documentElement.dataset.theme = theme;
     heroShader?.setTheme(theme);
-    if (persist) localStorage.setItem("codex-minibar-theme", theme);
+    if (persist) {
+      manualTheme = true;
+      try { localStorage.setItem("codex-minibar-theme", theme); } catch { /* Session only. */ }
+    }
     if (!themeToggle) return;
 
     const nextTheme = theme === "light" ? "dark" : "light";
@@ -509,7 +513,8 @@ void main() {
   });
 
   systemTheme.addEventListener("change", (event) => {
-    if (localStorage.getItem("codex-minibar-theme")) return;
+    if (manualTheme) return;
+    try { if (localStorage.getItem("codex-minibar-theme")) return; } catch { /* Storage disabled. */ }
     setTheme(event.matches ? "light" : "dark");
   });
 
@@ -522,25 +527,14 @@ void main() {
   window.addEventListener("scroll", onScroll, { passive: true });
 
   if (toggle && mobileNav) {
-    toggle.addEventListener("click", () => {
-      const open = mobileNav.hasAttribute("hidden");
-      if (open) {
-        mobileNav.removeAttribute("hidden");
-        toggle.setAttribute("aria-expanded", "true");
-        toggle.setAttribute("aria-label", "Close menu");
-      } else {
-        mobileNav.setAttribute("hidden", "");
-        toggle.setAttribute("aria-expanded", "false");
-        toggle.setAttribute("aria-label", "Open menu");
-      }
-    });
-
+    const setMenuOpen = (open) => {
+      mobileNav.hidden = !open;
+      toggle.setAttribute("aria-expanded", String(open));
+      toggle.setAttribute("aria-label", open ? "Close menu" : "Open menu");
+    };
+    toggle.addEventListener("click", () => setMenuOpen(mobileNav.hidden));
     mobileNav.querySelectorAll("a").forEach((link) => {
-      link.addEventListener("click", () => {
-        mobileNav.setAttribute("hidden", "");
-        toggle.setAttribute("aria-expanded", "false");
-        toggle.setAttribute("aria-label", "Open menu");
-      });
+      link.addEventListener("click", () => setMenuOpen(false));
     });
   }
 
@@ -595,10 +589,6 @@ void main() {
     if (trayDemoPlayed || !desk || !demoCursor || !trayTarget || !popupMock) return;
     trayDemoPlayed = true;
 
-    if (reduceMotion) {
-      setPopupOpen(true);
-      return;
-    }
 
     trayDemoBusy = true;
 
@@ -641,10 +631,6 @@ void main() {
   };
 
   const onHeroVisualVisible = () => {
-    if (reduceMotion) {
-      setPopupOpen(true);
-      return;
-    }
     window.setTimeout(playTrayDemo, 480);
   };
 

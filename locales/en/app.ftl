@@ -46,19 +46,16 @@ unlimited = Unlimited
 # src/ui/popup_window/ui/activity.rs
 unavailable = Unavailable
 
-# src/ui/popup_window/formatting.rs
 days-d-hours-h = { $days }d { $hours }h
 
 # src/ui/popup_window/formatting.rs
 days-d = { $days }d
 
-# src/ui/popup_window/formatting.rs
 hours-h-minutes-m = { $hours }h { $minutes }m
 
 # src/ui/popup_window/formatting.rs
 hours-h = { $hours }h
 
-# src/ui/popup_window/formatting.rs
 minutes-m = { $minutes }m
 
 # src/ui/popup_window/formatting.rs
@@ -71,7 +68,10 @@ just-now = just now
 seconds-seconds-ago = { $seconds } seconds ago
 
 # src/ui/popup_window/formatting.rs
-minutes-ago = { $v0 } minutes ago
+minutes-ago = { $v0 ->
+    [one] { $v0 } minute ago
+   *[other] { $v0 } minutes ago
+    }
 
 # src/ui/popup_window/formatting.rs
 updated-elapsed = Updated { $elapsed }
@@ -249,9 +249,6 @@ usage = Usage:
 remove-key = Remove key
 
 # src/ui/popup_window/ui/cards.rs
-msg-1-banked-reset = 1 Banked Reset
-
-# src/ui/popup_window/ui/cards.rs
 count-banked-resets = { $count ->
     [one] { $count } Reset
    *[other] { $count } Resets
@@ -323,7 +320,6 @@ usage-stats = Usage Stats
 # src/ui/popup_window/ui/usage.rs
 loading-usage = Loading usage…
 
-# src/ui/settings_window/window.rs
 update-failed = Update failed
 
 # src/ui/popup_window/ui/root.rs
@@ -908,8 +904,6 @@ use-two-columns = Use two columns
 
 # src/ui/settings_window/customize.rs
 several-accounts-of-one-provider = Several accounts of one provider
-follow-t3-code-accounts = Add T3 Code accounts automatically
-follow-t3-code-accounts-description = Each Antigravity account you sign in to in T3 Code gets its own instance here, named as in T3 Code.
 
 # src/ui/settings_window/customize.rs
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = Separate tabs gives every instance its own tab. Grouped shows one tab per provider, with an account switcher or every account stacked.
@@ -978,13 +972,11 @@ choose-which-cards-this-account-shows-on-home-and-on-its-own-tab = Choose which 
 # src/ui/settings_window/customize.rs
 choose-which-cards-this-account-shows-on-its-own-tab-turn-on-show = Choose which cards this account shows on its own tab. Turn on Show on Home to pick Home cards.
 
-# src/ui/settings_window/general.rs
 msg-30-seconds = 30 seconds
 
 # src/ui/settings_window/general.rs
 msg-1-minute = 1 minute
 
-# src/ui/settings_window/general.rs
 msg-2-minutes = 2 minutes
 
 # src/ui/settings_window/general.rs
@@ -1011,10 +1003,8 @@ start-with-windows = Start with Windows
 # src/ui/settings_window/general.rs
 open-codex-minibar-in-the-tray-when-you-sign-in = Open Codex Minibar in the tray when you sign in.
 
-# src/ui/settings_window/onboarding.rs
 refresh-interval = Refresh interval
 
-# src/ui/settings_window/general.rs
 how-often-this-instance-s-quotas-are-read = How often this instance's quotas are read. Longer intervals avoid provider rate limits.
 
 # src/ui/settings_window/general.rs
@@ -1053,10 +1043,8 @@ msg-1-hour = 1 hour
 # src/ui/settings_window/general.rs
 msg-3-hours = 3 hours
 
-# src/ui/settings_window/general.rs
 msg-2-hours = 2 hours
 
-# src/ui/settings_window/general.rs
 msg-5-hours = 5 hours
 
 # src/ui/settings_window/general.rs
@@ -1216,7 +1204,7 @@ when-5-hour-remaining-hits = When 5-hour remaining hits { $v0 }%
 when-weekly-remaining-hits = When weekly remaining hits { $v0 }%
 
 # src/ui/settings_window/onboarding.rs
-low-usage = Low usage
+low-usage = Low remaining quota
 
 # src/ui/settings_window/notifications.rs
 shows-a-notification-once-per-window-when-the-remaining-share-dro = Shows a notification once per window when the remaining share drops to the threshold.
@@ -1856,108 +1844,78 @@ none = None
 # src/ui/settings_window/providers/page.rs
 add-key = Add key
 
-# src/ui/settings_window/providers.rs
 openrouter-account-credentials-are-configured = OpenRouter account credentials are configured
 
 # src/ui/settings_window/providers.rs
 saved-api-key = Saved API key
 
-# src/ui/settings_window/providers.rs
 saved-credential = Saved credential
 
-# src/ui/settings_window/providers.rs
 opencode-auth-json-or-local-database = OpenCode auth.json or local database
 
 # src/ui/settings_window/providers.rs
 that-doesn-t-look-like-an-openrouter-key-keys-start-with-sk-or = That doesn't look like an OpenRouter key. Keys start with sk-or-.
 
-# src/ui/settings_window/providers.rs
 codex-cli-folder = Codex CLI folder
 
-# src/ui/settings_window/providers.rs
 claude-code-cli-folder = Claude Code CLI folder
 
-# src/ui/settings_window/providers.rs
 cursor-app-folder = Cursor app folder
 grok-build-app-folder = Grok Build app folder
 
-# src/ui/settings_window/providers.rs
 grok-cli-folder = Grok CLI folder
 
-# src/ui/settings_window/providers.rs
 command-code-cli-folder = Command Code CLI folder
 
-# src/ui/settings_window/providers.rs
 kiro-ide-folder = Kiro IDE folder
 
-# src/ui/settings_window/providers.rs
 kiro-crew-app-path = Kiro Crew app path
 
-# src/ui/settings_window/providers.rs
 kiro-cli-folder = Kiro CLI folder
 
-# src/ui/settings_window/providers.rs
 reads-the-signed-in-codex-cli-or-desktop-app = Reads the signed-in Codex CLI or desktop app.
 
-# src/ui/settings_window/providers.rs
 reads-your-existing-claude-code-login = Reads your existing Claude Code login.
 
-# src/ui/settings_window/providers.rs
 reads-the-signed-in-cursor-app-for-this-billing-cycle = Reads the signed-in Cursor app for this billing cycle.
 grok-build-billing-description = Reads the signed-in Grok Build app for this billing cycle.
 
-# src/ui/settings_window/providers.rs
 reads-zen-auth-and-local-opencode-history = Reads Zen auth and local OpenCode history.
 
-# src/ui/settings_window/providers.rs
 reads-go-quota-windows-and-local-opencode-history = Reads Go quota windows and local OpenCode history.
 
-# src/ui/settings_window/providers.rs
 reads-api-key-usage-and-spend-limits-a-management-key-also-enable = Reads API-key usage and spend limits. A management key also enables usage history and credit balance.
 
-# src/ui/settings_window/providers.rs
 reads-subscription-quota-from-your-existing-official-agy-windows = Reads subscription quota from your existing official agy Windows sign-in.
 
-# src/ui/settings_window/providers.rs
 reads-supergrok-subscription-credits-from-your-existing-official = Reads SuperGrok subscription credits from your existing official Grok CLI sign-in.
 
-# src/ui/settings_window/providers.rs
 reads-command-code-5h-weekly-and-monthly-credits-from-your-existin = Reads Command Code 5-hour, weekly, and monthly credits from your existing official CLI sign-in.
 reads-workbuddy-token-history-from-your-local-workbuddy-transcripts = Reads token history from your local WorkBuddy session transcripts.
 
-# src/ui/settings_window/providers.rs
 fetches-kiro-s-live-monthly-credits-with-its-shared-sign-in-recog = Fetches Kiro's live monthly credits with its shared sign-in; recognizes IDE, Crew, and CLI installs.
 
-# src/ui/settings_window/providers.rs
 codex-desktop-app = Codex desktop app
 
-# src/ui/settings_window/providers.rs
 codex-cli = Codex CLI
 
-# src/ui/settings_window/providers.rs
 claude-desktop-app = Claude desktop app
 
-# src/ui/settings_window/providers.rs
 claude-code-cli = Claude Code CLI
 
-# src/ui/settings_window/providers.rs
 cursor-app = Cursor app
 grok-build-app = Grok Build app
 
-# src/ui/settings_window/providers.rs
 antigravity-app = Antigravity app
 antigravity-profile-folder = Antigravity profile folder
 antigravity-default-profile = Leave blank to use the default agy sign-in, or select the GEMINI_HOME of a signed-in profile.
 antigravity-isolated-profile = Select a signed-in T3 Code profile, or set GEMINI_HOME to this folder and run agy acp --login in SSH mode.
 antigravity-renewal-failed = Antigravity profile session expired and agy could not renew it; open this account in T3 Code or run agy acp with this profile
 
-# src/ui/settings_window/providers.rs
 grok-cli = Grok CLI
 
-# src/ui/settings_window/providers.rs
 command-code-cli = Command Code CLI
 
-# src/ui/settings_window/providers.rs
 kiro-ide = Kiro IDE
 
 # src/ui/settings_window/providers.rs
@@ -2137,196 +2095,133 @@ now-running-version = Now running { $version }.
 # src/usage/overview.rs
 past-24h = Past 24h
 
-# application
 language = Language
 
-# application
 applies-immediately-to-every-app-window-and-notification-auto-fol = Applies immediately to every app window and notification. Auto follows the Windows display language.
 
-# application
 auto-windows = Auto (Windows)
 
-# application
-english = English
-
-# application
-msg-russian = Русский
-
-# application
 codex-minibar-settings = Codex Minibar Settings
 
-# application
 welcome-to-codex-minibar = Welcome to Codex Minibar
 
-# application
 exit = Exit
 
-# application
 update-available-67fd3a = Update Available
 
-# application
 name-weekly = { $name } weekly
 
-# application
 tokens-94e0b9 = { $v0 }: { $v1 } tokens
 
-# application
 requests-priced = { $v0 ->
     [one] { $v0 } request · { $v1 } priced
    *[other] { $v0 } requests · { $v1 } priced
     }
 
-# application
 requests = { $v0 ->
-    [one] { $v0 } requests
+    [one] { $v0 } request
    *[other] { $v0 } requests
     }
 
-# application
 credits-338f52 = CREDITS
 
-# application
 cloud-session-credits = CLOUD SESSION CREDITS
 
-# application
 name-login-expires-in-days-left = { $days_left ->
     [one] { $name } login expires in { $days_left } day
    *[other] { $name } login expires in { $days_left } days
     }
 
-# application
 name-error = { $name } error
 
-# application
 sessions = { $v0 ->
     [one] { $v0 } session
    *[other] { $v0 } sessions
     }
 
-# application
 api-estimate = API estimate
 
-# application
 start-to-end = { $start } to { $end }
 
-# application
 to = { $v0 } to { $v1 }
 
-# application
 share-1-of-other = { $share }% of { $v0 } · { $other }
 
-# application
 excluded-other = Excluded · { $other }
 
-# application
 exclude-from-usage-stats = Click to exclude from usage stats
 
-# application
 include-in-usage-stats = Click to include in usage stats
 
-# application
 cost-885dc4 = cost
 
-# application
 tokens-339143 = tokens
 
-# application
 sessions-0e5e29 = { $v0 ->
     [one] · { $v0 } session
    *[other] · { $v0 } sessions
     }
 
-# application
 api-key = API key
 
-# application
 api-keys = API keys
 
-# application
 name-deleted = { $name } deleted.
 
-# application
 openrouter-api-key-no-longer-exists = OpenRouter API key no longer exists
 
-# application
 openrouter-account-no-longer-exists = OpenRouter account no longer exists
 
-# application
 credit = { $v0 } credit
 
-# application
 agy-cli-folder = agy CLI folder
 
-# application
 folder-with-codex-exe-codex-cmd-or-codex-ps1-leave-empty-to-find = Folder with codex.exe, codex.cmd, or codex.ps1. Leave empty to find it automatically.
 
-# application
 folder-with-claude-exe-claude-cmd-or-claude-ps1-leave-empty-to-fi = Folder with claude.exe, claude.cmd, or claude.ps1. Leave empty to find it automatically.
 
-# application
 folder-with-cursor-exe-leave-empty-to-find-it-automatically-usage = Folder with Cursor.exe. Leave empty to find it automatically. Usage still comes from the signed-in profile.
 
-# application
 folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = Folder with agy.exe, agy.cmd, or agy.ps1. Leave empty to find it automatically.
 
-# application
 folder-with-grok-exe-grok-cmd-or-grok-ps1-leave-empty-to-find-it = Folder with grok.exe, grok.cmd, or grok.ps1. Leave empty to find it automatically.
 
-# src/ui/settings_window/providers.rs
 folder-with-cmdc-cmd-or-cmdc-ps1-leave-empty-to-find-it-automati = Folder with cmdc.cmd or cmdc.ps1. Leave empty to find it automatically.
 
-# application
 folder-containing-kiro-exe-or-the-executable-itself-leave-empty-t = Folder containing Kiro.exe, or the executable itself. Leave empty to find it automatically.
 
-# application
 folder-containing-kirocrew-exe-or-the-executable-itself-leave-emp = Folder containing KiroCrew.exe, or the executable itself. Leave empty to detect per-user and all-users installs automatically.
 
-# application
 folder-containing-kiro-cli-exe-or-the-executable-itself-leave-emp = Folder containing kiro-cli.exe, or the executable itself. Leave empty to find it automatically.
 
-# application
 off-45080e = { $v0 } (off)
 
-# application
 each-widget-is-one-icon-in-the-notification-area-indicators-show = Each widget is one icon in the notification area. Indicators show a provider's quota as numbers, bars, rings or a reset clock.
 
-# application
 a-reset-clock-follows-one-quota = A reset clock follows one quota.
 
-# application
 ai-tool = AI tool
 
-# application
 msg-7-days = 7 days
 
-# application
 msg-30-days = 30 days
 
-# application
 msg-90-days = 90 days
 
-# application
 yellow = Yellow
 
-# application
 custom = Custom
 
-# application
 not-available-for-manual-credentials-switch-source-to-config-fold = Not available for manual credentials. Switch Source to Config folder.
 
-# application
 opencode-s-local-history-is-tracked-by-the-first-opencode-instanc = OpenCode's local history is tracked by the first OpenCode instance.
 
-# application
 this-provider-has-no-local-usage-history = This provider has no local usage history.
 
-# application
 this-provider-has-no-session-window-to-start = This provider has no session window to start.
 
-# application
 this-provider-does-not-use-a-config-folder = This provider does not use a config folder.
 
-# application
 could-not-save-provider-settings-error-restoring-its-previous-cre = Could not save provider settings ({ $error }); restoring its previous credential also failed ({ $rollback_error }).
 
 # API key count in the provider header.
@@ -2898,7 +2793,6 @@ game-mode-off-body = Back to normal checks and notifications
 # src/ui/settings_window/command_palette.rs
 command-palette = Command Palette
 
-# src/ui/settings_window/command_palette.rs
 stream-deck = Stream Deck
 
 # src/ui/settings_window/command_palette.rs
@@ -2973,13 +2867,10 @@ before-when = Before { $when }
 # src/ui/popup_window/ui/cards.rs
 time-ago = { $time } ago
 
-# src/ui/popup_window/ui/cards.rs
 new-codex-banked-reset-info = New Codex banked reset info
 
-# src/ui/popup_window/ui/cards.rs
 a-possible-codex-reset-is-expected-before-when-within-countdown = A possible Codex reset is expected before { $when } (within { $countdown })
 
-# src/ui/popup_window/ui/cards.rs
 label-possible-reset-before-when-within-countdown = { $label }: possible reset before { $when } (within { $countdown })
 
 # src/ui/popup_window/ui/cards.rs
@@ -3007,7 +2898,6 @@ popup-placement-bottom-center = Bottom center
 popup-placement-bottom-right = Bottom right
 linux-popup-placement-description = Where the popup opens on the screen.
 linux-popup-placement-wayland = Wayland desktops choose where windows open, so this only applies in X11 sessions.
-popup-drag-header = Drag to move
 popup-close = Close panel
 
 show-popup-action-bar = Show popup action bar
@@ -3118,7 +3008,6 @@ linux-runs-claude-code-s-own-login-for-name-with-its-config-folder-as-c = Runs C
 
 # src/ui/settings_window/advanced.rs
 linux-add-a-game-description = Games launched by Steam and games in Steam or Heroic libraries are detected on their own. Add any other program here.
-# src/ui/settings_window/providers.rs
 linux-reads-subscription-quota-from-your-existing-official-agy-windows = Reads subscription quota from your existing official agy sign-in.
 linux-folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = Folder with the agy executable. Leave empty to find it automatically.
 
@@ -3190,7 +3079,7 @@ create-account-group = Create group
 account-group-required = Enter a group name and select at least one available account.
 account-group-exists = This provider already has a group with that name.
 disband-account-group = Disband group
-disband-account-group-confirm = Group "{$name}" will be removed. All {$count} accounts will remain available individually, keeping their settings and usage history. Widgets linked to this group will be disabled.
+disband-account-group-confirm = Group "{$name}" will be removed. Accounts ({$count}) will remain available individually, keeping their settings and usage history. Widgets linked to this group will be disabled.
 account-group-disbanded = Group "{$name}" disbanded
 account-group-shared = Shared (default)
 account-group-standalone = Standalone
@@ -3254,3 +3143,11 @@ using-github-cli-sign-in = Using the GitHub CLI sign-in
 kimi-code-cli-sign-in = Kimi Code CLI sign-in
 using-kimi-code-cli-sign-in = Using the Kimi Code CLI sign-in
 optional-only-needed-without-kimi-cli-or-env = Optional. Only needed without a Kimi Code CLI sign-in or KIMI_CODE_API_KEY.
+
+linux-game-mode-description = Checks limits and usage less often, runs at low priority and pauses notifications. Automatic turns it on while a detected game is running.
+linux-kiro-crew-folder-hint = Select the Kiro Crew executable. Automatic detection is unavailable on Linux.
+linux-codex-folder-hint = Folder containing codex. Leave empty for automatic detection.
+linux-claude-folder-hint = Folder containing claude. Leave empty for automatic detection.
+linux-cursor-folder-hint = Folder containing cursor. Leave empty for automatic detection.
+linux-kiro-folder-hint = Folder containing kiro. Leave empty for automatic detection.
+linux-kiro-cli-folder-hint = Folder containing kiro-cli. Leave empty for automatic detection.

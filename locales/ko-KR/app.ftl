@@ -46,19 +46,16 @@ unlimited = 무제한
 # src/ui/popup_window/ui/activity.rs
 unavailable = 사용할 수 없음
 
-# src/ui/popup_window/formatting.rs
 days-d-hours-h = { $days }일 { $hours }시간
 
 # src/ui/popup_window/formatting.rs
 days-d = { $days }일
 
-# src/ui/popup_window/formatting.rs
 hours-h-minutes-m = { $hours }시간 { $minutes }분
 
 # src/ui/popup_window/formatting.rs
 hours-h = { $hours }시간
 
-# src/ui/popup_window/formatting.rs
 minutes-m = { $minutes }분
 
 # src/ui/popup_window/formatting.rs
@@ -249,9 +246,6 @@ usage = 사용량:
 remove-key = 키 제거
 
 # src/ui/popup_window/ui/cards.rs
-msg-1-banked-reset = 적립된 재설정 1회
-
-# src/ui/popup_window/ui/cards.rs
 count-banked-resets = 적립된 재설정 { $count }회
 
 # src/ui/popup_window/ui/cards.rs
@@ -320,7 +314,6 @@ usage-stats = 사용 통계
 # src/ui/popup_window/ui/usage.rs
 loading-usage = 사용량 로드 중…
 
-# src/ui/settings_window/window.rs
 update-failed = 업데이트 실패
 
 # src/ui/popup_window/ui/root.rs
@@ -823,7 +816,7 @@ no-themes-found = 색상 테마를 찾을 수 없습니다.
 open-vsx-load-failed = Open VSX에서 테마를 로드할 수 없습니다.
 open-vsx-retry = 재시도
 open-vsx-preview-loading = 미리보기 로드 중...
-open-vsx-preview-hint = 팝업에서 미리 보려면 테마를 클릭하세요. 설치하면 전체 팩이 유지됩니다. 테마의 다운로드 버튼은 해당 버튼만 유지합니다.
+open-vsx-preview-hint = 팝업에서 미리 보려면 테마를 클릭하세요. 설치하면 전체 팩이 유지됩니다. 테마의 다운로드 버튼은 해당 테마만 유지합니다.
 open-vsx-preview-empty = 이 확장은 색상 테마를 제공하지 않습니다.
 open-vsx-install = 설치
 open-vsx-install-one = 이 테마만 설치
@@ -905,8 +898,6 @@ use-two-columns = 두 열 사용
 
 # src/ui/settings_window/customize.rs
 several-accounts-of-one-provider = 한 공급자의 여러 계정
-follow-t3-code-accounts = T3 Code 계정 자동 추가
-follow-t3-code-accounts-description = T3 Code에서 로그인한 Antigravity 계정마다 T3 Code와 같은 이름의 인스턴스가 여기에 추가됩니다.
 
 # src/ui/settings_window/customize.rs
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = 별도의 탭은 모든 인스턴스에 자체 탭을 제공합니다. 그룹화됨에는 공급자당 하나의 탭이 표시되며 계정 전환기 또는 모든 계정이 누적됩니다.
@@ -975,13 +966,11 @@ choose-which-cards-this-account-shows-on-home-and-on-its-own-tab = 이 계정이
 # src/ui/settings_window/customize.rs
 choose-which-cards-this-account-shows-on-its-own-tab-turn-on-show = 이 계정이 자체 탭에 표시할 카드를 선택하세요. 홈 카드를 선택하려면 홈에 표시를 켜세요.
 
-# src/ui/settings_window/general.rs
 msg-30-seconds = 30초
 
 # src/ui/settings_window/general.rs
 msg-1-minute = 1분
 
-# src/ui/settings_window/general.rs
 msg-2-minutes = 2분
 
 # src/ui/settings_window/general.rs
@@ -1008,10 +997,8 @@ start-with-windows = Windows 시작 시 실행
 # src/ui/settings_window/general.rs
 open-codex-minibar-in-the-tray-when-you-sign-in = 로그인 시 트레이에서 Codex Minibar를 엽니다.
 
-# src/ui/settings_window/onboarding.rs
 refresh-interval = 새로 고침 간격
 
-# src/ui/settings_window/general.rs
 how-often-this-instance-s-quotas-are-read = 이 인스턴스의 할당량을 읽는 빈도입니다. 간격이 길수록 공급자 비율 제한이 발생하지 않습니다.
 
 # src/ui/settings_window/general.rs
@@ -1050,10 +1037,8 @@ msg-1-hour = 1시간
 # src/ui/settings_window/general.rs
 msg-3-hours = 3시간
 
-# src/ui/settings_window/general.rs
 msg-2-hours = 2시간
 
-# src/ui/settings_window/general.rs
 msg-5-hours = 5시간
 
 # src/ui/settings_window/general.rs
@@ -1213,7 +1198,7 @@ when-5-hour-remaining-hits = 5시간 잔여 한도가 { $v0 }%에 도달할 때
 when-weekly-remaining-hits = 주간 잔여 한도가 { $v0 }%에 도달할 때
 
 # src/ui/settings_window/onboarding.rs
-low-usage = 사용량이 적음
+low-usage = 잔여 한도 부족
 
 # src/ui/settings_window/notifications.rs
 shows-a-notification-once-per-window-when-the-remaining-share-dro = 잔여 비율이 기준값까지 떨어지면 한도 기간마다 한 번 알림을 표시합니다.
@@ -1347,7 +1332,7 @@ how-to-view-cookies-in-chrome = Chrome에서 쿠키를 보는 방법
 a-cookie-header-containing-sessionkey-also-works-when-the-session = sessionKey가 포함된 쿠키 헤더도 작동합니다. 세션이 만료되면 여기에 새로운 세션을 붙여넣으세요.
 
 # src/ui/settings_window/providers/dialog.rs
-use-the-access-token-from-a-claude-code-subscription-login-miniba = Claude Code 구독 로그인의 액세스 토큰을 사용합니다. Minibar는 붙여넣은 토큰을 새로 고칠 수 없습니다. 가능하다면 Source: Config 폴더를 선호하세요.
+use-the-access-token-from-a-claude-code-subscription-login-miniba = Claude Code 구독 로그인의 액세스 토큰을 사용합니다. Minibar는 붙여넣은 토큰을 새로 고칠 수 없습니다. 가능하면 소스에서 구성 폴더를 선택하세요.
 
 # src/ui/settings_window/providers/dialog.rs
 copy-only-claudeaioauth-accesstoken-starts-with-sk-ant-oat-from-t = 해당 로그인의 .credentials.json에서 claudeAiOauth.accessToken(sk-ant-oat로 시작)만 따옴표 없이 복사하세요. claude setup-token을 사용하지 마십시오. 사용 액세스 권한이 부족할 수 있습니다.
@@ -1853,107 +1838,77 @@ none = 없음
 # src/ui/settings_window/providers/page.rs
 add-key = 키 추가
 
-# src/ui/settings_window/providers.rs
 openrouter-account-credentials-are-configured = OpenRouter 계정 자격 증명이 구성되었습니다.
 
 # src/ui/settings_window/providers.rs
 saved-api-key = 저장된 API 키
 
-# src/ui/settings_window/providers.rs
 saved-credential = 저장된 자격 증명
 
-# src/ui/settings_window/providers.rs
 opencode-auth-json-or-local-database = OpenCode auth.json 또는 로컬 데이터베이스
 
 # src/ui/settings_window/providers.rs
 that-doesn-t-look-like-an-openrouter-key-keys-start-with-sk-or = OpenRouter 키가 아닌 것 같습니다. 키는 sk-or-로 시작합니다.
 
-# src/ui/settings_window/providers.rs
 codex-cli-folder = Codex CLI 폴더
 
-# src/ui/settings_window/providers.rs
 claude-code-cli-folder = Claude Code CLI 폴더
 
-# src/ui/settings_window/providers.rs
 cursor-app-folder = Cursor 앱 폴더
 grok-build-app-folder = Grok Build 앱 폴더
 
-# src/ui/settings_window/providers.rs
 grok-cli-folder = Grok CLI 폴더
 
-# src/ui/settings_window/providers.rs
 command-code-cli-folder = Command Code CLI 폴더
 
-# src/ui/settings_window/providers.rs
 kiro-ide-folder = Kiro IDE 폴더
 
-# src/ui/settings_window/providers.rs
 kiro-crew-app-path = Kiro Crew 앱 경로
 
-# src/ui/settings_window/providers.rs
 kiro-cli-folder = Kiro CLI 폴더
 
-# src/ui/settings_window/providers.rs
 reads-the-signed-in-codex-cli-or-desktop-app = 로그인된 Codex CLI 또는 데스크톱 앱을 읽습니다.
 
-# src/ui/settings_window/providers.rs
 reads-your-existing-claude-code-login = 기존 Claude Code 로그인을 읽습니다.
 
-# src/ui/settings_window/providers.rs
 reads-the-signed-in-cursor-app-for-this-billing-cycle = 이 청구 주기에 대해 로그인된 Cursor 앱을 읽습니다.
 grok-build-billing-description = 이 청구 주기에 대해 로그인된 Grok Build 앱을 읽습니다.
 
-# src/ui/settings_window/providers.rs
 reads-zen-auth-and-local-opencode-history = Zen 인증 및 로컬 OpenCode 기록을 읽습니다.
 
-# src/ui/settings_window/providers.rs
 reads-go-quota-windows-and-local-opencode-history = Go의 기간별 한도와 로컬 OpenCode 기록을 읽습니다.
 
-# src/ui/settings_window/providers.rs
 reads-api-key-usage-and-spend-limits-a-management-key-also-enable = API 키 사용량 및 지출 한도를 읽습니다. 관리 키를 사용하면 사용 내역 및 크레딧 잔액도 확인할 수 있습니다.
 
-# src/ui/settings_window/providers.rs
 reads-subscription-quota-from-your-existing-official-agy-windows = 기존 공식 agy Windows 로그인에서 구독 할당량을 읽습니다.
 
-# src/ui/settings_window/providers.rs
 reads-supergrok-subscription-credits-from-your-existing-official = 기존 공식 Grok CLI 로그인에서 SuperGrok 구독 크레딧을 읽습니다.
 
-# src/ui/settings_window/providers.rs
 reads-command-code-5h-weekly-and-monthly-credits-from-your-existin = 기존 공식 CLI 로그인에서 Command Code 5시간, 주별, 월별 크레딧을 읽습니다.
 
-# src/ui/settings_window/providers.rs
 fetches-kiro-s-live-monthly-credits-with-its-shared-sign-in-recog = 공유 로그인을 통해 Kiro의 실시간 월간 크레딧을 가져옵니다. IDE, Crew 및 CLI 설치를 인식합니다.
 
-# src/ui/settings_window/providers.rs
 codex-desktop-app = Codex 데스크톱 앱
 
-# src/ui/settings_window/providers.rs
 codex-cli = Codex CLI
 
-# src/ui/settings_window/providers.rs
 claude-desktop-app = Claude 데스크톱 앱
 
-# src/ui/settings_window/providers.rs
 claude-code-cli = Claude Code CLI
 
-# src/ui/settings_window/providers.rs
 cursor-app = Cursor 앱
 grok-build-app = Grok Build 앱
 
-# src/ui/settings_window/providers.rs
 antigravity-app = Antigravity 앱
 antigravity-profile-folder = Antigravity 프로필 폴더
 antigravity-default-profile = 비워 두면 agy 기본 로그인을 사용합니다. 로그인된 프로필의 GEMINI_HOME을 선택할 수도 있습니다.
 antigravity-isolated-profile = 로그인된 T3 Code 프로필을 선택하거나, GEMINI_HOME을 이 폴더로 설정하고 SSH 모드에서 agy acp --login을 실행하세요.
 antigravity-renewal-failed = Antigravity 프로필 세션이 만료되었고 agy가 갱신하지 못했습니다. T3 Code에서 이 계정을 열거나 이 프로필로 agy acp를 실행하세요
 
-# src/ui/settings_window/providers.rs
 grok-cli = Grok CLI
 
-# src/ui/settings_window/providers.rs
 command-code-cli = Command Code CLI
 
-# src/ui/settings_window/providers.rs
 kiro-ide = Kiro IDE
 
 # src/ui/settings_window/providers.rs
@@ -2133,181 +2088,118 @@ now-running-version = 현재 { $version }을(를) 실행 중입니다.
 # src/usage/overview.rs
 past-24h = 지난 24시간
 
-# application
 language = 언어
 
-# application
 applies-immediately-to-every-app-window-and-notification-auto-fol = 모든 앱 창과 알림에 즉시 적용됩니다. 자동은 Windows 표시 언어를 따릅니다.
 
-# application
 auto-windows = 자동 (Windows)
 
-# application
-english = 영어
-
-# application
-msg-russian = Русский
-
-# application
 codex-minibar-settings = Codex Minibar 설정
 
-# application
 welcome-to-codex-minibar = Codex Minibar에 오신 것을 환영합니다
 
-# application
 exit = 종료
 
-# application
 update-available-67fd3a = 업데이트 가능
 
-# application
 name-weekly = { $name } 주간
 
-# application
 tokens-94e0b9 = { $v0 }: { $v1 } 토큰
 
-# application
 requests-priced = 요청 { $v0 }건 · 가격 확인 { $v1 }건
 
-# application
 requests = 요청 { $v0 }건
 
-# application
 credits-338f52 = 크레딧
 
-# application
 cloud-session-credits = 클라우드 세션 크레딧
 
-# application
 name-login-expires-in-days-left = { $name } 로그인은 { $days_left }일 후 만료됩니다
 
-# application
 name-error = { $name } 오류
 
-# application
 sessions = 세션 { $v0 }개
 
-# application
 api-estimate = API 추정
 
-# application
 start-to-end = { $start } ~ { $end }
 
-# application
 to = { $v0 } ~ { $v1 }
 
-# application
 share-1-of-other = { $v0 }의 { $share }% · { $other }
 
-# application
 excluded-other = 제외됨 · { $other }
 
-# application
 exclude-from-usage-stats = 사용 통계에서 제외하려면 클릭하세요.
 
-# application
 include-in-usage-stats = 사용 통계에 포함하려면 클릭하세요.
 
-# application
 cost-885dc4 = 비용
 
-# application
 tokens-339143 = 토큰
 
-# application
 sessions-0e5e29 = · 세션 { $v0 }개
 
-# application
 api-key = API 키
 
-# application
 api-keys = API 키
 
-# application
 name-deleted = { $name } 삭제됨.
 
-# application
 openrouter-api-key-no-longer-exists = OpenRouter API 키가 더 이상 존재하지 않습니다.
 
-# application
 openrouter-account-no-longer-exists = OpenRouter 계정이 더 이상 존재하지 않습니다.
 
-# application
 credit = { $v0 } 크레딧
 
-# application
 agy-cli-folder = agy CLI 폴더
 
-# application
 folder-with-codex-exe-codex-cmd-or-codex-ps1-leave-empty-to-find = codex.exe, codex.cmd 또는 codex.ps1이 포함된 폴더입니다. 자동으로 찾으려면 비워두세요.
 
-# application
 folder-with-claude-exe-claude-cmd-or-claude-ps1-leave-empty-to-fi = claude.exe, claude.cmd 또는 claude.ps1이 포함된 폴더입니다. 자동으로 찾으려면 비워두세요.
 
-# application
 folder-with-cursor-exe-leave-empty-to-find-it-automatically-usage = Cursor.exe가 포함된 폴더입니다. 자동으로 찾으려면 비워두세요. 여전히 로그인된 프로필을 통해 사용량이 발생합니다.
 
-# application
 folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = agy.exe, agy.cmd 또는 agy.ps1이 포함된 폴더입니다. 자동으로 찾으려면 비워두세요.
 
-# application
 folder-with-grok-exe-grok-cmd-or-grok-ps1-leave-empty-to-find-it = grok.exe, grok.cmd 또는 grok.ps1이 포함된 폴더입니다. 자동으로 찾으려면 비워두세요.
 
-# src/ui/settings_window/providers.rs
 folder-with-cmdc-cmd-or-cmdc-ps1-leave-empty-to-find-it-automati = cmdc.cmd 또는 cmdc.ps1이 포함된 폴더입니다. 자동으로 찾으려면 비워두세요.
 
-# application
 folder-containing-kiro-exe-or-the-executable-itself-leave-empty-t = Kiro.exe 또는 실행 파일 자체가 포함된 폴더입니다. 자동으로 찾으려면 비워두세요.
 
-# application
 folder-containing-kirocrew-exe-or-the-executable-itself-leave-emp = KiroCrew.exe 또는 실행 파일 자체가 포함된 폴더입니다. 사용자별 및 모든 사용자 설치를 자동으로 감지하려면 비워 두세요.
 
-# application
 folder-containing-kiro-cli-exe-or-the-executable-itself-leave-emp = kiro-cli.exe 또는 실행 파일 자체가 포함된 폴더입니다. 자동으로 찾으려면 비워두세요.
 
-# application
 off-45080e = { $v0 } (꺼짐)
 
-# application
 each-widget-is-one-icon-in-the-notification-area-indicators-show = 각 위젯은 알림 영역에 있는 하나의 아이콘입니다. 표시기는 공급자의 할당량을 숫자, 막대, 링 또는 재설정 시계로 표시합니다.
 
-# application
 a-reset-clock-follows-one-quota = 재설정 시계는 하나의 한도를 표시합니다.
 
-# application
 ai-tool = AI 도구
 
-# application
 msg-7-days = 7일
 
-# application
 msg-30-days = 30일
 
-# application
 msg-90-days = 90일
 
-# application
 yellow = 노랑
 
-# application
 custom = 사용자 지정
 
-# application
 not-available-for-manual-credentials-switch-source-to-config-fold = 수동 자격 증명에는 사용할 수 없습니다. 소스를 구성 폴더로 전환합니다.
 
-# application
 opencode-s-local-history-is-tracked-by-the-first-opencode-instanc = OpenCode의 로컬 기록이 첫 번째 OpenCode 인스턴스에 의해 추적됩니다.
 
-# application
 this-provider-has-no-local-usage-history = 이 공급자에는 로컬 사용 기록이 없습니다.
 
-# application
 this-provider-has-no-session-window-to-start = 이 공급자에는 시작할 세션 한도 기간이 없습니다.
 
-# application
 this-provider-does-not-use-a-config-folder = 이 공급자는 구성 폴더를 사용하지 않습니다.
 
-# application
 could-not-save-provider-settings-error-restoring-its-previous-cre = 공급자 설정({ $error })을 저장할 수 없습니다. 이전 자격 증명 복원도 실패했습니다({ $rollback_error }).
 
 # API key count in the provider header.
@@ -2829,7 +2721,7 @@ performance = 성능
 game-mode = 게임 모드
 
 # src/ui/settings_window/advanced.rs
-game-mode-description = 한도 및 사용량을 덜 자주 확인하고 낮은 우선순위로 실행하며 알림을 일시중지합니다. 게임이 실행되는 동안 게임이 시작되는 순간부터 종료될 때까지 자동으로 켜집니다.
+game-mode-description = 한도와 사용량을 확인하는 빈도를 낮추고 낮은 우선순위로 실행하며 알림을 일시 중지합니다. 자동 모드에서는 게임이 전면에 나타나면 켜지고 게임을 종료할 때까지 유지됩니다.
 
 # src/settings.rs
 game-mode-off = 꺼짐
@@ -2876,7 +2768,6 @@ game-mode-off-body = 일반 확인 주기와 알림으로 돌아갑니다
 # src/ui/settings_window/command_palette.rs
 command-palette = Command Palette
 
-# src/ui/settings_window/command_palette.rs
 stream-deck = Stream Deck
 
 # src/ui/settings_window/command_palette.rs
@@ -2951,13 +2842,10 @@ before-when = { $when } 이전
 # src/ui/popup_window/ui/cards.rs
 time-ago = { $time } 전
 
-# src/ui/popup_window/ui/cards.rs
 new-codex-banked-reset-info = 새 Codex 적립 재설정 정보
 
-# src/ui/popup_window/ui/cards.rs
 a-possible-codex-reset-is-expected-before-when-within-countdown = Codex 한도가 { $when } 이전에 재설정될 수 있습니다 (최대 { $countdown } 이내)
 
-# src/ui/popup_window/ui/cards.rs
 label-possible-reset-before-when-within-countdown = { $label }: { $when } 이전 재설정 가능 (최대 { $countdown } 이내)
 
 # src/ui/popup_window/ui/cards.rs
@@ -2985,7 +2873,6 @@ popup-placement-bottom-center = 가운데 아래
 popup-placement-bottom-right = 오른쪽 아래
 linux-popup-placement-description = 화면에서 팝업이 열리는 위치입니다.
 linux-popup-placement-wayland = Wayland에서는 데스크톱이 창 위치를 정하므로 이 설정은 X11 세션에서만 적용됩니다.
-popup-drag-header = 드래그하여 이동
 popup-close = 패널 닫기
 
 show-popup-action-bar = 팝업 작업 표시줄 표시
@@ -3096,7 +2983,6 @@ linux-popup-shortcut-choose = 단축키 설정
 linux-popup-shortcut-dialog-hint = 사용할 키 조합을 누르세요. 데스크톱의 키보드 설정에 사용자 지정 단축키로 저장됩니다.
 linux-popup-shortcut-needs-modifier = Ctrl, Alt 또는 Super를 포함하거나 F13–F24를 사용하세요.
 linux-popup-shortcut-save-failed = 데스크톱에서 단축키를 받아들이지 않았습니다. 다시 시도하거나 키보드 설정에서 명령을 추가하세요.
-# src/ui/settings_window/providers.rs
 linux-reads-subscription-quota-from-your-existing-official-agy-windows = 기존 공식 agy 로그인에서 구독 할당량을 읽습니다.
 linux-folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = agy 실행 파일이 포함된 폴더입니다. 자동으로 찾으려면 비워두세요.
 
@@ -3233,3 +3119,11 @@ using-github-cli-sign-in = GitHub CLI 로그인 사용 중
 kimi-code-cli-sign-in = Kimi Code CLI 로그인
 using-kimi-code-cli-sign-in = Kimi Code CLI 로그인 사용 중
 optional-only-needed-without-kimi-cli-or-env = 선택 사항. Kimi Code CLI 로그인이나 KIMI_CODE_API_KEY가 없을 때만 필요합니다.
+
+linux-game-mode-description = 한도와 사용량을 확인하는 빈도를 낮추고 낮은 우선순위로 실행하며 알림을 일시 중지합니다. 자동 모드에서는 감지된 게임이 실행되는 동안 켜집니다.
+linux-kiro-crew-folder-hint = Kiro Crew 실행 파일을 선택하세요. Linux에서는 자동 감지를 지원하지 않습니다.
+linux-codex-folder-hint = codex 파일이 있는 폴더입니다. 비워 두면 자동으로 찾습니다.
+linux-claude-folder-hint = claude 파일이 있는 폴더입니다. 비워 두면 자동으로 찾습니다.
+linux-cursor-folder-hint = cursor 파일이 있는 폴더입니다. 비워 두면 자동으로 찾습니다.
+linux-kiro-folder-hint = kiro 파일이 있는 폴더입니다. 비워 두면 자동으로 찾습니다.
+linux-kiro-cli-folder-hint = kiro-cli 파일이 있는 폴더입니다. 비워 두면 자동으로 찾습니다.

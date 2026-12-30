@@ -225,7 +225,7 @@ unsafe extern "system" fn controller_proc(
             0
         }
         WM_TIMER if wparam == TIMER_FRAME => {
-            with_host(Host::frame);
+            with_host(Host::render);
             0
         }
         WM_TIMER if wparam == TIMER_CARD => {
@@ -292,21 +292,18 @@ unsafe extern "system" fn widget_proc(
         WM_RBUTTONUP => {
             let point = point_from(lparam);
             with_host(Host::close_card);
-            let target = with_host(|host| MenuTarget {
-                named_group: host.hit(point).is_some_and(|id| {
-                    host.slots
-                        .iter()
-                        .any(|slot| slot.view.id == id && slot.view.named_group)
-                }),
-                page: host.click_page(),
-                light: host.appearance.light,
-                edge: host.geometry.map_or(Edge::Bottom, |geometry| geometry.edge),
-                widget: host.hit(point).and_then(|id| {
-                    host.slots
-                        .iter()
-                        .find(|slot| slot.view.id == id)
-                        .map(|slot| (id, slot.view.provider))
-                }),
+            let target = with_host(|host| {
+                let view = host
+                    .hit(point)
+                    .and_then(|id| host.slots.iter().find(|slot| slot.view.id == id))
+                    .map(|slot| &slot.view);
+                MenuTarget {
+                    named_group: view.is_some_and(|view| view.named_group),
+                    page: host.click_page(),
+                    light: host.appearance.light,
+                    edge: host.geometry.map_or(Edge::Bottom, |geometry| geometry.edge),
+                    widget: view.map(|view| (view.id.clone(), view.provider)),
+                }
             });
             if let Some(target) = target
                 && let Some(action) = context_menu(hwnd, target)
@@ -405,7 +402,10 @@ fn context_menu(owner: HWND, target: MenuTarget) -> Option<Action> {
 /// Dark or light Win32 menus through uxtheme's unnamed exports (Windows 10
 /// 1903+). Missing exports leave the system default.
 fn theme_menus(owner: HWND, light: bool) {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::{
+        Foundation::FreeLibrary,
+        System::LibraryLoader::{GetProcAddress, LoadLibraryW},
+    };
     type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
     type AllowDarkModeForWindow = unsafe extern "system" fn(HWND, i32) -> i32;
     type FlushMenuThemes = unsafe extern "system" fn();
@@ -428,6 +428,38 @@ fn theme_menus(owner: HWND, light: bool) {
             let flush: FlushMenuThemes = std::mem::transmute(flush);
             flush();
         }
+        FreeLibrary(module);
+    }
+}
+
+fn present(window: HWND, dc: HDC, width: i32, height: i32, position: Option<POINT>) {
+    unsafe {
+        let screen = GetDC(null_mut());
+        let size = SIZE {
+            cx: width,
+            cy: height,
+        };
+        let source = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        UpdateLayeredWindow(
+            window,
+            screen,
+            position
+                .as_ref()
+                .map_or(std::ptr::null(), std::ptr::from_ref),
+            &size,
+            dc,
+            &source,
+            0,
+            &blend,
+            ULW_ALPHA,
+        );
+        ReleaseDC(null_mut(), screen);
     }
 }
 
@@ -697,15 +729,11 @@ impl Host {
     }
 
     fn poll(&mut self) {
-        let geometry = self
-            .config
-            .as_ref()
-            .and_then(|config| locate(config.taskbar.alignment));
-        let appearance = current_appearance(
-            self.config
-                .as_ref()
-                .is_some_and(|config| config.colored_icons),
-        );
+        let Some(config) = self.config.as_ref().filter(|config| config.taskbar.enabled) else {
+            return;
+        };
+        let geometry = locate(config.taskbar.alignment);
+        let appearance = current_appearance(config.colored_icons);
         let minute = Utc::now().timestamp() / 60;
         let obstacles = super::obstacles::latest();
         let window_lost = !self.window.is_null() && unsafe { IsWindow(self.window) } == 0;
@@ -782,7 +810,7 @@ impl Host {
             self.teardown();
         }
         if views.is_empty() && self.window.is_null() {
-            self.slots.clear();
+            self.teardown();
             return;
         }
         if self.renderer.is_none() {
@@ -969,6 +997,7 @@ impl Host {
 
     fn teardown(&mut self) {
         super::obstacles::set_wanted(false);
+        self.awaiting_obstacles = None;
         self.obstacles = None;
         self.hide();
     }
@@ -991,10 +1020,6 @@ impl Host {
             let window = std::mem::replace(&mut self.window, null_mut());
             unsafe { DestroyWindow(window) };
         }
-    }
-
-    fn frame(&mut self) {
-        self.render();
     }
 
     fn start_frames(&mut self) {
@@ -1229,30 +1254,7 @@ impl Host {
                 );
                 self.placed = Some(key(rect));
             }
-            let screen = GetDC(null_mut());
-            let size = SIZE {
-                cx: width,
-                cy: height,
-            };
-            let source = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            UpdateLayeredWindow(
-                self.window,
-                screen,
-                null_mut(),
-                &size,
-                surface.dc,
-                &source,
-                0,
-                &blend,
-                ULW_ALPHA,
-            );
-            ReleaseDC(null_mut(), screen);
+            present(self.window, surface.dc, width, height, None);
             if !self.shown {
                 ShowWindow(self.window, SW_SHOWNA);
                 self.shown = true;
@@ -1267,7 +1269,6 @@ impl Host {
             .slots
             .iter()
             .any(|slot| slot.tweens().any(|tween| !tween.done(now)))
-            || self.slots.iter().any(|slot| slot.leaving)
             || self
                 .card
                 .as_ref()
@@ -1510,31 +1511,13 @@ impl Host {
             return;
         }
         unsafe {
-            let screen = GetDC(null_mut());
-            let position = POINT { x: left, y: top };
-            let size = SIZE {
-                cx: width,
-                cy: height,
-            };
-            let source = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            UpdateLayeredWindow(
+            present(
                 card.window,
-                screen,
-                &position,
-                &size,
                 surface.dc,
-                &source,
-                0,
-                &blend,
-                ULW_ALPHA,
+                width,
+                height,
+                Some(POINT { x: left, y: top }),
             );
-            ReleaseDC(null_mut(), screen);
             if card.rect == (0, 0, 0, 0) {
                 ShowWindow(card.window, SW_SHOWNA);
             }
@@ -1649,9 +1632,6 @@ fn fit(
     available: f32,
     mut measure: impl FnMut(&WidgetView) -> f32,
 ) -> (Vec<WidgetView>, Vec<f32>) {
-    if views.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
     let length = |layout: &[(WidgetView, f32)], count: usize| {
         layout[..count].iter().map(|(_, width)| width).sum::<f32>()
             + WIDGET_GAP * count.saturating_sub(1) as f32
@@ -1822,6 +1802,21 @@ mod tests {
         providers::registry::ProviderKind,
         settings::{TaskbarResetDisplay, TaskbarWidget, TaskbarWidgetStyle},
     };
+
+    #[test]
+    fn disabled_host_ignores_poll_ticks() {
+        let mut host = Host::new(null_mut());
+        host.config = Some(Config {
+            taskbar: crate::settings::TaskbarSettings {
+                enabled: false,
+                ..Default::default()
+            },
+            colored_icons: false,
+        });
+        host.minute = i64::MIN;
+        host.poll();
+        assert_eq!(host.minute, i64::MIN);
+    }
 
     fn bars(count: usize) -> Vec<WidgetView> {
         let appearance = Appearance {

@@ -71,7 +71,7 @@ $available = @(
 $selected = $null
 if ($Tool) {
     $selected = $available | Where-Object Id -eq $Tool | Select-Object -First 1
-    if (-not $selected -and $Executable) {
+    if ($Executable) {
         $selected = [pscustomobject]@{
             Id = $Tool
             Label = (Get-Culture).TextInfo.ToTitleCase($Tool)

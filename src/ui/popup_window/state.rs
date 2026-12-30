@@ -1,5 +1,5 @@
 //! The popup's view state: the settings snapshot it renders plus what the
-//! bridge learned at runtime (errors, requests, activation text).
+//! bridge learned at runtime (errors and requests).
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -8,11 +8,8 @@ use crate::{
     providers::instances::ProviderId,
     providers::registry::ProviderKind,
     providers::worker::RequestKind,
-    quota::limits::RateLimits,
     settings::{HomeCardLayout, Settings},
 };
-
-use super::formatting::format_last_activation;
 
 #[derive(Clone, Debug)]
 pub(crate) struct UiState {
@@ -21,7 +18,6 @@ pub(crate) struct UiState {
     pub(crate) settings: Arc<Settings>,
     /// Derived from `settings`; computing it reads the credential vault.
     usage_stats_providers: Vec<ProviderId>,
-    pub(crate) last_activation: String,
     pub(crate) provider_errors: HashMap<ProviderId, String>,
     pub(crate) usage_errors: HashMap<ProviderId, String>,
     pub(crate) error: Option<String>,
@@ -46,7 +42,6 @@ impl UiState {
         Self {
             usage_stats_providers: settings.usage_stats_providers(),
             settings: Arc::new(settings),
-            last_activation: crate::i18n::tr("never").into(),
             provider_errors: HashMap::new(),
             usage_errors: HashMap::new(),
             error: None,
@@ -65,8 +60,6 @@ impl UiState {
             .iter()
             .map(|(provider, error)| (*provider, Self::error_for_ui(error)))
             .collect();
-        ui.last_activation =
-            format_last_activation(&RateLimits::default(), state.last_activation_at);
         ui.update_version = state
             .updates
             .available_update()
@@ -134,11 +127,6 @@ impl UiState {
             })
         };
         let mut messages = Vec::new();
-        let mut add = |message: &'static str| {
-            if !messages.contains(&message) {
-                messages.push(message);
-            }
-        };
         let timeout = lower.contains("timed out")
             || lower.contains("timeout")
             || lower.contains("os error 10060")
@@ -154,22 +142,22 @@ impl UiState {
             || lower.contains("name resolution")
             || lower.contains("os error 11001");
         if timeout {
-            add(crate::i18n::english(
+            messages.push(crate::i18n::english(
                 "the-request-timed-out-try-refreshing-again",
             ));
         }
         if certificate {
-            add(crate::i18n::english(
+            messages.push(crate::i18n::english(
                 "the-secure-connection-could-not-be-verified-see-log-for-details",
             ));
         }
         if closed && !timeout {
-            add(crate::i18n::english(
+            messages.push(crate::i18n::english(
                 "the-provider-closed-the-connection-try-refreshing-again",
             ));
         }
         if dns {
-            add(crate::i18n::english(
+            messages.push(crate::i18n::english(
                 "the-provider-s-address-could-not-be-resolved-check-your-connectio",
             ));
         }
@@ -183,21 +171,21 @@ impl UiState {
                 || lower.contains("connection refused")
                 || lower.contains("tls connection init failed"))
         {
-            add(crate::i18n::english(
+            messages.push(crate::i18n::english(
                 "could-not-connect-to-the-provider-check-your-connection-and-try-a",
             ));
         }
         if lower.contains("save a valid management key") {
-            add(crate::i18n::english(
+            messages.push(crate::i18n::english(
                 "the-management-key-was-rejected-update-it-in-settings",
             ));
         } else if has_status("401") {
-            add(crate::i18n::english(
+            messages.push(crate::i18n::english(
                 "authentication-failed-sign-in-again-or-update-the-provider-key",
             ));
         }
         if has_status("403") {
-            add(crate::i18n::english(
+            messages.push(crate::i18n::english(
                 "access-denied-by-the-provider-http-403",
             ));
         }
@@ -205,22 +193,22 @@ impl UiState {
             || lower.contains("rate limited")
             || lower.contains("too many requests")
         {
-            add(crate::i18n::english(
+            messages.push(crate::i18n::english(
                 "too-many-requests-wait-a-few-minutes-before-refreshing-again",
             ));
         }
         if ["500", "502", "503"].iter().any(|code| has_status(code)) {
-            add(crate::i18n::english(
+            messages.push(crate::i18n::english(
                 "the-provider-is-temporarily-unavailable-try-again-later",
             ));
         }
         if has_status("400") {
-            add(crate::i18n::english(
+            messages.push(crate::i18n::english(
                 "the-provider-rejected-the-request-see-log-for-details",
             ));
         }
         if has_status("404") {
-            add(crate::i18n::english(
+            messages.push(crate::i18n::english(
                 "the-requested-resource-was-not-found-see-log-for-details",
             ));
         }
@@ -229,7 +217,7 @@ impl UiState {
             || lower.contains("missing rows")
             || lower.contains("incomplete results")
         {
-            add(crate::i18n::english(
+            messages.push(crate::i18n::english(
                 "the-provider-returned-an-unexpected-response-try-refreshing-again",
             ));
         }
@@ -368,9 +356,8 @@ impl UiState {
         self.refreshing = !self.active_requests.is_empty();
     }
 
-    pub(crate) fn clear_provider_requests(&mut self, provider: ProviderId) {
-        self.active_requests
-            .retain(|(active_provider, _)| *active_provider != provider);
+    pub(crate) fn retain_provider_requests(&mut self, keep: impl Fn(ProviderId) -> bool) {
+        self.active_requests.retain(|(provider, _)| keep(*provider));
         self.refreshing = !self.active_requests.is_empty();
     }
 }

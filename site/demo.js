@@ -114,12 +114,30 @@
     },
   };
 
+  const RECENT_DAYS = [
+    ["Sep 7", 18.68, "721.0K"],
+    ["Sep 6", 52.41, "128.4M"],
+    ["Sep 5", 47.90, "141.9M"],
+    ["Sep 4", 61.03, "203.7M"],
+    ["Sep 3", 38.12, "112.5M"],
+    ["Sep 2", 44.09, "186.2M"],
+    ["Sep 1", 22.08, "67.1M"],
+  ];
+
+  const recentDays = total => RECENT_DAYS.map(([day, cost, tokens]) => [
+    day,
+    `$${cost.toFixed(2)}`,
+    `${((cost / total) * 100).toFixed(1)}%`,
+    tokens,
+  ]);
+
   const RANGES = {
     "Past 24h": {
       dates: "Sep 6 to Sep 7",
       total: "$18.68",
       sessions: "23",
       axis: ["$4.10", "$2.73", "$1.37", "$0"],
+      tokenAxis: ["120K", "80K", "40K", "0"],
       points: 24,
       legend: [
         ["claude", "$13.80", "9 sessions", "73.9% of cost", "592.5K"],
@@ -149,6 +167,7 @@
       total: "$284.31",
       sessions: "612",
       axis: ["$96", "$64", "$32", "$0"],
+      tokenAxis: ["240M", "160M", "80M", "0"],
       points: 7,
       legend: [
         ["claude", "$186", "108 sessions", "65.4% of cost", "9.7M"],
@@ -170,21 +189,14 @@
         ["claude", "claude-sonnet-5", "$21.3", "7.5%", "1.6M"],
         ["codex", "gpt-5.1-codex", "$17.1", "6.0%", "271.2M"],
       ],
-      days: [
-        ["Sep 7", "$18.68", "6.6%", "721.0K"],
-        ["Sep 6", "$52.41", "18.4%", "128.4M"],
-        ["Sep 5", "$47.90", "16.8%", "141.9M"],
-        ["Sep 4", "$61.03", "21.5%", "203.7M"],
-        ["Sep 3", "$38.12", "13.4%", "112.5M"],
-        ["Sep 2", "$44.09", "15.5%", "186.2M"],
-        ["Sep 1", "$22.08", "7.8%", "67.1M"],
-      ],
+      days: recentDays(284.31),
     },
     "30 days": {
       dates: "Aug 9 to Sep 7",
       total: "$1,696.66",
       sessions: "2867",
       axis: ["$111", "$74", "$37", "$0"],
+      tokenAxis: ["300M", "200M", "100M", "0"],
       points: 30,
       legend: [
         ["claude", "$1.1K", "487 sessions", "65.4% of cost", "43.3M"],
@@ -207,21 +219,14 @@
         ["codex", "gpt-5.1-codex", "$98.4", "5.8%", "1.1B"],
         ["cursor", "cursor-fast", "$85.6", "5.1%", "174.0M"],
       ],
-      days: [
-        ["Sep 7", "$18.68", "1.1%", "721.0K"],
-        ["Sep 6", "$52.41", "3.1%", "128.4M"],
-        ["Sep 5", "$47.90", "2.8%", "141.9M"],
-        ["Sep 4", "$61.03", "3.6%", "203.7M"],
-        ["Sep 3", "$38.12", "2.2%", "112.5M"],
-        ["Sep 2", "$44.09", "2.6%", "186.2M"],
-        ["Sep 1", "$22.08", "1.3%", "67.1M"],
-      ],
+      days: recentDays(1696.66),
     },
     "90 days": {
       dates: "Jun 9 to Sep 7",
       total: "$4,912.40",
       sessions: "8104",
       axis: ["$128", "$85", "$43", "$0"],
+      tokenAxis: ["600M", "400M", "200M", "0"],
       points: 45,
       legend: [
         ["claude", "$3.1K", "1382 sessions", "63.1% of cost", "121.7M"],
@@ -244,15 +249,7 @@
         ["codex", "gpt-5.1-codex", "$328", "6.7%", "3.8B"],
         ["cursor", "cursor-fast", "$296", "6.0%", "512.4M"],
       ],
-      days: [
-        ["Sep 7", "$18.68", "0.4%", "721.0K"],
-        ["Sep 6", "$52.41", "1.1%", "128.4M"],
-        ["Sep 5", "$47.90", "1.0%", "141.9M"],
-        ["Sep 4", "$61.03", "1.2%", "203.7M"],
-        ["Sep 3", "$38.12", "0.8%", "112.5M"],
-        ["Sep 2", "$44.09", "0.9%", "186.2M"],
-        ["Sep 1", "$22.08", "0.4%", "67.1M"],
-      ],
+      days: recentDays(4912.40),
     },
   };
 
@@ -330,8 +327,7 @@
     '<circle cx="6" cy="12.5" r="1.35"/><circle cx="10" cy="12.5" r="1.35"/></g></svg>';
 
   const handle = () =>
-    `<button class="demo-handle" type="button" title="Drag to reorder"
-      aria-label="Reorder">${GRIP}</button>`;
+    `<span class="demo-handle" aria-hidden="true">${GRIP}</span>`;
 
   /* Deterministic pseudo-random series so the mock never reshuffles. */
   const series = (seed, count, floor, volatility) => {
@@ -439,16 +435,14 @@
     return `<div class="demo-stacked">${segments}</div>`;
   };
 
+  const choices = (key, values) => values.map(value => {
+    const label = key === "period" ? value[0].toUpperCase() + value.slice(1) : value;
+    return `<button type="button" data-${key}="${esc(value)}" aria-pressed="${state[key] === value}">${esc(label)}</button>`;
+  }).join("");
+
   const usageStatsSection = () => {
     const spend = SPEND[state.period];
-    const periods = ["today", "yesterday", "30 days"]
-      .map((period) => {
-        const label = period === "30 days" ? "30 days" : period[0].toUpperCase() + period.slice(1);
-        return `<button type="button" data-period="${period}" aria-pressed="${
-          state.period === period
-        }">${label}</button>`;
-      })
-      .join("");
+    const periods = choices("period", ["today", "yesterday", "30 days"]);
     const legend = spend.parts
       .map(
         (part) => `<span>
@@ -538,10 +532,14 @@
 
   const usageView = () => {
     const range = RANGES[state.range];
+    const tokens = state.metric === "Tokens";
+    const axis = tokens ? range.tokenAxis : range.axis;
     const paths = ["claude", "codex", "cursor"]
       .map((key, index) => {
+        const entry = range.legend.find(([id]) => id === key);
+        if (!entry || !parseFloat(tokens ? entry[4] : entry[1].slice(1))) return "";
         const shape = areaPath(
-          smooth(smooth(series(range.points + index * 5, range.points, 0.08, 0.45))),
+          smooth(smooth(series(range.points + index * 5 + (tokens ? 17 : 0), range.points, 0.08, 0.45))),
           300,
           150
         );
@@ -582,26 +580,12 @@
         <b>Usage</b> <em>${esc(range.dates)}</em>
         <span class="demo-spacer"></span>
         <span class="demo-segments demo-inline-segments">
-          ${["Cost", "Tokens"]
-            .map(
-              (metric) =>
-                `<button type="button" data-metric="${metric}" aria-pressed="${
-                  state.metric === metric
-                }">${metric}</button>`
-            )
-            .join("")}
+          ${choices("metric", ["Cost", "Tokens"])}
         </span>
       </div>
 
       <div class="demo-segments">
-        ${Object.keys(RANGES)
-          .map(
-            (key) =>
-              `<button type="button" data-range="${esc(key)}" aria-pressed="${
-                state.range === key
-              }">${esc(key)}</button>`
-          )
-          .join("")}
+        ${choices("range", Object.keys(RANGES))}
       </div>
 
       <div class="demo-surface">
@@ -619,7 +603,7 @@
       <div class="demo-surface">
         <b>${esc(state.metric)}</b>
         <div class="demo-chart">
-          <div class="demo-axis">${range.axis
+          <div class="demo-axis">${axis
             .map((label) => `<span>${esc(label)}</span>`)
             .join("")}</div>
           <svg viewBox="0 0 300 150" preserveAspectRatio="none" aria-hidden="true">
@@ -647,14 +631,7 @@
         <div class="demo-row">
           <b>Breakdown</b>
           <span class="demo-segments demo-inline-segments">
-            ${["Model", "Day"]
-              .map(
-                (mode) =>
-                  `<button type="button" data-breakdown="${mode}" aria-pressed="${
-                    state.breakdown === mode
-                  }">${mode}</button>`
-              )
-              .join("")}
+            ${choices("breakdown", ["Model", "Day"])}
           </span>
         </div>
         <table class="demo-table">
@@ -692,7 +669,7 @@
       "assets/fluent-refresh-filled.svg",
       "icon-refresh-filled"
     )}</button>
-        <button type="button" data-action="settings" title="Settings" aria-label="Settings">${icon(
+        <button type="button" disabled title="Settings are only available in the app" aria-label="Settings">${icon(
           "assets/fluent-settings-filled.svg",
           "icon-settings-filled"
         )}</button>
@@ -713,29 +690,14 @@
     if (!target || !mock.contains(target)) return;
 
     const data = target.dataset;
-    if (data.view) {
-      state.view = data.view;
+    for (const key of ["view", "period", "range", "metric", "breakdown"]) {
+      if (!data[key]) continue;
+      const scroll = key === "view" ? 0 : content.scrollTop;
+      state[key] = data[key];
       render();
-      return;
-    }
-    if (data.period) {
-      state.period = data.period;
-      render();
-      return;
-    }
-    if (data.range) {
-      state.range = data.range;
-      render();
-      return;
-    }
-    if (data.metric) {
-      state.metric = data.metric;
-      render();
-      return;
-    }
-    if (data.breakdown) {
-      state.breakdown = data.breakdown;
-      render();
+      content.scrollTop = scroll;
+      const current = [...mock.querySelectorAll("button")].find(button => button.dataset[key] === state[key]);
+      current?.focus({ preventScroll: true });
       return;
     }
     if (data.action === "refresh") {

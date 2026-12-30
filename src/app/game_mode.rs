@@ -62,8 +62,6 @@ static NOTIFY: AtomicBool = AtomicBool::new(false);
 /// False until the first evaluation, which reflects the state at launch
 /// rather than a change, so it shows a card only for a detected game.
 static EVALUATED: AtomicBool = AtomicBool::new(false);
-/// Serializes state changes so the process priority matches [`ACTIVE`].
-static APPLY_LOCK: Mutex<()> = Mutex::new(());
 /// Mirrors `game_mode_games` and `game_mode_ignored`.
 static LISTS: Mutex<Lists> = Mutex::new(Lists::new());
 /// The game Automatic follows. Held for a whole evaluation, so the detector
@@ -94,14 +92,6 @@ struct Game {
     /// Executable path as Windows reports it.
     path: String,
     /// Window title when it was detected, for the card.
-    title: String,
-}
-
-/// The foreground window's process.
-#[cfg(windows)]
-struct Foreground {
-    process: os::Process,
-    path: String,
     title: String,
 }
 
@@ -243,11 +233,7 @@ fn foreground_game(lists: &Lists) -> Option<Game> {
     if !is_game(&key, lists, os::exclusive_full_screen(), catalog_contains) {
         return None;
     }
-    Some(Game {
-        process: foreground.process,
-        path: foreground.path,
-        title: foreground.title,
-    })
+    Some(foreground)
 }
 
 /// User choices win; then exclusive full screen, the store libraries and,
@@ -319,11 +305,8 @@ pub fn file_stem(path: &str) -> String {
     }
 }
 
-/// Records the activation state and applies a change.
+/// Called with TRACKED held throughout the transition and priority change.
 fn set_active(active: bool, game: Option<&Game>) {
-    let _guard = APPLY_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let first = !EVALUATED.swap(true, Ordering::AcqRel);
     if ACTIVE.swap(active, Ordering::AcqRel) == active {
         return;
@@ -402,7 +385,7 @@ mod os {
         GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
     };
 
-    use super::Foreground;
+    use super::Game;
 
     pub(super) struct Process(OwnedHandle);
 
@@ -416,7 +399,7 @@ mod os {
         }
     }
 
-    pub(super) fn foreground() -> Option<Foreground> {
+    pub(super) fn foreground() -> Option<Game> {
         let window = unsafe { GetForegroundWindow() };
         if window.is_null() {
             return None;
@@ -449,7 +432,7 @@ mod os {
         }
         let mut title = [0_u16; 256];
         let title_len = unsafe { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) };
-        Some(Foreground {
+        Some(Game {
             process,
             path: String::from_utf16_lossy(&path[..len as usize]),
             title: String::from_utf16_lossy(&title[..title_len.max(0) as usize]),
@@ -655,18 +638,15 @@ fn set_background_priority(background: bool) {
         crate::platform::logger::info("Game mode could not change the process priority");
     }
     // An empty control mask hands throttling back to the system's own policy.
+    let mask = if background {
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+    } else {
+        0
+    };
     let throttling = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: if background {
-            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-        } else {
-            0
-        },
-        StateMask: if background {
-            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-        } else {
-            0
-        },
+        ControlMask: mask,
+        StateMask: mask,
     };
     let applied = unsafe {
         SetProcessInformation(

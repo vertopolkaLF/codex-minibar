@@ -46,19 +46,16 @@ unlimited = 無制限
 # src/ui/popup_window/ui/activity.rs
 unavailable = 利用不可
 
-# src/ui/popup_window/formatting.rs
 days-d-hours-h = { $days }日 { $hours }時間
 
 # src/ui/popup_window/formatting.rs
 days-d = { $days }日
 
-# src/ui/popup_window/formatting.rs
 hours-h-minutes-m = { $hours }時間 { $minutes }分
 
 # src/ui/popup_window/formatting.rs
 hours-h = { $hours }時間
 
-# src/ui/popup_window/formatting.rs
 minutes-m = { $minutes }分
 
 # src/ui/popup_window/formatting.rs
@@ -249,9 +246,6 @@ usage = 使用量:
 remove-key = キーを削除
 
 # src/ui/popup_window/ui/cards.rs
-msg-1-banked-reset = 保存済みリセット 1 回
-
-# src/ui/popup_window/ui/cards.rs
 count-banked-resets = { $count } 回のリセット
 
 # src/ui/popup_window/ui/cards.rs
@@ -320,7 +314,6 @@ usage-stats = 使用状況統計
 # src/ui/popup_window/ui/usage.rs
 loading-usage = 使用量を読み込み中…
 
-# src/ui/settings_window/window.rs
 update-failed = アップデートに失敗しました
 
 # src/ui/popup_window/ui/root.rs
@@ -648,7 +641,7 @@ remove-activation = アクティベーションを削除する
 provider = プロバイダー
 
 # src/ui/settings_window/activation.rs
-days = 日数
+days = 曜日
 
 # src/ui/settings_window/advanced.rs
 export-settings = 設定をエクスポート
@@ -888,8 +881,6 @@ use-two-columns = 2 つの列を使用する
 
 # src/ui/settings_window/customize.rs
 several-accounts-of-one-provider = 1 つのプロバイダーの複数のアカウント
-follow-t3-code-accounts = T3 Code のアカウントを自動で追加
-follow-t3-code-accounts-description = T3 Code でサインインした Antigravity アカウントごとに、T3 Code と同じ名前のインスタンスがここに追加されます。
 
 # src/ui/settings_window/customize.rs
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = 個別のタブにより、すべてのインスタンスに独自のタブが与えられます。グループ化すると、プロバイダーごとに 1 つのタブが表示され、アカウント スイッチャーまたはすべてのアカウントがスタックされます。
@@ -958,13 +949,11 @@ choose-which-cards-this-account-shows-on-home-and-on-its-own-tab = このアカ�
 # src/ui/settings_window/customize.rs
 choose-which-cards-this-account-shows-on-its-own-tab-turn-on-show = このアカウントのタブに表示するカードを選択します。ホームのカードを選択するには「ホームで表示」をオンにしてください。
 
-# src/ui/settings_window/general.rs
 msg-30-seconds = 30秒
 
 # src/ui/settings_window/general.rs
 msg-1-minute = 1分
 
-# src/ui/settings_window/general.rs
 msg-2-minutes = 2分
 
 # src/ui/settings_window/general.rs
@@ -991,10 +980,8 @@ start-with-windows = Windows と同時に起動
 # src/ui/settings_window/general.rs
 open-codex-minibar-in-the-tray-when-you-sign-in = サインイン時にトレイで Codex Minibar を開きます。
 
-# src/ui/settings_window/onboarding.rs
 refresh-interval = リフレッシュ間隔
 
-# src/ui/settings_window/general.rs
 how-often-this-instance-s-quotas-are-read = このインスタンスの利用枠を読み取る間隔です。間隔を長くすると、プロバイダーのリクエスト頻度制限を回避できます。
 
 # src/ui/settings_window/general.rs
@@ -1033,10 +1020,8 @@ msg-1-hour = 1時間
 # src/ui/settings_window/general.rs
 msg-3-hours = 3時間
 
-# src/ui/settings_window/general.rs
 msg-2-hours = 2時間
 
-# src/ui/settings_window/general.rs
 msg-5-hours = 5時間
 
 # src/ui/settings_window/general.rs
@@ -1594,7 +1579,7 @@ needs-an-api-key-or-opencode-sign-in = API キーまたは OpenCode サインイ
 needs-an-api-key = API キーが必要です
 
 # src/ui/settings_window/providers/page.rs
-not-found-set-its-folder-under-runtime = 見つかりませんでした。そのフォルダーを「ランタイム」の下に設定します。
+not-found-set-its-folder-under-runtime = 見つかりませんでした。そのフォルダーを「実行環境」で設定してください。
 
 # src/ui/settings_window/providers/page.rs
 using-a-saved-api-key = 保存した API キーの使用
@@ -1726,7 +1711,7 @@ select-folder = フォルダを選択
 choose-folder-1838a4 = フォルダーを選択してください
 
 # src/ui/settings_window/providers/page.rs
-only-needed-if-automatic-detection-misses-your-install = 自動検出でインストールが失敗する場合にのみ必要です。
+only-needed-if-automatic-detection-misses-your-install = インストール先が自動検出されない場合のみ必要です。
 
 # src/ui/settings_window/providers/page.rs
 source = ソース
@@ -1836,107 +1821,77 @@ none = なし
 # src/ui/settings_window/providers/page.rs
 add-key = キーを追加
 
-# src/ui/settings_window/providers.rs
 openrouter-account-credentials-are-configured = OpenRouter アカウントの資格情報が構成されています
 
 # src/ui/settings_window/providers.rs
 saved-api-key = 保存された API キー
 
-# src/ui/settings_window/providers.rs
 saved-credential = 保存された認証情報
 
-# src/ui/settings_window/providers.rs
 opencode-auth-json-or-local-database = OpenCode auth.json またはローカル データベース
 
 # src/ui/settings_window/providers.rs
 that-doesn-t-look-like-an-openrouter-key-keys-start-with-sk-or = OpenRouter キーとは思えません。キーは sk-or- で始まります。
 
-# src/ui/settings_window/providers.rs
 codex-cli-folder = Codex CLI フォルダー
 
-# src/ui/settings_window/providers.rs
 claude-code-cli-folder = Claude Code CLI フォルダー
 
-# src/ui/settings_window/providers.rs
 cursor-app-folder = Cursorアプリフォルダー
 grok-build-app-folder = Grok Buildアプリフォルダー
 
-# src/ui/settings_window/providers.rs
 grok-cli-folder = Grok CLI フォルダー
 
-# src/ui/settings_window/providers.rs
 command-code-cli-folder = Command Code CLI フォルダー
 
-# src/ui/settings_window/providers.rs
 kiro-ide-folder = Kiro IDE フォルダー
 
-# src/ui/settings_window/providers.rs
 kiro-crew-app-path = Kiro Crew アプリのパス
 
-# src/ui/settings_window/providers.rs
 kiro-cli-folder = Kiro CLI フォルダー
 
-# src/ui/settings_window/providers.rs
 reads-the-signed-in-codex-cli-or-desktop-app = サインインした Codex CLI またはデスクトップ アプリを読み取ります。
 
-# src/ui/settings_window/providers.rs
 reads-your-existing-claude-code-login = 既存の Claude Code ログインを読み取ります。
 
-# src/ui/settings_window/providers.rs
 reads-the-signed-in-cursor-app-for-this-billing-cycle = この請求サイクルのサインイン済み Cursor アプリを読み取ります。
 grok-build-billing-description = この請求サイクルのサインイン済み Grok Build アプリを読み取ります。
 
-# src/ui/settings_window/providers.rs
 reads-zen-auth-and-local-opencode-history = Zen 認証とローカルの OpenCode 履歴を読み取ります。
 
-# src/ui/settings_window/providers.rs
 reads-go-quota-windows-and-local-opencode-history = Go クォータ ウィンドウとローカル OpenCode 履歴を読み取ります。
 
-# src/ui/settings_window/providers.rs
 reads-api-key-usage-and-spend-limits-a-management-key-also-enable = API キーの使用量と使用制限を読み取ります。管理キーを使用すると、使用履歴やクレジット残高も確認できます。
 
-# src/ui/settings_window/providers.rs
 reads-subscription-quota-from-your-existing-official-agy-windows = 既存の公式 agy Windows サインインからサブスクリプション クォータを読み取ります。
 
-# src/ui/settings_window/providers.rs
 reads-supergrok-subscription-credits-from-your-existing-official = 既存の公式 Grok CLI サインインから SuperGrok サブスクリプション クレジットを読み取ります。
 
-# src/ui/settings_window/providers.rs
 reads-command-code-5h-weekly-and-monthly-credits-from-your-existin = 既存の公式 CLI サインインから Command Code の 5 時間、週次、月次クレジットを読み取ります。
 
-# src/ui/settings_window/providers.rs
 fetches-kiro-s-live-monthly-credits-with-its-shared-sign-in-recog = 共有サインインを使用して、Kiro のライブ月間クレジットを取得します。 IDE、Crew、および CLI インストールを認識します。
 
-# src/ui/settings_window/providers.rs
 codex-desktop-app = Codex デスクトップ アプリ
 
-# src/ui/settings_window/providers.rs
 codex-cli = Codex CLI
 
-# src/ui/settings_window/providers.rs
 claude-desktop-app = Claude デスクトップ アプリ
 
-# src/ui/settings_window/providers.rs
 claude-code-cli = Claude Code CLI
 
-# src/ui/settings_window/providers.rs
 cursor-app = Cursorアプリ
 grok-build-app = Grok Buildアプリ
 
-# src/ui/settings_window/providers.rs
 antigravity-app = Antigravityアプリ
 antigravity-profile-folder = Antigravity プロファイルフォルダー
 antigravity-default-profile = 空欄にすると agy の既定のサインインを使います。サインイン済みプロファイルの GEMINI_HOME を選ぶこともできます。
 antigravity-isolated-profile = サインイン済みの T3 Code プロファイルを選ぶか、GEMINI_HOME をこのフォルダーに設定して SSH モードで agy acp --login を実行してください。
 antigravity-renewal-failed = Antigravity プロファイルのセッションが期限切れで、agy は更新できませんでした。T3 Code でこのアカウントを開くか、このプロファイルで agy acp を実行してください
 
-# src/ui/settings_window/providers.rs
 grok-cli = Grok CLI
 
-# src/ui/settings_window/providers.rs
 command-code-cli = Command Code CLI
 
-# src/ui/settings_window/providers.rs
 kiro-ide = Kiro IDE
 
 # src/ui/settings_window/providers.rs
@@ -2116,181 +2071,118 @@ now-running-version = 現在{ $version }を実行しています。
 # src/usage/overview.rs
 past-24h = 過去24時間
 
-# application
 language = 言語
 
-# application
 applies-immediately-to-every-app-window-and-notification-auto-fol = すべての画面と通知に即座に適用されます。「自動」は Windows の表示言語に従います。
 
-# application
 auto-windows = 自動 (Windows)
 
-# application
-english = 英語
-
-# application
-msg-russian = Русский
-
-# application
 codex-minibar-settings = Codex Minibar の設定
 
-# application
 welcome-to-codex-minibar = Codex Minibar へようこそ
 
-# application
 exit = 終了
 
-# application
 update-available-67fd3a = 利用可能なアップデート
 
-# application
 name-weekly = 毎週 { $name }
 
-# application
 tokens-94e0b9 = { $v0 }: { $v1 } トークン
 
-# application
 requests-priced = { $v0 } 件のリクエスト · { $v1 } 件の料金算出済み
 
-# application
 requests = { $v0 } 件のリクエスト
 
-# application
 credits-338f52 = クレジット
 
-# application
 cloud-session-credits = クラウドセッションクレジット
 
-# application
 name-login-expires-in-days-left = { $name } のログインは { $days_left } 日後に期限切れになります
 
-# application
 name-error = { $name }エラー
 
-# application
 sessions = { $v0 } セッション
 
-# application
 api-estimate = API 料金の推定
 
-# application
 start-to-end = { $start } ～ { $end }
 
-# application
 to = { $v0 } ～ { $v1 }
 
-# application
 share-1-of-other = { $v0 } の { $share }% · { $other }
 
-# application
 excluded-other = 除外 · { $other }
 
-# application
 exclude-from-usage-stats = クリックして使用状況統計から除外します
 
-# application
 include-in-usage-stats = クリックして使用状況統計に含めます
 
-# application
 cost-885dc4 = コスト
 
-# application
 tokens-339143 = トークン
 
-# application
 sessions-0e5e29 = · { $v0 } セッション
 
-# application
 api-key = APIキー
 
-# application
 api-keys = API キー
 
-# application
 name-deleted = { $name } を削除しました。
 
-# application
 openrouter-api-key-no-longer-exists = OpenRouter API キーは存在しません
 
-# application
 openrouter-account-no-longer-exists = OpenRouter アカウントはもう存在しません
 
-# application
 credit = { $v0 } クレジット
 
-# application
 agy-cli-folder = agy CLI フォルダー
 
-# application
 folder-with-codex-exe-codex-cmd-or-codex-ps1-leave-empty-to-find = codex.exe、codex.cmd、または codex.ps1 のフォルダー。自動的に検索されるようにするには、空のままにします。
 
-# application
 folder-with-claude-exe-claude-cmd-or-claude-ps1-leave-empty-to-fi = claude.exe、claude.cmd、または claude.ps1 のフォルダー。自動的に検索されるようにするには、空のままにします。
 
-# application
 folder-with-cursor-exe-leave-empty-to-find-it-automatically-usage = Cursor.exeのあるフォルダー。自動的に検索されるようにするには、空のままにします。使用量は引き続きサインインしたプロファイルから取得されます。
 
-# application
 folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = agy.exe、agy.cmd、または agy.ps1 のフォルダー。自動的に検索されるようにするには、空のままにします。
 
-# application
 folder-with-grok-exe-grok-cmd-or-grok-ps1-leave-empty-to-find-it = grok.exe、grok.cmd、または grok.ps1 のフォルダー。自動的に検索されるようにするには、空のままにします。
 
-# src/ui/settings_window/providers.rs
 folder-with-cmdc-cmd-or-cmdc-ps1-leave-empty-to-find-it-automati = cmdc.cmd または cmdc.ps1 のフォルダー。自動的に検索されるようにするには、空のままにします。
 
-# application
 folder-containing-kiro-exe-or-the-executable-itself-leave-empty-t = Kiro.exe を含むフォルダー、または実行可能ファイル自体。自動的に検索されるようにするには、空のままにします。
 
-# application
 folder-containing-kirocrew-exe-or-the-executable-itself-leave-emp = KiroCrew.exe を含むフォルダー、または実行可能ファイル自体。ユーザーごとおよびすべてのユーザーのインストールを自動的に検出するには、空のままにします。
 
-# application
 folder-containing-kiro-cli-exe-or-the-executable-itself-leave-emp = kiro-cli.exe を含むフォルダー、または実行可能ファイル自体。自動的に検索されるようにするには、空のままにします。
 
-# application
 off-45080e = { $v0 } (オフ)
 
-# application
 each-widget-is-one-icon-in-the-notification-area-indicators-show = 各ウィジェットは通知領域の1つのアイコンです。インジケーターはプロバイダーの利用枠を数字、バー、リング、リセット時刻で表示します。
 
-# application
 a-reset-clock-follows-one-quota = リセット時計は1つの利用枠を表示します。
 
-# application
 ai-tool = AIツール
 
-# application
 msg-7-days = 7日間
 
-# application
 msg-30-days = 30日
 
-# application
 msg-90-days = 90日
 
-# application
 yellow = 黄色
 
-# application
 custom = カスタム
 
-# application
 not-available-for-manual-credentials-switch-source-to-config-fold = 手動で入力した認証情報では利用できません。「ソース」を「設定フォルダー」に切り替えてください。
 
-# application
 opencode-s-local-history-is-tracked-by-the-first-opencode-instanc = OpenCode のローカル履歴は、最初の OpenCode インスタンスによって追跡されます。
 
-# application
 this-provider-has-no-local-usage-history = このプロバイダーにはローカルでの使用履歴がありません。
 
-# application
 this-provider-has-no-session-window-to-start = このプロバイダーには、開始するセッション ウィンドウがありません。
 
-# application
 this-provider-does-not-use-a-config-folder = このプロバイダーは構成フォルダーを使用しません。
 
-# application
 could-not-save-provider-settings-error-restoring-its-previous-cre = プロバイダー設定を保存できませんでした ({ $error })。以前の資格情報の復元も失敗しました ({ $rollback_error })。
 
 # API key count in the provider header.
@@ -2877,7 +2769,6 @@ game-mode-off-body = 通常の確認と通知に戻りました
 # src/ui/settings_window/command_palette.rs
 command-palette = Command Palette
 
-# src/ui/settings_window/command_palette.rs
 stream-deck = Stream Deck
 
 # src/ui/settings_window/command_palette.rs
@@ -2952,13 +2843,10 @@ before-when = { $when } まで
 # src/ui/popup_window/ui/cards.rs
 time-ago = { $time }前
 
-# src/ui/popup_window/ui/cards.rs
 new-codex-banked-reset-info = 新しいCodex保存済みリセット情報
 
-# src/ui/popup_window/ui/cards.rs
 a-possible-codex-reset-is-expected-before-when-within-countdown = Codex のリセットが { $when } までに行われる可能性があります（最大 { $countdown }）
 
-# src/ui/popup_window/ui/cards.rs
 label-possible-reset-before-when-within-countdown = { $label }: { $when } までにリセットの可能性（最大 { $countdown }）
 
 # src/ui/popup_window/ui/cards.rs
@@ -2986,7 +2874,6 @@ popup-placement-bottom-center = 下中央
 popup-placement-bottom-right = 右下
 linux-popup-placement-description = 画面上でポップアップを開く位置です。
 linux-popup-placement-wayland = Wayland ではウィンドウを開く位置をデスクトップが決めるため、この設定は X11 セッションでのみ有効です。
-popup-drag-header = ドラッグして移動
 popup-close = パネルを閉じる
 
 show-popup-action-bar = ポップアップのアクションバーを表示
@@ -3097,7 +2984,6 @@ linux-popup-shortcut-choose = ショートカットを設定
 linux-popup-shortcut-dialog-hint = 使用したいキーの組み合わせを押してください。デスクトップのキーボード設定にカスタムショートカットとして保存されます。
 linux-popup-shortcut-needs-modifier = Ctrl、Alt、Super のいずれかを含めるか、F13～F24 を使用してください。
 linux-popup-shortcut-save-failed = デスクトップがショートカットを受け付けませんでした。再試行するか、キーボード設定でコマンドを追加してください。
-# src/ui/settings_window/providers.rs
 linux-reads-subscription-quota-from-your-existing-official-agy-windows = 既存の公式 agy サインインからサブスクリプション クォータを読み取ります。
 linux-folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = agy 実行ファイルのフォルダー。自動的に検索されるようにするには、空のままにします。
 
@@ -3234,3 +3120,11 @@ using-github-cli-sign-in = GitHub CLI のサインインを使用中
 kimi-code-cli-sign-in = Kimi Code CLI サインイン
 using-kimi-code-cli-sign-in = Kimi Code CLI のサインインを使用中
 optional-only-needed-without-kimi-cli-or-env = 任意。Kimi Code CLI サインインや KIMI_CODE_API_KEY がない場合のみ必要です。
+
+linux-game-mode-description = 制限と使用状況の確認頻度を下げ、低い優先度で動作し、通知を一時停止します。「自動」では検出したゲームが実行中の間、有効になります。
+linux-kiro-crew-folder-hint = Kiro Crew の実行ファイルを選択してください。Linux では自動検出できません。
+linux-codex-folder-hint = codex を含むフォルダー。空欄にすると自動検出します。
+linux-claude-folder-hint = claude を含むフォルダー。空欄にすると自動検出します。
+linux-cursor-folder-hint = cursor を含むフォルダー。空欄にすると自動検出します。
+linux-kiro-folder-hint = kiro を含むフォルダー。空欄にすると自動検出します。
+linux-kiro-cli-folder-hint = kiro-cli を含むフォルダー。空欄にすると自動検出します。

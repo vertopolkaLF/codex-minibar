@@ -59,6 +59,7 @@ struct RowId {
 
 #[derive(Default)]
 struct AccountKeys {
+    credentials_revision: u64,
     keys: Vec<ManagedKey>,
     loaded: bool,
     loading: bool,
@@ -250,6 +251,7 @@ impl Expiry {
 }
 
 struct CreateForm {
+    operation: u64,
     provider: ProviderId,
     account: String,
     reset: LimitReset,
@@ -267,10 +269,10 @@ enum TrackState {
 }
 
 struct Reveal {
+    operation: u64,
     provider: ProviderId,
     account: String,
-    name: String,
-    summary: String,
+    key: ManagedKey,
     secret: Zeroizing<String>,
     copied: bool,
     tracking: Option<TrackState>,
@@ -282,6 +284,17 @@ enum KeyPage {
 }
 
 impl KeyPage {
+    fn pinned(&self) -> bool {
+        matches!(
+            self,
+            Self::Reveal(_) | Self::Create(CreateForm { saving: true, .. })
+        )
+    }
+
+    fn creating(&self, operation: u64) -> bool {
+        matches!(self, Self::Create(form) if form.saving && form.operation == operation)
+    }
+
     fn provider(&self) -> ProviderId {
         match self {
             Self::Create(form) => form.provider,
@@ -307,6 +320,7 @@ struct Inputs {
 /// Key administration state for every OpenRouter account in the popup.
 #[derive(Default)]
 pub(crate) struct KeyAdmin {
+    next_operation: u64,
     accounts: HashMap<String, AccountKeys>,
     open_row: Option<RowId>,
     editor: Option<Editor>,
@@ -323,6 +337,74 @@ pub(crate) struct KeyAdmin {
 }
 
 impl KeyAdmin {
+    // A replaced directory may still have requests in flight. Never reuse
+    // its request id, even after removing and re-adding the same account.
+    fn operation(&mut self) -> u64 {
+        self.next_operation = self.next_operation.wrapping_add(1);
+        self.next_operation
+    }
+
+    pub(super) fn sync_credentials(&mut self, settings: &Settings) {
+        self.accounts.retain(|id, entry| {
+            settings.instances.iter().any(|instance| {
+                instance.credentials_revision == entry.credentials_revision
+                    && instance
+                        .openrouter
+                        .as_ref()
+                        .is_some_and(|account| account.id == *id)
+            })
+        });
+        if self.open_row.as_ref().is_some_and(|row| {
+            !row.hash.starts_with(TRACKED_ROW) && !self.accounts.contains_key(&row.account)
+        }) {
+            self.open_row = None;
+            self.editor = None;
+            self.confirm_delete = None;
+        }
+        self.removing.retain(|row| {
+            row.hash.starts_with(TRACKED_ROW) || self.accounts.contains_key(&row.account)
+        });
+    }
+
+    fn begin_load(&mut self, account: &str, revision: u64) -> Option<(u64, bool)> {
+        if self.accounts.get(account).is_some_and(|entry| {
+            entry.credentials_revision == revision
+                && (entry.loading || ((entry.loaded || entry.error.is_some()) && !entry.stale))
+        }) {
+            return None;
+        }
+        let generation = self.operation();
+        let entry = self.accounts.entry(account.to_owned()).or_default();
+        if entry.credentials_revision != revision {
+            *entry = AccountKeys {
+                credentials_revision: revision,
+                ..Default::default()
+            };
+        }
+        entry.loading = true;
+        entry.stale = false;
+        entry.generation = generation;
+        let check_cache = !entry.loaded && !std::mem::replace(&mut entry.cache_checked, true);
+        Some((generation, check_cache))
+    }
+
+    fn loading(&mut self, account: &str, generation: u64) -> Option<&mut AccountKeys> {
+        self.accounts
+            .get_mut(account)
+            .filter(|entry| entry.loading && entry.generation == generation)
+    }
+
+    fn finish_tracking(&mut self, operation: u64, result: anyhow::Result<()>) {
+        if let Some(KeyPage::Reveal(reveal)) = self.page.as_mut()
+            && reveal.operation == operation
+        {
+            reveal.tracking = Some(match result {
+                Ok(()) => TrackState::Saved,
+                Err(error) => TrackState::Failed(format!("{error:#}")),
+            });
+        }
+    }
+
     /// Every list is refetched the next time it is shown.
     pub(super) fn mark_stale(&mut self) {
         for account in self.accounts.values_mut() {
@@ -343,11 +425,10 @@ impl KeyAdmin {
 
 /// Dollar amount typed by the user, in micro-dollars. Empty means no limit.
 pub(crate) fn parse_limit(text: &str) -> Result<Option<u64>, ()> {
-    let cleaned = text
-        .trim()
-        .trim_start_matches('$')
-        .replace([' ', '\u{a0}'], "")
-        .replace(',', ".");
+    if !is_amount_draft(text) {
+        return Err(());
+    }
+    let cleaned = text.replace(',', ".");
     if cleaned.is_empty() {
         return Ok(None);
     }
@@ -402,6 +483,15 @@ fn limit_text(limit: Option<u64>) -> String {
             .trim_end_matches('.')
             .to_owned()
     })
+}
+
+// A BYOK/reset-only edit must not quantize an existing sub-cent limit.
+fn editor_limit(text: &str, original: Option<u64>) -> Result<Option<u64>, ()> {
+    if text == limit_text(original) {
+        Ok(original)
+    } else {
+        parse_limit(text)
+    }
 }
 
 fn reset_suffix(reset: LimitReset) -> Option<&'static str> {
@@ -496,15 +586,38 @@ enum Tone {
     Critical,
 }
 
+// Masked labels are partial identifiers. Only a one-to-one match is
+// strong enough to remove the local secret when deleting a remote key.
+fn unique_tracked_id(
+    key: &ManagedKey,
+    managed: &[ManagedKey],
+    tracked: &[TrackedKey],
+) -> Option<String> {
+    let mut candidates = tracked.iter().filter(|candidate| {
+        candidate
+            .masked
+            .as_deref()
+            .is_some_and(|mask| key.matches_mask(mask))
+    });
+    let candidate = candidates.next()?;
+    let mask = candidate.masked.as_deref()?;
+    (candidates.next().is_none()
+        && managed
+            .iter()
+            .filter(|other| other.matches_mask(mask))
+            .take(2)
+            .count()
+            == 1)
+        .then(|| candidate.id.clone())
+}
+
 impl PopupRoot {
     // ----- data ---------------------------------------------------------------
 
     pub(super) fn openrouter_account(&self, provider: ProviderId) -> Option<OpenRouterAccount> {
         self.ui
             .settings
-            .instances
-            .iter()
-            .find(|instance| instance.provider_id() == provider)
+            .instance(provider)
             .and_then(|instance| instance.openrouter.clone())
     }
 
@@ -575,15 +688,7 @@ impl PopupRoot {
         let mut rows = managed
             .iter()
             .map(|key| {
-                let tracked = tracked
-                    .iter()
-                    .find(|candidate| {
-                        candidate
-                            .masked
-                            .as_deref()
-                            .is_some_and(|mask| key.matches_mask(mask))
-                    })
-                    .map(|candidate| candidate.id.clone());
+                let tracked = unique_tracked_id(key, managed, &tracked);
                 if let Some(id) = &tracked {
                     matched.insert(id.clone());
                 }
@@ -604,17 +709,11 @@ impl PopupRoot {
         rows
     }
 
-    fn ensure_keys_loaded(&mut self, account: &str, cx: &mut Context<Self>) {
-        let entry = self.keys.accounts.entry(account.to_owned()).or_default();
-        let current = entry.loaded || entry.error.is_some();
-        if entry.loading || (current && !entry.stale) {
+    fn ensure_keys_loaded(&mut self, provider: ProviderId, account: &str, cx: &mut Context<Self>) {
+        let revision = self.ui.credentials_revision(provider);
+        let Some((generation, check_cache)) = self.keys.begin_load(account, revision) else {
             return;
-        }
-        entry.loading = true;
-        entry.stale = false;
-        entry.generation = entry.generation.wrapping_add(1);
-        let generation = entry.generation;
-        let check_cache = !entry.loaded && !std::mem::replace(&mut entry.cache_checked, true);
+        };
         let account = account.to_owned();
         cx.spawn(async move |this, cx| {
             // Paint the list stored by an earlier run while the fresh one loads.
@@ -627,8 +726,7 @@ impl PopupRoot {
                 match cached {
                     Ok(Some(keys)) => {
                         let _ = this.update(cx, |this, cx| {
-                            if let Some(entry) = this.keys.accounts.get_mut(&account)
-                                && entry.generation == generation
+                            if let Some(entry) = this.keys.loading(&account, generation)
                                 && !entry.loaded
                             {
                                 entry.keys = keys;
@@ -658,12 +756,9 @@ impl PopupRoot {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let Some(entry) = this.keys.accounts.get_mut(&account) else {
+                let Some(entry) = this.keys.loading(&account, generation) else {
                     return;
                 };
-                if entry.generation != generation {
-                    return;
-                }
                 entry.loading = false;
                 match result {
                     Ok(keys) => {
@@ -831,7 +926,10 @@ impl PopupRoot {
         let Some(key) = self.find_key(&row) else {
             return;
         };
-        let Ok(limit) = parse_limit(&self.input_text(|inputs| &inputs.limit, cx)) else {
+        let Ok(limit) = editor_limit(
+            &self.input_text(|inputs| &inputs.limit, cx),
+            key.limit_microusd,
+        ) else {
             if let Some(editor) = self.keys.editor.as_mut() {
                 editor.error = Some(crate::i18n::tr("openrouter-keys-invalid-amount").into());
             }
@@ -941,6 +1039,7 @@ impl PopupRoot {
             }
             _ => return,
         }
+        let revision = self.ui.credentials_revision(provider);
         let hash = row.hash.clone();
         self.run_key_admin(
             row.account.clone(),
@@ -953,7 +1052,10 @@ impl PopupRoot {
                         this.keys.confirm_delete = None;
                     }
                     this.keys.removing.insert(row.clone());
-                    if let Some(key_id) = tracked {
+                    if let Some(key_id) = tracked
+                        && this.ui.credentials_revision(provider) == revision
+                        && this.key_provider(&row.account) == Some(provider)
+                    {
                         this.keys
                             .untracked
                             .insert((row.account.clone(), key_id.clone()));
@@ -1050,13 +1152,18 @@ impl PopupRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.keys.page.as_ref().is_some_and(KeyPage::pinned) {
+            return;
+        }
         self.keys.open_row = None;
         self.keys.editor = None;
         self.keys.confirm_delete = None;
         self.keys.untrack = None;
         self.fx
             .snap(fx::key(("or-key-page", "create", account.as_str())), 0.0);
+        let operation = self.keys.operation();
         self.keys.page = Some(KeyPage::Create(CreateForm {
+            operation,
             provider,
             account,
             reset: LimitReset::Monthly,
@@ -1077,6 +1184,9 @@ impl PopupRoot {
     }
 
     fn close_key_page(&mut self, cx: &mut Context<Self>) {
+        if matches!(&self.keys.page, Some(KeyPage::Create(form)) if form.saving) {
+            return;
+        }
         // Dropping the reveal wipes the secret.
         self.keys.page = None;
         crate::ui::popup::set_reveal_pinned(false);
@@ -1115,19 +1225,23 @@ impl PopupRoot {
             include_byok_in_limit: form.byok,
             expires_at: form.expiry.at(Utc::now()),
         };
+        let operation = form.operation;
         let (provider, account, track) = (form.provider, form.account.clone(), form.track);
+        let revision = self.ui.credentials_revision(provider);
+        crate::ui::popup::set_reveal_pinned(true);
         self.run_key_admin(
             account.clone(),
             move |management_key| admin::create_key(management_key, &new),
             move |this, result, cx| {
-                let still_open = matches!(
-                    &this.keys.page,
-                    Some(KeyPage::Create(form)) if form.account == account && form.saving
-                );
+                let still_open = this
+                    .keys
+                    .page
+                    .as_ref()
+                    .is_some_and(|page| page.creating(operation));
                 match result {
                     Ok(created) => {
-                        let summary = key_summary(&created.key, Utc::now());
                         if let Some(entry) = this.keys.accounts.get_mut(&account)
+                            && entry.credentials_revision == revision
                             && !entry.keys.iter().any(|key| key.hash == created.key.hash)
                         {
                             entry.keys.insert(0, created.key.clone());
@@ -1142,35 +1256,35 @@ impl PopupRoot {
                             0.0,
                         );
                         this.after_key_change(provider, &account);
-                        if !still_open {
-                            return;
-                        }
-                        this.fx
-                            .snap(fx::key(("or-key-page", "reveal", account.as_str())), 0.0);
-                        let tracking = track.then_some(TrackState::Saving);
+                        // An explicit hide wipes the reveal, but it must
+                        // not cancel the user's request to track the key.
                         if track {
                             this.track_created_key(
+                                operation,
                                 account.clone(),
                                 name.clone(),
                                 created.secret.clone(),
                                 cx,
                             );
                         }
+                        if !still_open {
+                            return;
+                        }
+                        this.fx
+                            .snap(fx::key(("or-key-page", "reveal", account.as_str())), 0.0);
                         this.keys.page = Some(KeyPage::Reveal(Reveal {
+                            operation,
                             provider,
-                            account: account.clone(),
-                            name: created.key.name.clone(),
-                            summary,
+                            account,
+                            key: created.key,
                             secret: created.secret,
                             copied: false,
-                            tracking,
+                            tracking: track.then_some(TrackState::Saving),
                         }));
                         crate::ui::popup::set_reveal_pinned(true);
                     }
                     Err(error) => {
-                        if let Some(KeyPage::Create(form)) = this.keys.page.as_mut()
-                            && form.account == account
-                        {
+                        if still_open && let Some(KeyPage::Create(form)) = this.keys.page.as_mut() {
                             form.saving = false;
                             form.error = Some(format!("{error:#}"));
                         }
@@ -1185,18 +1299,18 @@ impl PopupRoot {
     /// Saves a created key as one of the account's tracked API keys.
     fn track_created_key(
         &mut self,
+        operation: u64,
         account: String,
         name: String,
         secret: Zeroizing<String>,
         cx: &mut Context<Self>,
     ) {
-        let account_for_task = account.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     crate::app::actions::track_openrouter_api_key(
-                        account_for_task,
+                        account,
                         None,
                         secret.to_string(),
                         name,
@@ -1204,14 +1318,7 @@ impl PopupRoot {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(KeyPage::Reveal(reveal)) = this.keys.page.as_mut()
-                    && reveal.account == account
-                {
-                    reveal.tracking = Some(match result {
-                        Ok(()) => TrackState::Saved,
-                        Err(error) => TrackState::Failed(format!("{error:#}")),
-                    });
-                }
+                this.keys.finish_tracking(operation, result);
                 cx.notify();
             });
         })
@@ -1228,7 +1335,7 @@ impl PopupRoot {
 
     /// Keeps the outside-click pin in step with the reveal page.
     pub(super) fn sync_key_pin(&self) {
-        let revealing = matches!(self.keys.page, Some(KeyPage::Reveal(_)));
+        let revealing = self.keys.page.as_ref().is_some_and(KeyPage::pinned);
         if crate::ui::popup::is_reveal_pinned() != revealing {
             crate::ui::popup::set_reveal_pinned(revealing);
         }
@@ -1244,7 +1351,6 @@ impl PopupRoot {
         glyph: Option<&'static str>,
         tone: Tone,
         disabled: bool,
-        tooltip: Option<SharedString>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1294,7 +1400,7 @@ impl PopupRoot {
                 el.border_1().border_color(palette.card_stroke)
             })
             .when(disabled, |el| el.opacity(0.45))
-            .on_hover(self.hover_listener(hover_id, tooltip, cx));
+            .on_hover(self.hover_listener(hover_id, None, cx));
         if !disabled {
             button = button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 on_click(this, window, cx);
@@ -1491,7 +1597,7 @@ impl PopupRoot {
             .flatten()
             .is_some();
         if has_management_key {
-            self.ensure_keys_loaded(&account.id, cx);
+            self.ensure_keys_loaded(provider, &account.id, cx);
             self.ensure_key_inputs(window, cx);
         }
         let palette = self.palette.clone();
@@ -1594,12 +1700,11 @@ impl PopupRoot {
                     None,
                     Tone::Standard,
                     loading,
-                    None,
                     move |this, _, cx| {
                         if let Some(entry) = this.keys.accounts.get_mut(&account_id) {
                             entry.stale = true;
                         }
-                        this.ensure_keys_loaded(&account_id, cx);
+                        this.ensure_keys_loaded(provider, &account_id, cx);
                     },
                     cx,
                 )
@@ -1663,15 +1768,7 @@ impl PopupRoot {
                 first: shown == 0,
                 last: shown + 1 == listed.len() && !has_footer,
             };
-            list = list.child(self.render_key_row(
-                provider,
-                &account_id,
-                listed_key,
-                edge,
-                now,
-                window,
-                cx,
-            ));
+            list = list.child(self.render_key_row(&account_id, listed_key, edge, now, window, cx));
         }
         if has_footer {
             let label = if show_all {
@@ -1721,7 +1818,6 @@ impl PopupRoot {
     #[allow(clippy::too_many_arguments)]
     fn render_key_row(
         &mut self,
-        provider: ProviderId,
         account_id: &str,
         listed: &ListedKey,
         edge: RowEdge,
@@ -1898,14 +1994,9 @@ impl PopupRoot {
                 (_, Some(key_id)) if untracking => {
                     self.render_untrack_confirm(row.clone(), listed.name(), key_id, cx)
                 }
-                (ListedKey::Managed { key, tracked }, _) => self.render_key_editor(
-                    provider,
-                    row.clone(),
-                    key,
-                    tracked.is_some(),
-                    window,
-                    cx,
-                ),
+                (ListedKey::Managed { key, tracked }, _) => {
+                    self.render_key_editor(row.clone(), key, tracked.is_some(), window, cx)
+                }
                 (ListedKey::Tracked(key), _) => self.render_tracked_details(row.clone(), key, cx),
             };
             element = element.child(
@@ -1941,7 +2032,6 @@ impl PopupRoot {
             Some("fluent-delete"),
             tone,
             disabled,
-            None,
             move |this, _, cx| {
                 this.keys.confirm_delete = None;
                 if let Some(editor) = this.keys.editor.as_mut() {
@@ -2009,7 +2099,6 @@ impl PopupRoot {
             None,
             Tone::Subtle,
             busy,
-            None,
             |this, _, cx| {
                 this.keys.untrack = None;
                 cx.notify();
@@ -2026,54 +2115,29 @@ impl PopupRoot {
             None,
             Tone::Accent,
             busy,
-            None,
             move |this, _, cx| this.untrack_key(row.clone(), key_id.clone(), cx),
             cx,
         );
-        div()
-            .px(px(12.0))
-            .pb(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(components::rule(&palette))
-            .child(components::info_bar(
-                crate::i18n::format(
-                    "openrouter-keys-untrack-title",
-                    &[("name", name.to_owned())],
-                ),
-                crate::i18n::tr("openrouter-keys-untrack-message"),
-                Severity::Caution,
-                &palette,
-            ))
-            .when_some(error, |el, error| {
-                el.child(caption(
-                    crate::i18n::localize_error(&error),
-                    palette.critical,
-                ))
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap(px(6.0))
-                    .child(keep)
-                    .child(confirm),
-            )
-            .into_any_element()
+        let message = div().child(components::info_bar(
+            crate::i18n::format(
+                "openrouter-keys-untrack-title",
+                &[("name", name.to_owned())],
+            ),
+            crate::i18n::tr("openrouter-keys-untrack-message"),
+            Severity::Caution,
+            &palette,
+        ));
+        key_confirmation(&palette, message, error, keep, confirm)
     }
 
     fn render_key_editor(
         &mut self,
-        provider: ProviderId,
         row: RowId,
         key: &ManagedKey,
         tracked: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let _ = provider;
         let palette = self.palette.clone();
         let Some(editor) = self.keys.editor.as_ref().filter(|editor| editor.row == row) else {
             return div().into_any_element();
@@ -2088,7 +2152,7 @@ impl PopupRoot {
         let Some(limit_input) = self.keys.inputs.as_ref().map(|inputs| inputs.limit.clone()) else {
             return div().into_any_element();
         };
-        let typed = parse_limit(&limit_input.read(cx).text());
+        let typed = editor_limit(&limit_input.read(cx).text(), key.limit_microusd);
         let dirty = match typed {
             Ok(limit) => !editor_patch(key, limit, reset, byok).is_empty(),
             Err(()) => true,
@@ -2165,7 +2229,6 @@ impl PopupRoot {
                 Some("fluent-delete"),
                 Tone::Danger,
                 saving,
-                None,
                 move |this, _, cx| {
                     this.keys.untrack = None;
                     this.keys.confirm_delete = Some(row.clone());
@@ -2186,7 +2249,6 @@ impl PopupRoot {
                 None,
                 Tone::Subtle,
                 saving,
-                None,
                 move |this, window, cx| this.toggle_key_row(row.clone(), window, cx),
                 cx,
             )
@@ -2201,7 +2263,6 @@ impl PopupRoot {
             None,
             Tone::Accent,
             !dirty || saving,
-            None,
             |this, _, cx| this.save_editor(cx),
             cx,
         );
@@ -2278,7 +2339,6 @@ impl PopupRoot {
             None,
             Tone::Subtle,
             deleting,
-            None,
             |this, _, cx| {
                 this.keys.confirm_delete = None;
                 cx.notify();
@@ -2297,18 +2357,11 @@ impl PopupRoot {
                 None,
                 Tone::Critical,
                 deleting,
-                None,
                 move |this, _, cx| this.delete_key(row.clone(), tracked.clone(), cx),
                 cx,
             )
         };
-        div()
-            .px(px(12.0))
-            .pb(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(components::rule(&palette))
+        let message = div()
             .child(components::info_bar(
                 crate::i18n::format(
                     "openrouter-keys-delete-title",
@@ -2323,23 +2376,8 @@ impl PopupRoot {
                     crate::i18n::tr("openrouter-keys-delete-tracked"),
                     palette.text_secondary,
                 ))
-            })
-            .when_some(error, |el, error| {
-                el.child(caption(
-                    crate::i18n::localize_error(&error),
-                    palette.critical,
-                ))
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap(px(6.0))
-                    .child(keep)
-                    .child(confirm),
-            )
-            .into_any_element()
+            });
+        key_confirmation(&palette, message, error, keep, confirm)
     }
 
     // ----- pages ----------------------------------------------------------------
@@ -2460,7 +2498,7 @@ impl PopupRoot {
         let has_limit = matches!(parse_limit(&limit_input.read(cx).text()), Ok(Some(_)));
         let can_create = !name_input.read(cx).text().trim().is_empty() && !saving;
 
-        let header = self.page_header(crate::i18n::tr("openrouter-keys-new-title"), true, cx);
+        let header = self.page_header(crate::i18n::tr("openrouter-keys-new-title"), !saving, cx);
         let name_field = self.key_field(
             crate::i18n::tr("openrouter-keys-name"),
             &name_input,
@@ -2542,7 +2580,6 @@ impl PopupRoot {
             None,
             Tone::Subtle,
             saving,
-            None,
             |this, _, cx| this.close_key_page(cx),
             cx,
         );
@@ -2556,7 +2593,6 @@ impl PopupRoot {
             None,
             Tone::Accent,
             !can_create,
-            None,
             |this, _, cx| this.submit_create(cx),
             cx,
         );
@@ -2614,8 +2650,8 @@ impl PopupRoot {
         let Some(KeyPage::Reveal(reveal)) = self.keys.page.as_ref() else {
             return div().into_any_element();
         };
-        let name = reveal.name.clone();
-        let summary = reveal.summary.clone();
+        let name = reveal.key.name.clone();
+        let summary = key_summary(&reveal.key, Utc::now());
         let secret = SharedString::from(reveal.secret.to_string());
         let copied = reveal.copied;
         let tracking = match &reveal.tracking {
@@ -2651,7 +2687,6 @@ impl PopupRoot {
             }),
             Tone::Accent,
             false,
-            None,
             |this, _, cx| this.copy_revealed_key(cx),
             cx,
         );
@@ -2661,7 +2696,6 @@ impl PopupRoot {
             None,
             if copied { Tone::Accent } else { Tone::Standard },
             false,
-            None,
             |this, _, cx| this.close_key_page(cx),
             cx,
         );
@@ -2720,6 +2754,39 @@ impl PopupRoot {
             )
             .into_any_element()
     }
+}
+
+fn key_confirmation(
+    palette: &super::theme::Palette,
+    message: gpui::Div,
+    error: Option<String>,
+    keep: AnyElement,
+    confirm: AnyElement,
+) -> AnyElement {
+    div()
+        .px(px(12.0))
+        .pb(px(12.0))
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(components::rule(palette))
+        .child(message)
+        .when_some(error, |el, error| {
+            el.child(caption(
+                crate::i18n::localize_error(&error),
+                palette.critical,
+            ))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(6.0))
+                .child(keep)
+                .child(confirm),
+        )
+        .into_any_element()
 }
 
 /// The fields of `key` the editor would change.
@@ -2922,11 +2989,11 @@ mod tests {
     #[test]
     fn parses_typed_dollar_limits() {
         assert_eq!(parse_limit(""), Ok(None));
-        assert_eq!(parse_limit("  "), Ok(None));
+        assert_eq!(parse_limit("  "), Err(()));
         assert_eq!(parse_limit("25"), Ok(Some(25_000_000)));
-        assert_eq!(parse_limit("$12.50"), Ok(Some(12_500_000)));
+        assert_eq!(parse_limit("$12.50"), Err(()));
         assert_eq!(parse_limit("12,5"), Ok(Some(12_500_000)));
-        assert_eq!(parse_limit("1 000"), Ok(Some(1_000_000_000)));
+        assert_eq!(parse_limit("1 000"), Err(()));
         assert_eq!(parse_limit("0"), Ok(Some(0)));
         assert_eq!(parse_limit("-1"), Err(()));
         assert_eq!(parse_limit("ten"), Err(()));
@@ -2965,8 +3032,16 @@ mod tests {
     }
 
     #[test]
-    fn editor_patch_only_carries_changes() {
-        let key = ManagedKey {
+    fn fractional_cents_survive_an_unrelated_edit() {
+        for original in [1_234_000, 1, 1_999_999] {
+            let text = limit_text(Some(original));
+            assert_eq!(editor_limit(&text, Some(original)), Ok(Some(original)));
+        }
+        assert_eq!(editor_limit("5", Some(1_234_000)), Ok(Some(5_000_000)));
+    }
+
+    fn managed_key() -> ManagedKey {
+        ManagedKey {
             hash: "h".into(),
             name: "k".into(),
             label: None,
@@ -2980,7 +3055,118 @@ mod tests {
             usage_monthly_microusd: 0,
             created_at: None,
             expires_at: None,
+        }
+    }
+
+    #[test]
+    fn replacement_credentials_invalidate_a_loaded_and_refreshing_directory() {
+        let mut admin = KeyAdmin::default();
+        let mut settings = Settings::default();
+        let instance = ProviderInstance::primary(ProviderKind::OpenRouter);
+        let account = instance.openrouter.as_ref().unwrap().id.clone();
+        let revision = instance.credentials_revision;
+        settings.instances = vec![instance];
+        let (old, _) = admin.begin_load(&account, revision).unwrap();
+        let entry = admin.loading(&account, old).unwrap();
+        entry.keys.push(managed_key());
+        entry.loaded = true;
+        assert!(admin.begin_load(&account, revision).is_none());
+        settings.instances[0].credentials_revision += 1;
+        admin.sync_credentials(&settings);
+        assert!(admin.accounts.is_empty());
+        let (new, cache) = admin.begin_load(&account, revision + 1).unwrap();
+        assert!(cache);
+        assert!(admin.loading(&account, old).is_none());
+        let entry = admin.loading(&account, new).unwrap();
+        assert!(!entry.loaded && entry.keys.is_empty());
+    }
+
+    #[test]
+    fn only_the_submitted_form_or_its_reveal_accepts_an_operation() {
+        let mut admin = KeyAdmin::default();
+        let stale = admin.operation();
+        let operation = admin.operation();
+        let provider = ProviderId::primary(ProviderKind::OpenRouter);
+        let page = KeyPage::Create(CreateForm {
+            operation,
+            provider,
+            account: "account".into(),
+            reset: LimitReset::Monthly,
+            expiry: Expiry::Never,
+            byok: false,
+            track: true,
+            saving: true,
+            error: None,
+        });
+        assert!(page.pinned() && page.creating(operation));
+        assert!(!page.creating(stale));
+        admin.page = Some(KeyPage::Reveal(Reveal {
+            operation,
+            provider,
+            account: "account".into(),
+            key: managed_key(),
+            secret: Zeroizing::new(String::new()),
+            copied: false,
+            tracking: Some(TrackState::Saving),
+        }));
+        admin.finish_tracking(stale, Ok(()));
+        assert!(matches!(
+            &admin.page,
+            Some(KeyPage::Reveal(Reveal {
+                tracking: Some(TrackState::Saving),
+                ..
+            }))
+        ));
+        admin.finish_tracking(operation, Ok(()));
+        assert!(matches!(
+            &admin.page,
+            Some(KeyPage::Reveal(Reveal {
+                tracking: Some(TrackState::Saved),
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn ambiguous_masks_never_remove_local_keys() {
+        let mut key = managed_key();
+        key.label = Some("sk-or...0123".into());
+        let local = TrackedKey {
+            id: "a".into(),
+            name: String::new(),
+            masked: Some("sk-or-x...0123".into()),
+            spending: Default::default(),
+            has_live_usage: false,
+            expires_at: None,
+            disabled: false,
         };
+        let managed = std::slice::from_ref(&key);
+        let tracked = std::slice::from_ref(&local);
+        assert_eq!(
+            unique_tracked_id(&key, managed, tracked).as_deref(),
+            Some("a")
+        );
+        let other = TrackedKey {
+            id: "b".into(),
+            ..local.clone()
+        };
+        assert_eq!(
+            unique_tracked_id(&key, managed, &[local.clone(), other]),
+            None
+        );
+        let second = ManagedKey {
+            hash: "other".into(),
+            ..key.clone()
+        };
+        assert_eq!(
+            unique_tracked_id(&key, &[key.clone(), second], tracked),
+            None
+        );
+    }
+
+    #[test]
+    fn editor_patch_only_carries_changes() {
+        let key = managed_key();
         assert!(editor_patch(&key, Some(20_000_000), LimitReset::Weekly, false).is_empty());
         let patch = editor_patch(&key, None, LimitReset::Weekly, true);
         assert_eq!(patch.limit_microusd, Some(None));

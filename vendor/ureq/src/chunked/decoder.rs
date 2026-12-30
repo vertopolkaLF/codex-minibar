@@ -149,6 +149,9 @@ where
     R: Read,
 {
     fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let remaining_chunks_size = match self.remaining_chunks_size {
             Some(c) => c,
             None => {
@@ -166,20 +169,11 @@ where
             }
         };
 
-        // second possibility: we continue reading from a chunk
-        if buf.len() < remaining_chunks_size {
-            let read = self.source.read(buf)?;
-            self.remaining_chunks_size = Some(remaining_chunks_size - read);
-            return Ok(read);
+        let len = buf.len().min(remaining_chunks_size);
+        let read = self.source.read(&mut buf[..len])?;
+        if read == 0 {
+            return Err(IoError::new(ErrorKind::UnexpectedEof, DecoderError));
         }
-
-        // third possibility: the read request goes further than the current chunk
-        // we simply read until the end of the chunk and return
-        assert!(buf.len() >= remaining_chunks_size);
-
-        let buf = &mut buf[..remaining_chunks_size];
-        let read = self.source.read(buf)?;
-
         self.remaining_chunks_size = if read == remaining_chunks_size {
             self.read_carriage_return()?;
             self.read_line_feed()?;

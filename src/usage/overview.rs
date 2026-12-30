@@ -360,31 +360,53 @@ fn load_provider_data(
     mode: SnapshotMode,
     hours: (DateTime<Local>, DateTime<Local>),
 ) -> anyhow::Result<ProviderData> {
-    let mut data = ProviderData {
-        daily: store.load_usage_daily(provider, load_days)?.daily,
-        ..Default::default()
-    };
-    if mode == SnapshotMode::Spend {
-        return Ok(data);
-    }
-    data.sessions = store.count_session_paths(provider, start_date, end_date)?;
-    data.projects = store.load_project_breakdown(provider, start_date, end_date)?;
-    match (mode, hours) {
-        // OpenRouter keeps hours per model in its analytics cache, aligned to
-        // the chart's own hour grid.
-        (SnapshotMode::Hourly, (start, end)) if provider.kind() == ProviderKind::OpenRouter => {
+    let reads = store.usage_reads(provider)?;
+    let mut data = ProviderData::default();
+    if mode == SnapshotMode::Hourly {
+        // Day-only breakdowns include requests outside the chart window.
+        let (start, end) = hours;
+        if provider.kind() == ProviderKind::OpenRouter {
             for (model, at, usage) in
                 crate::providers::openrouter::analytics::hourly_rows(store, provider, start, end)?
             {
                 data.hourly.entry(at).or_default().add(&usage);
                 data.models.push((model, usage));
             }
+        } else {
+            data.hourly = store.load_usage_hourly_from(provider, start, end, &reads)?;
+            // A covered legacy hour or a replay spanning the cutoff can leave
+            // incomplete detail. Never mix it with a different chart total.
+            if !data.hourly.is_empty()
+                && let Some((sessions, details)) =
+                    store.hourly_breakdown(provider, start, end, &reads)?
+                && sum_usage(details.daily.iter().map(|d| &d.usage))
+                    == sum_usage(data.hourly.values())
+            {
+                data.sessions = sessions;
+                data.models = details
+                    .models
+                    .into_iter()
+                    .map(|(key, _, usage)| (key, usage))
+                    .collect();
+                data.projects = details
+                    .projects
+                    .into_iter()
+                    .map(|(key, _, usage)| (key, usage))
+                    .collect();
+            }
         }
-        (SnapshotMode::Hourly, (start, end)) => {
-            data.hourly = store.load_usage_hourly(provider, start, end)?;
-            data.models = store.load_model_breakdown(provider, start_date, end_date)?;
+    } else {
+        data.daily = store
+            .load_usage_daily_from(provider, load_days, &reads)?
+            .daily;
+        if mode != SnapshotMode::Spend {
+            data.sessions =
+                store.count_session_paths_from(provider, start_date, end_date, &reads)?;
+            data.projects =
+                store.load_project_breakdown_from(provider, start_date, end_date, &reads)?;
+            data.models =
+                store.load_model_breakdown_from(provider, start_date, end_date, &reads)?;
         }
-        _ => data.models = store.load_model_breakdown(provider, start_date, end_date)?,
     }
     Ok(data)
 }
@@ -485,10 +507,11 @@ fn assemble_overview_snapshot(
         });
     }
     // Keep in-memory limits as a fallback when the store has not hydrated yet.
-    if snapshot
-        .providers
-        .iter()
-        .all(|entry| entry.usage.requests == 0)
+    if !hourly
+        && snapshot
+            .providers
+            .iter()
+            .all(|entry| entry.usage.requests == 0)
     {
         for entry in &mut snapshot.providers {
             if let UsageBucket::Instance(provider) = entry.provider {
@@ -585,7 +608,7 @@ fn assemble_overview_snapshot(
             .map(|(date, providers)| {
                 let mut row = BreakdownRow {
                     label: crate::i18n::month_day(*date),
-                    weekday: Some(weekday_short(*date).to_owned()),
+                    weekday: Some(crate::i18n::weekday(date.weekday()).to_owned()),
                     by_provider: providers.clone(),
                     ..Default::default()
                 };
@@ -895,32 +918,29 @@ pub fn combine_groups(
         })
         .collect();
 
-    out.day_rows = snapshot
-        .day_rows
-        .iter()
-        .map(|row| {
-            let mut by_provider = BTreeMap::<UsageBucket, TokenUsage>::new();
-            for (bucket, usage) in &row.by_provider {
-                by_provider
-                    .entry(resolve_bucket(bucket, mapping))
-                    .or_default()
-                    .add(usage);
-            }
-            let mut next = BreakdownRow {
-                label: row.label.clone(),
-                weekday: row.weekday.clone(),
-                at: row.at,
-                by_provider,
-                unknown: row.unknown,
-                path: row.path.clone(),
-                sort_rank: row.sort_rank,
-                ..Default::default()
-            };
-            sum_row_providers(&mut next);
-            next.share = share(row_metric(metric, &next), total_metric);
-            next
-        })
-        .collect();
+    let regroup = |row: &BreakdownRow| {
+        let mut by_provider = BTreeMap::<UsageBucket, TokenUsage>::new();
+        for (bucket, usage) in &row.by_provider {
+            by_provider
+                .entry(resolve_bucket(bucket, mapping))
+                .or_default()
+                .add(usage);
+        }
+        let mut next = BreakdownRow {
+            label: row.label.clone(),
+            weekday: row.weekday.clone(),
+            at: row.at,
+            by_provider,
+            unknown: row.unknown,
+            path: row.path.clone(),
+            sort_rank: row.sort_rank,
+            ..Default::default()
+        };
+        sum_row_providers(&mut next);
+        next.share = share(row_metric(metric, &next), total_metric);
+        next
+    };
+    out.day_rows = snapshot.day_rows.iter().map(regroup).collect();
 
     let mut model_map = BTreeMap::<(Option<UsageBucket>, String), BreakdownRow>::new();
     for row in &snapshot.model_rows {
@@ -952,32 +972,7 @@ pub fn combine_groups(
     out.model_rows
         .sort_by_key(|row| std::cmp::Reverse(row_metric(metric, row)));
 
-    out.project_rows = snapshot
-        .project_rows
-        .iter()
-        .map(|row| {
-            let mut by_provider = BTreeMap::<UsageBucket, TokenUsage>::new();
-            for (bucket, usage) in &row.by_provider {
-                by_provider
-                    .entry(resolve_bucket(bucket, mapping))
-                    .or_default()
-                    .add(usage);
-            }
-            let mut next = BreakdownRow {
-                label: row.label.clone(),
-                weekday: row.weekday.clone(),
-                at: row.at,
-                by_provider,
-                unknown: row.unknown,
-                path: row.path.clone(),
-                sort_rank: row.sort_rank,
-                ..Default::default()
-            };
-            sum_row_providers(&mut next);
-            next.share = share(row_metric(metric, &next), total_metric);
-            next
-        })
-        .collect();
+    out.project_rows = snapshot.project_rows.iter().map(regroup).collect();
     sort_rows(&mut out.project_rows, metric);
 
     out
@@ -1004,7 +999,11 @@ pub fn exclude_providers(
             .retain(|provider, _| !excluded.contains(provider));
         point.total = sum_values(point.by_provider.values());
     }
-    for row in &mut snapshot.day_rows {
+    for row in snapshot
+        .day_rows
+        .iter_mut()
+        .chain(&mut snapshot.project_rows)
+    {
         row.by_provider
             .retain(|provider, _| !excluded.contains(provider));
         sum_row_providers(row);
@@ -1017,12 +1016,6 @@ pub fn exclude_providers(
             .is_none_or(|provider| !excluded.contains(provider))
     });
     for row in &mut snapshot.model_rows {
-        row.share = share(row_metric(metric, row), total_metric);
-    }
-    for row in &mut snapshot.project_rows {
-        row.by_provider
-            .retain(|provider, _| !excluded.contains(provider));
-        sum_row_providers(row);
         row.share = share(row_metric(metric, row), total_metric);
     }
     snapshot
@@ -1075,8 +1068,9 @@ fn project_rows(
             let mut row = BreakdownRow {
                 label,
                 unknown: key.is_empty(),
-                path: (!key.is_empty() && std::path::Path::new(&root).is_dir())
-                    .then(|| root.clone()),
+                path: (std::path::Path::new(&root).is_absolute()
+                    && std::path::Path::new(&root).is_dir())
+                .then(|| root.clone()),
                 by_provider,
                 sort_rank,
                 ..Default::default()
@@ -1116,10 +1110,6 @@ fn sort_rows(rows: &mut [BreakdownRow], metric: OverviewMetric) {
             .cmp(&right.unknown)
             .then_with(|| row_metric(metric, right).cmp(&row_metric(metric, left)))
     });
-}
-
-fn weekday_short(date: NaiveDate) -> &'static str {
-    crate::i18n::weekday(date.weekday())
 }
 
 pub fn format_hour_label(at: DateTime<Local>) -> String {
@@ -1604,7 +1594,7 @@ mod tests {
             day_rows: vec![
                 BreakdownRow {
                     label: crate::i18n::month_day(d2),
-                    weekday: Some(weekday_short(d2).to_owned()),
+                    weekday: Some(crate::i18n::weekday(d2.weekday()).to_owned()),
                     by_provider: BTreeMap::from([(c_b.clone(), mk(1_200_000, 1_100))]),
                     cost_microusd: 1_200_000,
                     tokens: 1_100,
@@ -1614,7 +1604,7 @@ mod tests {
                 },
                 BreakdownRow {
                     label: crate::i18n::month_day(d1),
-                    weekday: Some(weekday_short(d1).to_owned()),
+                    weekday: Some(crate::i18n::weekday(d1.weekday()).to_owned()),
                     by_provider: BTreeMap::from([
                         (c_b.clone(), mk(0, 500)),
                         (cl_b.clone(), mk(100_000, 0)),

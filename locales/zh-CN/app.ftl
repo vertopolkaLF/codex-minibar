@@ -166,8 +166,6 @@ usage = 用量：
 
 remove-key = 移除密钥
 
-msg-1-banked-reset = 1 次已储备重置
-
 count-banked-resets = { $count } 次重置
 
 available-to-use = 可用
@@ -614,8 +612,6 @@ start-editing = 开始编辑
 use-two-columns = 使用双列
 
 several-accounts-of-one-provider = 同一提供商的多个账户
-follow-t3-code-accounts = 自动添加 T3 Code 账户
-follow-t3-code-accounts-description = 你在 T3 Code 中登录的每个 Antigravity 账户都会在这里获得一个与 T3 Code 中同名的实例。
 
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = 独立标签页为每个实例提供一个标签页。分组模式为每个提供商显示一个标签页，可切换账户或堆叠显示所有账户。
 
@@ -716,10 +712,8 @@ msg-1-hour = 1 小时
 
 msg-3-hours = 3 小时
 
-# src/ui/settings_window/general.rs
 msg-2-hours = 2 小时
 
-# src/ui/settings_window/general.rs
 msg-5-hours = 5 小时
 
 msg-6-hours = 6 小时
@@ -826,7 +820,7 @@ when-5-hour-remaining-hits = 5 小时剩余额度降至 { $v0 }% 时
 
 when-weekly-remaining-hits = 每周剩余额度降至 { $v0 }% 时
 
-low-usage = 低用量
+low-usage = 剩余额度不足
 
 shows-a-notification-once-per-window-when-the-remaining-share-dro = 每个额度窗口内，剩余比例降至阈值时通知一次。
 
@@ -1276,7 +1270,6 @@ grok-build-app-folder = Grok Build 应用文件夹
 
 grok-cli-folder = Grok CLI 文件夹
 
-# src/ui/settings_window/providers.rs
 command-code-cli-folder = Command Code CLI 文件夹
 
 kiro-ide-folder = Kiro IDE 文件夹
@@ -1302,7 +1295,6 @@ reads-subscription-quota-from-your-existing-official-agy-windows = 通过现有�
 
 reads-supergrok-subscription-credits-from-your-existing-official = 通过现有的官方 Grok CLI 登录读取 SuperGrok 订阅积分。
 
-# src/ui/settings_window/providers.rs
 reads-command-code-5h-weekly-and-monthly-credits-from-your-existin = 通过现有的官方 CLI 登录读取 Command Code 的 5 小时、每周和每月积分。
 
 fetches-kiro-s-live-monthly-credits-with-its-shared-sign-in-recog = 通过 Kiro 共享登录获取实时每月积分；可识别 IDE、Crew 和 CLI 安装。
@@ -1326,7 +1318,6 @@ antigravity-renewal-failed = Antigravity 配置文件会话已过期，agy 无�
 
 grok-cli = Grok CLI
 
-# src/ui/settings_window/providers.rs
 command-code-cli = Command Code CLI
 
 kiro-ide = Kiro IDE
@@ -1455,10 +1446,6 @@ applies-immediately-to-every-app-window-and-notification-auto-fol = 立即应用
 
 auto-windows = 自动（Windows）
 
-english = English
-
-msg-russian = Русский
-
 codex-minibar-settings = Codex Minibar 设置
 
 welcome-to-codex-minibar = 欢迎使用 Codex Minibar
@@ -1493,13 +1480,10 @@ to = { $v0 } 至 { $v1 }
 
 share-1-of-other = 占 { $v0 } 的 { $share }% · { $other }
 
-# application
 excluded-other = 已排除 · { $other }
 
-# application
 exclude-from-usage-stats = 点击以从用量统计中排除
 
-# application
 include-in-usage-stats = 点击以计入用量统计
 
 cost-885dc4 = 费用
@@ -1532,7 +1516,6 @@ folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = 包含 agy.e
 
 folder-with-grok-exe-grok-cmd-or-grok-ps1-leave-empty-to-find-it = 包含 grok.exe、grok.cmd 或 grok.ps1 的文件夹。留空以自动查找。
 
-# src/ui/settings_window/providers.rs
 folder-with-cmdc-cmd-or-cmdc-ps1-leave-empty-to-find-it-automati = 包含 cmdc.cmd 或 cmdc.ps1 的文件夹。留空以自动查找。
 
 folder-containing-kiro-exe-or-the-executable-itself-leave-empty-t = 包含 Kiro.exe 的文件夹或可执行文件本身。留空以自动查找。
@@ -1978,7 +1961,6 @@ game-mode-off-body = 已恢复正常检查和通知
 # src/ui/settings_window/command_palette.rs
 command-palette = Command Palette
 
-# src/ui/settings_window/command_palette.rs
 stream-deck = Stream Deck
 
 # src/ui/settings_window/command_palette.rs
@@ -2053,13 +2035,10 @@ before-when = { $when } 之前
 # src/ui/popup_window/ui/cards.rs
 time-ago = { $time }前
 
-# src/ui/popup_window/ui/cards.rs
 new-codex-banked-reset-info = 新的 Codex 储存重置信息
 
-# src/ui/popup_window/ui/cards.rs
 a-possible-codex-reset-is-expected-before-when-within-countdown = Codex 可能在 { $when } 之前重置（{ $countdown } 内）
 
-# src/ui/popup_window/ui/cards.rs
 label-possible-reset-before-when-within-countdown = { $label }：可能在 { $when } 之前重置（{ $countdown } 内）
 
 # src/ui/popup_window/ui/cards.rs
@@ -2087,7 +2066,6 @@ popup-placement-bottom-center = 底部居中
 popup-placement-bottom-right = 右下
 linux-popup-placement-description = 弹出窗口在屏幕上打开的位置。
 linux-popup-placement-wayland = 在 Wayland 上，窗口的打开位置由桌面决定，因此此设置仅在 X11 会话中生效。
-popup-drag-header = 拖动以移动
 popup-close = 关闭面板
 
 show-popup-action-bar = 显示弹出面板操作栏
@@ -2198,7 +2176,6 @@ linux-popup-shortcut-choose = 设置快捷键
 linux-popup-shortcut-dialog-hint = 按下要使用的组合键。它将作为自定义快捷键保存到桌面的键盘设置中。
 linux-popup-shortcut-needs-modifier = 请包含 Ctrl、Alt 或 Super，或使用 F13–F24。
 linux-popup-shortcut-save-failed = 桌面未接受该快捷键。请重试，或在其键盘设置中添加命令。
-# src/ui/settings_window/providers.rs
 linux-reads-subscription-quota-from-your-existing-official-agy-windows = 通过现有的官方 agy 登录读取订阅额度。
 linux-folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = 包含 agy 可执行文件的文件夹。留空以自动查找。
 
@@ -2335,3 +2312,11 @@ using-github-cli-sign-in = 正在使用 GitHub CLI 登录
 kimi-code-cli-sign-in = Kimi Code CLI 登录
 using-kimi-code-cli-sign-in = 正在使用 Kimi Code CLI 登录
 optional-only-needed-without-kimi-cli-or-env = 可选。仅在没有 Kimi Code CLI 登录或 KIMI_CODE_API_KEY 时需要。
+
+linux-game-mode-description = 降低限额和使用量的检查频率，以低优先级运行并暂停通知。“自动”模式会在检测到游戏运行时开启，直到游戏退出。
+linux-kiro-crew-folder-hint = 请选择 Kiro Crew 可执行文件。Linux 不支持自动检测。
+linux-codex-folder-hint = 包含 codex 的文件夹。留空以自动检测。
+linux-claude-folder-hint = 包含 claude 的文件夹。留空以自动检测。
+linux-cursor-folder-hint = 包含 cursor 的文件夹。留空以自动检测。
+linux-kiro-folder-hint = 包含 kiro 的文件夹。留空以自动检测。
+linux-kiro-cli-folder-hint = 包含 kiro-cli 的文件夹。留空以自动检测。

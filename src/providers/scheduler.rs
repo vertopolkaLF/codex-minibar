@@ -69,33 +69,34 @@ pub struct ActivationState {
     pub secondary: Option<Box<ActivationState>>,
 }
 
-/// Returns the next local-time occurrence on one selected weekday after `now`.
+/// Resolve each wall-clock occurrence independently. Skip a missing spring
+/// hour and use only the first occurrence of a repeated autumn hour.
+fn scheduled_time(rule: &ScheduledActivation, date: chrono::NaiveDate) -> Option<DateTime<Utc>> {
+    let local = date.and_hms_opt(
+        u32::from(rule.time_minutes / 60),
+        u32::from(rule.time_minutes % 60),
+        0,
+    )?;
+    Local
+        .from_local_datetime(&local)
+        .earliest()
+        .map(|time| time.with_timezone(&Utc))
+}
+
 fn next_scheduled_activation_on(
     rule: &ScheduledActivation,
     weekday: u8,
     now: DateTime<Utc>,
 ) -> DateTime<Utc> {
-    let local_now = now.with_timezone(&Local);
-    let today = local_now.date_naive();
+    let today = now.with_timezone(&Local).date_naive();
     let days = (u32::from(weekday) + 7 - today.weekday().num_days_from_monday()) % 7;
-    let date = today + Duration::days(i64::from(days));
-    let hour = u32::from(rule.time_minutes / 60);
-    let minute = u32::from(rule.time_minutes % 60);
-    let candidate = Local
-        .with_ymd_and_hms(date.year(), date.month(), date.day(), hour, minute, 0)
-        .single()
-        .or_else(|| {
-            Local
-                .with_ymd_and_hms(date.year(), date.month(), date.day(), hour, minute, 0)
-                .earliest()
-        })
-        .unwrap_or(local_now)
-        .with_timezone(&Utc);
-    if candidate > now {
-        candidate
-    } else {
-        candidate + Duration::days(7)
-    }
+    // The first date may have passed and the next week may have a DST gap.
+    [0, 7, 14]
+        .into_iter()
+        .filter_map(|offset| today.checked_add_signed(Duration::days(i64::from(days) + offset)))
+        .filter_map(|date| scheduled_time(rule, date))
+        .find(|time| *time > now)
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
 /// Returns the earliest next occurrence among all selected weekdays.
@@ -128,20 +129,23 @@ pub fn due_scheduled_activation_for<'a>(
     let fired = state
         .for_pool(pool)
         .map(|pool_state| &pool_state.fired_scheduled_occurrences);
+    let today = now.with_timezone(&Local).date_naive();
+    let dates = [Some(today), today.pred_opt()];
     rules
         .iter()
         .filter(|rule| rule.enabled && rule.target.includes(pool))
         .flat_map(|rule| {
-            rule.weekdays
-                .iter()
-                .copied()
-                .map(move |weekday| (rule, weekday))
-        })
-        .filter_map(|(rule, weekday)| {
-            let occurrence = next_scheduled_activation_on(rule, weekday, now) - Duration::days(7);
-            (now - occurrence <= AUTO_ACTIVATION_SCHEDULE_GUARD
-                && fired.and_then(|map| map.get(&rule.id)) != Some(&occurrence))
-            .then_some((rule, occurrence))
+            dates.into_iter().flatten().filter_map(move |date| {
+                let weekday = date.weekday().num_days_from_monday() as u8;
+                if !rule.weekdays.contains(&weekday) {
+                    return None;
+                }
+                let occurrence = scheduled_time(rule, date)?;
+                (occurrence <= now
+                    && now - occurrence <= AUTO_ACTIVATION_SCHEDULE_GUARD
+                    && fired.and_then(|map| map.get(&rule.id)) != Some(&occurrence))
+                .then_some((rule, occurrence))
+            })
         })
         .min_by_key(|(_, occurrence)| *occurrence)
 }
@@ -230,23 +234,29 @@ impl ActivationState {
             {
                 return Decision::Skip;
             }
-            let observations = &self.unactivated_reset_observations;
-            if observations.len() == 2 {
-                let current = UnactivatedResetObservation {
-                    sampled_at,
-                    resets_at,
-                };
-                if unactivated_reset_series_is_moving(&observations[0], &observations[1], &current)
-                {
-                    return Decision::ActivateNow;
-                }
-            }
-            return Decision::Skip;
+            return self.decide_sliding_window(sampled_at, resets_at);
         }
         if window.resets_at.is_none() && !self.attempted_without_active_window {
             Decision::ActivateNow
         } else {
             Decision::Skip
+        }
+    }
+
+    fn decide_sliding_window(
+        &self,
+        sampled_at: DateTime<Utc>,
+        resets_at: DateTime<Utc>,
+    ) -> Decision {
+        let current = UnactivatedResetObservation {
+            sampled_at,
+            resets_at,
+        };
+        match self.unactivated_reset_observations.as_slice() {
+            [first, second] if unactivated_reset_series_is_moving(first, second, &current) => {
+                Decision::ActivateNow
+            }
+            _ => Decision::Skip,
         }
     }
 
@@ -305,18 +315,7 @@ impl ActivationState {
             {
                 return Decision::ActivateNow;
             }
-            let observations = &self.unactivated_reset_observations;
-            if observations.len() == 2 {
-                let current = UnactivatedResetObservation {
-                    sampled_at,
-                    resets_at,
-                };
-                if unactivated_reset_series_is_moving(&observations[0], &observations[1], &current)
-                {
-                    return Decision::ActivateNow;
-                }
-            }
-            return Decision::Skip;
+            return self.decide_sliding_window(sampled_at, resets_at);
         }
         let Some(resets_at) = primary.resets_at else {
             return if self.attempted_without_active_window {
@@ -526,6 +525,34 @@ pub fn session_activation_confirmed(
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn unresolved_wall_time_cannot_fire_at_each_poll() {
+        // An invalid wall time resolves to None just like a spring-forward gap.
+        let rule = ScheduledActivation {
+            id: "gap".into(),
+            provider_id: "codex".into(),
+            enabled: true,
+            weekday: 0,
+            weekdays: (0..7).collect(),
+            time_minutes: 1440,
+            target: crate::settings::ActivationTarget::Primary,
+        };
+        for now in [at(11, 0), at(11, 1)] {
+            assert!(
+                due_scheduled_activation(
+                    std::slice::from_ref(&rule),
+                    &ActivationState::default(),
+                    now
+                )
+                .is_none()
+            );
+            assert_eq!(
+                next_scheduled_activation(&rule, now),
+                DateTime::<Utc>::MAX_UTC
+            );
+        }
+    }
 
     fn at(hour: u32, minute: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 7, 10, hour, minute, 0).unwrap()

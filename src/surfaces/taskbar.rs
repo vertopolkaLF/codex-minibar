@@ -168,7 +168,7 @@ pub(crate) fn preview(
         if slot.is_none() {
             *slot = render::Renderer::new().ok();
         }
-        render::snapshot(slot.as_mut()?, &views, metrics, appearance, None)
+        render::snapshot(slot.as_mut()?, &views, metrics, appearance)
     })?;
     let mut png = Vec::new();
     {
@@ -248,9 +248,10 @@ mod tests {
         (widgets, limits)
     }
 
-    #[test]
-    fn pace_percentage_expands_each_text_layout_but_leaves_dials_alone() {
-        let (widgets, limits) = sample();
+    fn measure_widget(
+        limits: &ProviderLimits,
+        vertical: bool,
+    ) -> impl FnMut(&TaskbarWidget) -> f32 {
         let appearance = model::Appearance {
             light: false,
             colored_icons: true,
@@ -260,12 +261,43 @@ mod tests {
         let metrics = render::Metrics {
             scale: 1.25,
             thickness: 48.0,
-            vertical: false,
+            vertical,
         };
-        let mut width = |widget: &TaskbarWidget| {
-            let view = model::resolve(widget, &limits, appearance);
+        move |widget: &TaskbarWidget| {
+            let view = model::resolve(widget, limits, appearance);
             renderer.measure(&view, metrics).unwrap()
-        };
+        }
+    }
+
+    #[test]
+    fn vertical_graphics_show_labels_even_without_percentages() {
+        let (widgets, limits) = sample();
+        let mut height = measure_widget(&limits, true);
+        for mut widget in widgets {
+            if !matches!(
+                widget.style,
+                TaskbarWidgetStyle::Rings
+                    | TaskbarWidgetStyle::Bars
+                    | TaskbarWidgetStyle::Nested
+                    | TaskbarWidgetStyle::Meters
+            ) {
+                continue;
+            }
+            widget.indicators.truncate(1);
+            widget.show_values = false;
+            widget.show_labels = false;
+            widget.show_pace_percentage = false;
+            widget.reset = crate::settings::TaskbarResetDisplay::Off;
+            let plain = height(&widget);
+            widget.show_labels = true;
+            assert!(height(&widget) > plain, "{:?}", widget.style);
+        }
+    }
+
+    #[test]
+    fn pace_percentage_expands_each_text_layout_but_leaves_dials_alone() {
+        let (widgets, limits) = sample();
+        let mut width = measure_widget(&limits, false);
         for mut widget in widgets {
             // Keep the caption on bars to exceed their minimum width.
             if widget.style != TaskbarWidgetStyle::Bars {
@@ -299,21 +331,7 @@ mod tests {
     #[test]
     fn pace_percentage_shows_without_the_quota_percentage() {
         let (widgets, limits) = sample();
-        let appearance = model::Appearance {
-            light: false,
-            colored_icons: true,
-            accent: [0, 120, 212],
-        };
-        let mut renderer = render::Renderer::new().unwrap();
-        let metrics = render::Metrics {
-            scale: 1.25,
-            thickness: 48.0,
-            vertical: false,
-        };
-        let mut width = |widget: &TaskbarWidget| {
-            let view = model::resolve(widget, &limits, appearance);
-            renderer.measure(&view, metrics).unwrap()
-        };
+        let mut width = measure_widget(&limits, false);
         for mut widget in widgets {
             widget.show_values = false;
             widget.show_labels = false;

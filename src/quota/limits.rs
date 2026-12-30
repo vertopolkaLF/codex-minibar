@@ -238,8 +238,7 @@ impl LimitWindow {
     }
 
     pub fn remaining_percent(&self) -> Option<u8> {
-        self.used_percent
-            .map(|used| 100u8.saturating_sub(used.min(100)))
+        self.used_percent.map(|used| 100u8.saturating_sub(used))
     }
 
     pub fn is_empty(&self) -> bool {

@@ -435,10 +435,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let old = source(root.path(), "26.9.0.0", b"old");
         let new = source(root.path(), "26.10.0.0", b"new");
-        assert_eq!(
-            super::super::desktop_paths_from_packages(&root.path().join("packages")),
-            vec![new, old]
-        );
+        let mut found = super::super::desktop_paths_from_packages(&root.path().join("packages"));
+        super::super::sort_desktop_paths(&mut found);
+        assert_eq!(found, vec![new, old]);
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 

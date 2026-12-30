@@ -82,23 +82,27 @@ fn extraction_required_for(
         .unwrap_or(false)
 }
 
-pub(super) fn desktop_command(executable: &Path) -> String {
+pub(super) fn desktop_command(executable: &Path) -> Result<String> {
     desktop_command_with_extraction(executable, requires_extraction())
 }
 
-fn desktop_command_with_extraction(executable: &Path, extract: bool) -> String {
-    let quoted = quote_exec(executable);
-    if extract {
+fn desktop_command_with_extraction(executable: &Path, extract: bool) -> Result<String> {
+    let quoted = quote_exec(
+        executable
+            .to_str()
+            .context("desktop launcher path is not UTF-8")?,
+    );
+    Ok(if extract {
         format!("{quoted} {EXTRACT_AND_RUN_FLAG}")
     } else {
         quoted
-    }
+    })
 }
 
 /// Quotes an argument for a desktop entry `Exec` key.
-pub(super) fn quote_exec(path: &Path) -> String {
+pub(super) fn quote_exec(path: &str) -> String {
     let mut quoted = String::from('"');
-    for character in path.display().to_string().chars() {
+    for character in path.chars() {
         if matches!(character, '"' | '`' | '$' | '\\') {
             quoted.push('\\');
         }
@@ -114,8 +118,8 @@ pub(super) fn quote_exec(path: &Path) -> String {
         .replace('\t', "\\t")
 }
 
-fn entry(executable: &Path) -> String {
-    entry_for_command(&desktop_command(executable))
+fn entry(executable: &Path) -> Result<String> {
+    Ok(entry_for_command(&desktop_command(executable)?))
 }
 
 fn entry_for_command(command: &str) -> String {
@@ -187,21 +191,21 @@ pub fn apply(enabled: bool) -> Result<()> {
 }
 
 fn write_entry(path: &Path, executable: &Path) -> Result<()> {
-    use std::io::Write;
+    let bytes = entry(executable)?;
     let parent = path.parent().context("autostart entry has no parent")?;
     std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    let mut staged = tempfile::NamedTempFile::new_in(parent).context("stage autostart entry")?;
-    staged
-        .write_all(entry(executable).as_bytes())
-        .context("write autostart entry")?;
-    staged
-        .as_file()
-        .sync_all()
-        .context("flush autostart entry")?;
-    staged
+    stage_entry(parent, bytes.as_bytes())?
         .persist(path)
         .with_context(|| format!("replace {}", path.display()))?;
     Ok(())
+}
+
+pub(super) fn stage_entry(directory: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let mut staged = tempfile::NamedTempFile::new_in(directory).context("stage desktop entry")?;
+    staged.write_all(bytes).context("write desktop entry")?;
+    staged.as_file().sync_all().context("flush desktop entry")?;
+    Ok(staged)
 }
 
 #[cfg(test)]
@@ -218,10 +222,10 @@ mod tests {
         write_entry(&path, Path::new("/new/program")).unwrap();
         let mut old = String::new();
         reader.read_to_string(&mut old).unwrap();
-        assert_eq!(old, entry(Path::new("/old/program")));
+        assert_eq!(old, entry(Path::new("/old/program")).unwrap());
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            entry(Path::new("/new/program"))
+            entry(Path::new("/new/program")).unwrap()
         );
         std::fs::remove_file(&path).unwrap();
         let outside = root.path().join("unrelated.desktop");
@@ -234,7 +238,7 @@ mod tests {
 
     #[test]
     fn autostart_status_honors_desktop_entry_groups_and_whitespace() {
-        let enabled = entry(Path::new("/usr/bin/codex-minibar"));
+        let enabled = entry(Path::new("/usr/bin/codex-minibar")).unwrap();
         assert!(entry_enabled(&enabled));
         assert!(!entry_enabled(&format!("{enabled}Hidden = true\n")));
         assert!(!entry_enabled(&enabled.replace(
@@ -283,9 +287,20 @@ mod tests {
     }
 
     #[test]
+    fn a_non_utf8_program_cannot_replace_a_working_entry() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join(FILE_NAME);
+        std::fs::write(&entry, "original").unwrap();
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/opt/\xff"));
+        assert!(write_entry(&entry, path).is_err());
+        assert_eq!(std::fs::read_to_string(entry).unwrap(), "original");
+    }
+
+    #[test]
     fn exec_paths_are_quoted() {
         assert_eq!(
-            quote_exec(Path::new("/opt/My $Apps/100%/minibar")),
+            quote_exec("/opt/My $Apps/100%/minibar"),
             r#""/opt/My \\$Apps/100%%/minibar""#
         );
     }
@@ -293,18 +308,15 @@ mod tests {
     #[test]
     fn exec_paths_escape_both_desktop_entry_and_command_layers() {
         assert_eq!(
-            quote_exec(Path::new("/opt/a\\b\"c`d/minibar")),
+            quote_exec("/opt/a\\b\"c`d/minibar"),
             r#""/opt/a\\\\b\\"c\\`d/minibar""#
         );
-        assert_eq!(
-            quote_exec(Path::new("/opt/a\nb/minibar")),
-            r#""/opt/a\nb/minibar""#
-        );
+        assert_eq!(quote_exec("/opt/a\nb/minibar"), r#""/opt/a\nb/minibar""#);
     }
 
     #[test]
     fn entry_starts_the_given_program() {
-        let text = entry(Path::new("/usr/bin/codex-minibar"));
+        let text = entry(Path::new("/usr/bin/codex-minibar")).unwrap();
         assert!(text.starts_with("[Desktop Entry]\n"));
         assert!(text.contains("Exec=\"/usr/bin/codex-minibar\"\n"));
     }
@@ -337,7 +349,7 @@ mod tests {
 
     #[test]
     fn extracted_appimages_keep_the_runtime_flag_in_autostart() {
-        let command = desktop_command_with_extraction(Path::new("/opt/My AppImage"), true);
+        let command = desktop_command_with_extraction(Path::new("/opt/My AppImage"), true).unwrap();
         assert_eq!(command, "\"/opt/My AppImage\" --appimage-extract-and-run");
         let entry = entry_for_command(&command);
         assert!(entry.contains("Exec=\"/opt/My AppImage\" --appimage-extract-and-run\n"));

@@ -47,7 +47,10 @@ just-now = ahora mismo
 
 seconds-seconds-ago = hace { $seconds } segundos
 
-minutes-ago = hace { $v0 } minutos
+minutes-ago = { $v0 ->
+    [one] hace { $v0 } minuto
+   *[other] hace { $v0 } minutos
+    }
 
 updated-elapsed = Actualizado { $elapsed }
 
@@ -165,8 +168,6 @@ expires-in = Caduca en
 usage = Uso:
 
 remove-key = Eliminar clave
-
-msg-1-banked-reset = 1 restablecimiento acumulado
 
 count-banked-resets = { $count ->
     [one] { $count } restablecimiento
@@ -617,8 +618,6 @@ start-editing = Empezar a editar
 use-two-columns = Usar dos columnas
 
 several-accounts-of-one-provider = Varias cuentas de un proveedor
-follow-t3-code-accounts = Añadir cuentas de T3 Code automáticamente
-follow-t3-code-accounts-description = Cada cuenta de Antigravity con la que inicies sesión en T3 Code tiene aquí su propia instancia, con el nombre que usa en T3 Code.
 
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = Pestañas separadas da una pestaña a cada instancia. Agrupado muestra una pestaña por proveedor, con un selector de cuentas o todas las cuentas apiladas.
 
@@ -719,10 +718,8 @@ msg-1-hour = 1 hora
 
 msg-3-hours = 3 horas
 
-# src/ui/settings_window/general.rs
 msg-2-hours = 2 horas
 
-# src/ui/settings_window/general.rs
 msg-5-hours = 5 horas
 
 msg-6-hours = 6 horas
@@ -829,7 +826,7 @@ when-5-hour-remaining-hits = Cuando el restante de 5 horas llegue al { $v0 }%
 
 when-weekly-remaining-hits = Cuando el restante semanal llegue al { $v0 }%
 
-low-usage = Uso bajo
+low-usage = Poca cuota restante
 
 shows-a-notification-once-per-window-when-the-remaining-share-dro = Muestra una notificación una vez por ventana cuando la proporción restante baja hasta el umbral.
 
@@ -1279,7 +1276,6 @@ grok-build-app-folder = Carpeta de la aplicación Grok Build
 
 grok-cli-folder = Carpeta de Grok CLI
 
-# src/ui/settings_window/providers.rs
 command-code-cli-folder = Carpeta de Command Code CLI
 
 kiro-ide-folder = Carpeta de Kiro IDE
@@ -1305,7 +1301,6 @@ reads-subscription-quota-from-your-existing-official-agy-windows = Lee la cuota 
 
 reads-supergrok-subscription-credits-from-your-existing-official = Lee los créditos de la suscripción SuperGrok desde tu inicio de sesión oficial actual de Grok CLI.
 
-# src/ui/settings_window/providers.rs
 reads-command-code-5h-weekly-and-monthly-credits-from-your-existin = Lee los créditos de 5 horas, semanales y mensuales de Command Code desde tu inicio de sesión oficial actual de la CLI.
 
 fetches-kiro-s-live-monthly-credits-with-its-shared-sign-in-recog = Obtiene los créditos mensuales actuales de Kiro con su inicio de sesión compartido; reconoce instalaciones de IDE, Crew y CLI.
@@ -1329,7 +1324,6 @@ antigravity-renewal-failed = La sesión de este perfil de Antigravity caducó y 
 
 grok-cli = Grok CLI
 
-# src/ui/settings_window/providers.rs
 command-code-cli = Command Code CLI
 
 kiro-ide = Kiro IDE
@@ -1458,10 +1452,6 @@ applies-immediately-to-every-app-window-and-notification-auto-fol = Se aplica in
 
 auto-windows = Automático (Windows)
 
-english = English
-
-msg-russian = Русский
-
 codex-minibar-settings = Configuración de Codex Minibar
 
 welcome-to-codex-minibar = Bienvenido a Codex Minibar
@@ -1508,13 +1498,10 @@ to = { $v0 } a { $v1 }
 
 share-1-of-other = { $share }% de { $v0 } · { $other }
 
-# application
 excluded-other = Excluido · { $other }
 
-# application
 exclude-from-usage-stats = Haz clic para excluir de las estadísticas
 
-# application
 include-in-usage-stats = Haz clic para incluir en las estadísticas
 
 cost-885dc4 = coste
@@ -1550,7 +1537,6 @@ folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = Carpeta con 
 
 folder-with-grok-exe-grok-cmd-or-grok-ps1-leave-empty-to-find-it = Carpeta con grok.exe, grok.cmd o grok.ps1. Déjalo vacío para encontrarla automáticamente.
 
-# src/ui/settings_window/providers.rs
 folder-with-cmdc-cmd-or-cmdc-ps1-leave-empty-to-find-it-automati = Carpeta con cmdc.cmd o cmdc.ps1. Déjalo vacío para encontrarla automáticamente.
 
 folder-containing-kiro-exe-or-the-executable-itself-leave-empty-t = Carpeta con Kiro.exe o el propio ejecutable. Déjalo vacío para encontrarlo automáticamente.
@@ -1999,7 +1985,6 @@ game-mode-off-body = Vuelven las consultas y notificaciones normales
 # src/ui/settings_window/command_palette.rs
 command-palette = Command Palette
 
-# src/ui/settings_window/command_palette.rs
 stream-deck = Stream Deck
 
 # src/ui/settings_window/command_palette.rs
@@ -2074,13 +2059,10 @@ before-when = Antes de { $when }
 # src/ui/popup_window/ui/cards.rs
 time-ago = hace { $time }
 
-# src/ui/popup_window/ui/cards.rs
 new-codex-banked-reset-info = Nueva información de restablecimiento guardado de Codex
 
-# src/ui/popup_window/ui/cards.rs
 a-possible-codex-reset-is-expected-before-when-within-countdown = Se espera un posible restablecimiento de Codex antes de { $when } (en menos de { $countdown })
 
-# src/ui/popup_window/ui/cards.rs
 label-possible-reset-before-when-within-countdown = { $label }: posible restablecimiento antes de { $when } (en menos de { $countdown })
 
 # src/ui/popup_window/ui/cards.rs
@@ -2108,7 +2090,6 @@ popup-placement-bottom-center = Abajo al centro
 popup-placement-bottom-right = Abajo a la derecha
 linux-popup-placement-description = Dónde se abre la ventana en la pantalla.
 linux-popup-placement-wayland = En Wayland, el escritorio decide dónde se abren las ventanas, así que esto solo se aplica en sesiones X11.
-popup-drag-header = Arrastra para mover
 popup-close = Cerrar panel
 
 show-popup-action-bar = Mostrar barra de acciones del panel emergente
@@ -2219,7 +2200,6 @@ linux-popup-shortcut-choose = Definir atajo
 linux-popup-shortcut-dialog-hint = Pulsa la combinación de teclas que quieras usar. Se guardará como atajo personalizado en los ajustes de teclado de tu escritorio.
 linux-popup-shortcut-needs-modifier = Incluye Ctrl, Alt o Super, o usa F13–F24.
 linux-popup-shortcut-save-failed = El escritorio no aceptó el atajo. Reinténtalo o añade el comando en sus ajustes de teclado.
-# src/ui/settings_window/providers.rs
 linux-reads-subscription-quota-from-your-existing-official-agy-windows = Lee la cuota de suscripción desde tu inicio de sesión oficial actual de agy.
 linux-folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = Carpeta con el ejecutable agy. Déjalo vacío para encontrarlo automáticamente.
 
@@ -2247,10 +2227,10 @@ freebuff-daily-hours = Horas diarias
 freebuff-wallet = Monedero
 freebuff-cli-folder = Carpeta de la CLI de Freebuff
 freebuff-cli-folder-description = Carpeta que contiene el ejecutable de Freebuff. Déjala vacía para buscarlo automáticamente.
-freebuff-sign-in-found = Se encontr? una sesi?n de Freebuff en este dispositivo.
-freebuff-sign-in-required = Abre Freebuff e inicia sesi?n.
+freebuff-sign-in-found = Se encontró una sesión de Freebuff en este dispositivo.
+freebuff-sign-in-required = Abre Freebuff e inicia sesión.
 freebuff-runtime-description = Lee las horas diarias y el saldo del monedero de tu cuenta de Freebuff.
-freebuff-sign-in-rejected = Freebuff ha rechazado tu sesi?n. Vuelve a iniciar sesi?n en Freebuff.
+freebuff-sign-in-rejected = Freebuff ha rechazado tu sesión. Vuelve a iniciar sesión en Freebuff.
 freebuff-keychain-unavailable = No se pudo leer el token de Freebuff del almacén de credenciales del sistema.
 freebuff-quota-unavailable = Freebuff no ha indicado ninguna cuota para esta cuenta.
 
@@ -2292,7 +2272,7 @@ create-account-group = Crear grupo
 account-group-required = Escribe un nombre de grupo y selecciona al menos una cuenta disponible.
 account-group-exists = Este proveedor ya tiene un grupo con ese nombre.
 disband-account-group = Disolver grupo
-disband-account-group-confirm = Se eliminará el grupo «{$name}». Las {$count} cuentas seguirán disponibles por separado, conservando su configuración e historial de uso. Los widgets vinculados a este grupo se desactivarán.
+disband-account-group-confirm = Se eliminará el grupo «{$name}». Las cuentas ({$count}) seguirán disponibles por separado, conservando su configuración e historial de uso. Los widgets vinculados a este grupo se desactivarán.
 account-group-disbanded = Grupo «{$name}» disuelto
 account-group-shared = Compartido (predeterminado)
 account-group-standalone = Independiente
@@ -2356,3 +2336,11 @@ using-github-cli-sign-in = Usando la sesión de GitHub CLI
 kimi-code-cli-sign-in = Sesión de Kimi Code CLI
 using-kimi-code-cli-sign-in = Usando la sesión de Kimi Code CLI
 optional-only-needed-without-kimi-cli-or-env = Opcional. Solo necesario sin sesión de Kimi Code CLI ni KIMI_CODE_API_KEY.
+
+linux-game-mode-description = Consulta límites y uso con menos frecuencia, se ejecuta con prioridad baja y pausa las notificaciones. Automático se activa mientras un juego detectado está en ejecución.
+linux-kiro-crew-folder-hint = Selecciona el ejecutable de Kiro Crew. La detección automática no está disponible en Linux.
+linux-codex-folder-hint = Carpeta que contiene codex. Déjala vacía para detectarla automáticamente.
+linux-claude-folder-hint = Carpeta que contiene claude. Déjala vacía para detectarla automáticamente.
+linux-cursor-folder-hint = Carpeta que contiene cursor. Déjala vacía para detectarla automáticamente.
+linux-kiro-folder-hint = Carpeta que contiene kiro. Déjala vacía para detectarla automáticamente.
+linux-kiro-cli-folder-hint = Carpeta que contiene kiro-cli. Déjala vacía para detectarla automáticamente.

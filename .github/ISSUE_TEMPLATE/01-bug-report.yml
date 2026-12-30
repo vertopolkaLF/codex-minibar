@@ -58,12 +58,13 @@ body:
       required: true
 
   - type: dropdown
-    id: windows
+    id: operating-system
     attributes:
-      label: Windows version
+      label: Operating system
       options:
         - Windows 11
         - Windows 10
+        - Linux
     validations:
       required: true
 
@@ -85,6 +86,9 @@ body:
       options:
         - Installer
         - Portable zip
+        - Linux AppImage
+        - Linux tarball
+        - Linux package manager
         - Built from source
     validations:
       required: true

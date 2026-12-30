@@ -40,7 +40,6 @@ pub(crate) struct ConnectionPool {
 }
 
 struct Inner {
-    // the actual pooled connection. however only one per hostname:port.
     recycle: HashMap<PoolKey, VecDeque<Stream>>,
     // This is used to keep track of which streams to expire when the
     // pool reaches MAX_IDLE_CONNECTIONS. The corresponding PoolKeys for
@@ -153,16 +152,14 @@ impl ConnectionPool {
         }
         inner.lru.push_back(key.clone());
         if inner.lru.len() > self.max_idle_connections {
-            drop(inner);
-            self.remove_oldest()
+            // The limit check and eviction must be atomic with respect to checkout.
+            Self::remove_oldest(&mut inner);
         }
     }
 
     /// Find the oldest stream in the pool. Remove its representation from lru,
     /// and the stream itself from `recycle`. Drops the stream, which closes it.
-    fn remove_oldest(&self) {
-        assert!(!self.noop(), "remove_oldest called on Pool with max of 0");
-        let mut inner = self.inner.lock().unwrap();
+    fn remove_oldest(inner: &mut Inner) {
         let key = inner.lru.pop_front();
         let key = key.expect("tried to remove oldest but no entries found!");
         match inner.recycle.entry(key) {
@@ -304,6 +301,9 @@ impl<R: Read + Sized + Into<Stream>> PoolReturnRead<R> {
 
 impl<R: Read + Sized + Into<Stream>> Read for PoolReturnRead<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let amount = self.do_read(buf)?;
         // only if the underlying reader is exhausted can we send a new
         // request to the same socket. hence, we only return it now.
@@ -355,9 +355,47 @@ mod tests {
     }
 
     #[test]
+    fn buffered_excess_bytes_prevent_reuse() {
+        let agent = Agent::new();
+        let key = PoolKey::from_parts("http", "example.test", 80);
+        let stream = Stream::new(
+            crate::stream::ReadOnlyStream::new(b"ab".to_vec()),
+            remote_addr_for_test(),
+            PoolReturner::new(&agent, key),
+        );
+        let mut reader =
+            crate::response::LimitedRead::new(stream, std::num::NonZeroUsize::new(1).unwrap());
+        let mut first = [0];
+        reader.read_exact(&mut first).unwrap();
+        assert_eq!(first, [b'a']);
+        assert_eq!(agent.state.pool.len(), 0);
+    }
+
+    #[test]
     fn poolkey_new() {
         // Test that PoolKey::new() does not panic on unrecognized schemes.
         PoolKey::new(&Url::parse("zzz:///example.com").unwrap(), None);
+    }
+
+    #[test]
+    fn concurrent_returns_do_not_expose_an_overfull_pool() {
+        let pool = ConnectionPool::new_with_limits(1, 1);
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for host in ["first.test", "second.test", "third.test"] {
+                let key = PoolKey::from_parts("http", host, 80);
+                let (pool, start) = (&pool, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..100 {
+                        pool.add(&key, NoopStream::stream(PoolReturner::none()));
+                        assert!(pool.len() <= 1);
+                        pool.remove(&key);
+                    }
+                });
+            }
+        });
+        assert_eq!(pool.len(), 0);
     }
 
     #[test]

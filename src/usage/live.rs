@@ -474,7 +474,15 @@ impl Log {
                 self.has_header = true;
                 self.id = p.id.or(p.session_id);
                 self.nickname = p.agent_nickname.and_then(thread_name);
-                if p.forked_from_id.is_some() || p.parent_thread_id.is_some() {
+                if p.forked_from_id.is_some()
+                    || p.parent_thread_id.is_some()
+                    || p.source
+                        .as_ref()
+                        .and_then(|source| {
+                            source.pointer("/subagent/thread_spawn/parent_thread_id")
+                        })
+                        .is_some_and(serde_json::Value::is_string)
+                {
                     self.fork_created = Some(event.timestamp.timestamp());
                 }
                 self.cwd = projects::normalize_cwd(p.cwd.as_deref().unwrap_or_default());
@@ -539,6 +547,7 @@ struct Payload {
     started_at: Option<i64>,
     forked_from_id: Option<String>,
     parent_thread_id: Option<String>,
+    source: Option<serde_json::Value>,
     cwd: Option<String>,
     model: Option<String>,
     rate_limits: Option<Limits>,
@@ -652,6 +661,9 @@ mod tests {
         fs::write(&path, format!("{meta}\n{copy}\n")).unwrap();
         let mut scanner = Scanner::default();
         assert!(scanner.scan(&sources).is_empty());
+        let nested = json!({"timestamp":now,"type":"session_meta","payload":{"source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}}});
+        fs::write(&path, format!("{nested}\n{copy}\n")).unwrap();
+        assert!(Scanner::default().scan(&sources).is_empty());
         let stale = json!({"timestamp":now-chrono::Duration::hours(2),"type":"event_msg","payload":{"type":"task_started","turn_id":"stale"}});
         fs::write(&path, format!("{stale}\n")).unwrap();
         assert!(scanner.scan(&sources).is_empty());
@@ -1246,7 +1258,6 @@ mod tests {
         assert!(scanner.names[&MAIN].cached_prefix.is_some());
         assert!(scanner.names[&id_b].cached_prefix.is_some());
 
-        // Removing the second profile drops its cached_prefix immediately.
         let only_first = scanner.scan(&[src_a]);
         assert_eq!(only_first[&MAIN][0].title.as_deref(), Some("Alpha"));
         assert!(scanner.names[&MAIN].cached_prefix.is_some());

@@ -46,19 +46,16 @@ unlimited = Illimité
 # src/ui/popup_window/ui/activity.rs
 unavailable = Indisponible
 
-# src/ui/popup_window/formatting.rs
 days-d-hours-h = { $days } j { $hours } h
 
 # src/ui/popup_window/formatting.rs
 days-d = { $days } j
 
-# src/ui/popup_window/formatting.rs
 hours-h-minutes-m = { $hours } h { $minutes } min
 
 # src/ui/popup_window/formatting.rs
 hours-h = { $hours } h
 
-# src/ui/popup_window/formatting.rs
 minutes-m = { $minutes } min
 
 # src/ui/popup_window/formatting.rs
@@ -71,7 +68,10 @@ just-now = à l'instant
 seconds-seconds-ago = il y a { $seconds } secondes
 
 # src/ui/popup_window/formatting.rs
-minutes-ago = il y a { $v0 } minutes
+minutes-ago = { $v0 ->
+    [one] il y a { $v0 } minute
+   *[other] il y a { $v0 } minutes
+    }
 
 # src/ui/popup_window/formatting.rs
 updated-elapsed = Mis à jour : { $elapsed }
@@ -249,12 +249,8 @@ usage = Utilisation :
 remove-key = Retirer la clé
 
 # src/ui/popup_window/ui/cards.rs
-msg-1-banked-reset = 1 réinitialisation en réserve
-
-# src/ui/popup_window/ui/cards.rs
 count-banked-resets = { $count ->
     [one] { $count } réinitialisation
-    [many] { $count } réinitialisations
    *[other] { $count } réinitialisations
     }
 
@@ -324,7 +320,6 @@ usage-stats = Statistiques d'utilisation
 # src/ui/popup_window/ui/usage.rs
 loading-usage = Chargement de l'utilisation…
 
-# src/ui/settings_window/window.rs
 update-failed = La mise à jour a échoué
 
 # src/ui/popup_window/ui/root.rs
@@ -892,8 +887,6 @@ use-two-columns = Utiliser deux colonnes
 
 # src/ui/settings_window/customize.rs
 several-accounts-of-one-provider = Plusieurs comptes d'un même fournisseur
-follow-t3-code-accounts = Ajouter automatiquement les comptes T3 Code
-follow-t3-code-accounts-description = Chaque compte Antigravity connecté dans T3 Code obtient ici sa propre instance, avec son nom dans T3 Code.
 
 # src/ui/settings_window/customize.rs
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = Des onglets séparés donnent à chaque instance son propre onglet. Groupé affiche un onglet par fournisseur, avec un sélecteur de compte ou chaque compte empilé.
@@ -962,13 +955,11 @@ choose-which-cards-this-account-shows-on-home-and-on-its-own-tab = Choisissez le
 # src/ui/settings_window/customize.rs
 choose-which-cards-this-account-shows-on-its-own-tab-turn-on-show = Choisissez les cartes affichées dans l'onglet de ce compte. Activez « Afficher sur la page d'accueil » pour sélectionner les cartes d'accueil.
 
-# src/ui/settings_window/general.rs
 msg-30-seconds = 30 secondes
 
 # src/ui/settings_window/general.rs
 msg-1-minute = 1 minute
 
-# src/ui/settings_window/general.rs
 msg-2-minutes = 2 minutes
 
 # src/ui/settings_window/general.rs
@@ -995,10 +986,8 @@ start-with-windows = Démarrer avec Windows
 # src/ui/settings_window/general.rs
 open-codex-minibar-in-the-tray-when-you-sign-in = Ouvrez Codex Minibar dans la barre d'état lorsque vous vous connectez.
 
-# src/ui/settings_window/onboarding.rs
 refresh-interval = Intervalle d'actualisation
 
-# src/ui/settings_window/general.rs
 how-often-this-instance-s-quotas-are-read = Fréquence de lecture des quotas de cette instance. Des intervalles plus longs permettent d'éviter les limites de fréquence des requêtes du fournisseur.
 
 # src/ui/settings_window/general.rs
@@ -1037,10 +1026,8 @@ msg-1-hour = 1 heure
 # src/ui/settings_window/general.rs
 msg-3-hours = 3 heures
 
-# src/ui/settings_window/general.rs
 msg-2-hours = 2 heures
 
-# src/ui/settings_window/general.rs
 msg-5-hours = 5 heures
 
 # src/ui/settings_window/general.rs
@@ -1598,7 +1585,7 @@ needs-an-api-key-or-opencode-sign-in = Nécessite une clé API ou une connexion 
 needs-an-api-key = Nécessite une clé API
 
 # src/ui/settings_window/providers/page.rs
-not-found-set-its-folder-under-runtime = Pas trouvé. Définissez son dossier sous Runtime.
+not-found-set-its-folder-under-runtime = Pas trouvé. Définissez son dossier sous « Environnement d'exécution ».
 
 # src/ui/settings_window/providers/page.rs
 using-a-saved-api-key = Utilisation d'une clé API enregistrée
@@ -1697,7 +1684,7 @@ account = Compte
 runtime = Environnement d'exécution
 
 # src/ui/settings_window/providers/page.rs
-minibar-finds-these-automatically = Minibar { $v0 } les trouve automatiquement.
+minibar-finds-these-automatically = { $v0 } Minibar les trouve automatiquement.
 
 # src/ui/settings_window/providers/page.rs
 in-use = En cours d'utilisation
@@ -1840,107 +1827,77 @@ none = Aucun
 # src/ui/settings_window/providers/page.rs
 add-key = Ajouter une clé
 
-# src/ui/settings_window/providers.rs
 openrouter-account-credentials-are-configured = Les informations d'identification du compte OpenRouter sont configurées
 
 # src/ui/settings_window/providers.rs
 saved-api-key = Clé API enregistrée
 
-# src/ui/settings_window/providers.rs
 saved-credential = Identifiant enregistré
 
-# src/ui/settings_window/providers.rs
 opencode-auth-json-or-local-database = OpenCode auth.json ou base de données locale
 
 # src/ui/settings_window/providers.rs
 that-doesn-t-look-like-an-openrouter-key-keys-start-with-sk-or = Cela ne ressemble pas à une clé OpenRouter. Les clés commencent par sk-or-.
 
-# src/ui/settings_window/providers.rs
 codex-cli-folder = Dossier Codex CLI
 
-# src/ui/settings_window/providers.rs
 claude-code-cli-folder = Dossier Claude Code CLI
 
-# src/ui/settings_window/providers.rs
 cursor-app-folder = Dossier d'application Cursor
 grok-build-app-folder = Dossier d'application Grok Build
 
-# src/ui/settings_window/providers.rs
 grok-cli-folder = Dossier Grok CLI
 
-# src/ui/settings_window/providers.rs
 command-code-cli-folder = Dossier Command Code CLI
 
-# src/ui/settings_window/providers.rs
 kiro-ide-folder = Dossier Kiro IDE
 
-# src/ui/settings_window/providers.rs
 kiro-crew-app-path = Chemin d'accès à l'application Kiro Crew
 
-# src/ui/settings_window/providers.rs
 kiro-cli-folder = Dossier Kiro CLI
 
-# src/ui/settings_window/providers.rs
 reads-the-signed-in-codex-cli-or-desktop-app = Lit le Codex CLI connecté ou l'application de bureau.
 
-# src/ui/settings_window/providers.rs
 reads-your-existing-claude-code-login = Lit votre connexion Claude Code existante.
 
-# src/ui/settings_window/providers.rs
 reads-the-signed-in-cursor-app-for-this-billing-cycle = Lit l'application Cursor connectée pour ce cycle de facturation.
 grok-build-billing-description = Lit l'application Grok Build connectée pour ce cycle de facturation.
 
-# src/ui/settings_window/providers.rs
 reads-zen-auth-and-local-opencode-history = Lit l'authentification Zen et l'historique local OpenCode.
 
-# src/ui/settings_window/providers.rs
 reads-go-quota-windows-and-local-opencode-history = Lit les fenêtres de quota Go et l’historique local OpenCode.
 
-# src/ui/settings_window/providers.rs
 reads-api-key-usage-and-spend-limits-a-management-key-also-enable = Lit les limites d'utilisation et de dépenses de la clé API. Une clé de gestion permet également l’historique d’utilisation et le solde de crédits.
 
-# src/ui/settings_window/providers.rs
 reads-subscription-quota-from-your-existing-official-agy-windows = Lit le quota d'abonnement à partir de votre connexion officielle agy Windows existante.
 
-# src/ui/settings_window/providers.rs
 reads-supergrok-subscription-credits-from-your-existing-official = Lit les crédits d'abonnement SuperGrok à partir de votre connexion officielle Grok CLI existante.
 
-# src/ui/settings_window/providers.rs
 reads-command-code-5h-weekly-and-monthly-credits-from-your-existin = Lit les crédits Command Code sur 5 heures, hebdomadaires et mensuels à partir de votre connexion officielle CLI existante.
 
-# src/ui/settings_window/providers.rs
 fetches-kiro-s-live-monthly-credits-with-its-shared-sign-in-recog = Récupère les crédits mensuels en direct de Kiro avec sa connexion partagée ; reconnaît les installations IDE, Crew et CLI.
 
-# src/ui/settings_window/providers.rs
 codex-desktop-app = Application de bureau Codex
 
-# src/ui/settings_window/providers.rs
 codex-cli = Codex CLI
 
-# src/ui/settings_window/providers.rs
 claude-desktop-app = Application de bureau Claude
 
-# src/ui/settings_window/providers.rs
 claude-code-cli = Claude Code CLI
 
-# src/ui/settings_window/providers.rs
 cursor-app = Application Cursor
 grok-build-app = Application Grok Build
 
-# src/ui/settings_window/providers.rs
 antigravity-app = Application Antigravity
 antigravity-profile-folder = Dossier du profil Antigravity
 antigravity-default-profile = Laissez vide pour utiliser la connexion agy par défaut, ou choisissez le GEMINI_HOME d’un profil connecté.
 antigravity-isolated-profile = Choisissez un profil T3 Code connecté, ou définissez GEMINI_HOME sur ce dossier et lancez agy acp --login en mode SSH.
 antigravity-renewal-failed = La session de ce profil Antigravity a expiré et agy n'a pas pu la renouveler ; ouvrez ce compte dans T3 Code ou lancez agy acp avec ce profil
 
-# src/ui/settings_window/providers.rs
 grok-cli = Grok CLI
 
-# src/ui/settings_window/providers.rs
 command-code-cli = Command Code CLI
 
-# src/ui/settings_window/providers.rs
 kiro-ide = Kiro IDE
 
 # src/ui/settings_window/providers.rs
@@ -2120,207 +2077,138 @@ now-running-version = Exécute maintenant { $version }.
 # src/usage/overview.rs
 past-24h = Dernières 24 h
 
-# application
 language = Langue
 
-# application
 applies-immediately-to-every-app-window-and-notification-auto-fol = S'applique immédiatement à toutes les fenêtres et notifications. « Automatique » suit la langue d'affichage de Windows.
 
-# application
 auto-windows = Automatique (Windows)
 
-# application
-english = Anglais
-
-# application
-msg-russian = russe
-
-# application
 codex-minibar-settings = Paramètres de Codex Minibar
 
-# application
 welcome-to-codex-minibar = Bienvenue dans Codex Minibar
 
-# application
 exit = Quitter
 
-# application
 update-available-67fd3a = Mise à jour disponible
 
-# application
 name-weekly = { $name } hebdomadaire
 
-# application
 tokens-94e0b9 = { $v0 } : { $v1 } jetons
 
-# application
 requests-priced = { $v0 ->
     [one] { $v0 } requête · { $v1 } avec tarif
-    [many] { $v0 } requêtes · { $v1 } avec tarif
    *[other] { $v0 } requêtes · { $v1 } avec tarif
     }
 
-# application
 requests = { $v0 ->
     [one] { $v0 } requête
-    [many] { $v0 } requêtes
    *[other] { $v0 } requêtes
     }
 
-# application
 credits-338f52 = CRÉDITS
 
-# application
 cloud-session-credits = CRÉDITS DE SÉANCE CLOUD
 
-# application
 name-login-expires-in-days-left = { $days_left ->
     [one] La connexion de { $name } expire dans { $days_left } jour
-    [many] La connexion de { $name } expire dans { $days_left } jours
    *[other] La connexion de { $name } expire dans { $days_left } jours
     }
 
-# application
 name-error = Erreur { $name }
 
-# application
 sessions = { $v0 ->
     [one] { $v0 } session
-    [many] { $v0 } sessions
    *[other] { $v0 } sessions
     }
 
-# application
 api-estimate = Coût API estimé
 
-# application
 start-to-end = { $start } à { $end }
 
-# application
 to = { $v0 } à { $v1 }
 
-# application
 share-1-of-other = { $share } % de { $v0 } · { $other }
 
-# application
 excluded-other = Exclus · { $other }
 
-# application
 exclude-from-usage-stats = Cliquez pour exclure des statistiques d'utilisation
 
-# application
 include-in-usage-stats = Cliquez pour inclure dans les statistiques d'utilisation
 
-# application
 cost-885dc4 = coût
 
-# application
 tokens-339143 = jetons
 
-# application
 sessions-0e5e29 = { $v0 ->
     [one] · { $v0 } session
-    [many] · { $v0 } sessions
    *[other] · { $v0 } sessions
     }
 
-# application
 api-key = Clé API
 
-# application
 api-keys = Clés API
 
-# application
 name-deleted = { $name } supprimé.
 
-# application
 openrouter-api-key-no-longer-exists = La clé OpenRouter API n'existe plus
 
-# application
 openrouter-account-no-longer-exists = Le compte OpenRouter n'existe plus
 
-# application
 credit = { $v0 } crédit
 
-# application
 agy-cli-folder = dossier agy CLI
 
-# application
 folder-with-codex-exe-codex-cmd-or-codex-ps1-leave-empty-to-find = Dossier avec codex.exe, codex.cmd ou codex.ps1. Laissez vide pour le retrouver automatiquement.
 
-# application
 folder-with-claude-exe-claude-cmd-or-claude-ps1-leave-empty-to-fi = Dossier avec claude.exe, claude.cmd ou claude.ps1. Laissez vide pour le retrouver automatiquement.
 
-# application
 folder-with-cursor-exe-leave-empty-to-find-it-automatically-usage = Dossier avec Cursor.exe. Laissez vide pour le retrouver automatiquement. L'utilisation provient toujours du profil connecté.
 
-# application
 folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = Dossier avec agy.exe, agy.cmd ou agy.ps1. Laissez vide pour le retrouver automatiquement.
 
-# application
 folder-with-grok-exe-grok-cmd-or-grok-ps1-leave-empty-to-find-it = Dossier avec grok.exe, grok.cmd ou grok.ps1. Laissez vide pour le retrouver automatiquement.
 
-# src/ui/settings_window/providers.rs
 folder-with-cmdc-cmd-or-cmdc-ps1-leave-empty-to-find-it-automati = Dossier avec cmdc.cmd ou cmdc.ps1. Laissez vide pour le retrouver automatiquement.
 
-# application
 folder-containing-kiro-exe-or-the-executable-itself-leave-empty-t = Dossier contenant Kiro.exe, ou l'exécutable lui-même. Laissez vide pour le retrouver automatiquement.
 
-# application
 folder-containing-kirocrew-exe-or-the-executable-itself-leave-emp = Dossier contenant KiroCrew.exe, ou l'exécutable lui-même. Laissez vide pour détecter automatiquement les installations par utilisateur et pour tous les utilisateurs.
 
-# application
 folder-containing-kiro-cli-exe-or-the-executable-itself-leave-emp = Dossier contenant kiro-cli.exe, ou l'exécutable lui-même. Laissez vide pour le retrouver automatiquement.
 
-# application
 off-45080e = { $v0 } (éteint)
 
-# application
 each-widget-is-one-icon-in-the-notification-area-indicators-show = Chaque widget est une icône dans la zone de notification. Les indicateurs affichent le quota d'un fournisseur sous forme de chiffres, de barres, d'anneaux ou d'une horloge de réinitialisation.
 
-# application
 a-reset-clock-follows-one-quota = Une horloge de réinitialisation suit un seul quota.
 
-# application
 ai-tool = outil d'IA
 
-# application
 msg-7-days = 7 jours
 
-# application
 msg-30-days = 30 jours
 
-# application
 msg-90-days = 90 jours
 
-# application
 yellow = Jaune
 
-# application
 custom = Personnalisé
 
-# application
 not-available-for-manual-credentials-switch-source-to-config-fold = Indisponible avec des informations d'identification manuelles. Réglez « Source » sur « Dossier de configuration ».
 
-# application
 opencode-s-local-history-is-tracked-by-the-first-opencode-instanc = L'historique local de OpenCode est suivi par la première instance de OpenCode.
 
-# application
 this-provider-has-no-local-usage-history = Ce fournisseur n'a pas d'historique d'utilisation local.
 
-# application
 this-provider-has-no-session-window-to-start = Ce fournisseur n'a pas de fenêtre de session pour démarrer.
 
-# application
 this-provider-does-not-use-a-config-folder = Ce fournisseur n'utilise pas de dossier de configuration.
 
-# application
 could-not-save-provider-settings-error-restoring-its-previous-cre = Impossible d'enregistrer les paramètres du fournisseur ({ $error }) ; la restauration de ses informations d'identification précédentes a également échoué ({ $rollback_error }).
 
 # API key count in the provider header.
 api-key-count = { $v0 ->
     [one] { $v0 } clé API
-    [many] { $v0 } clés API
    *[other] { $v0 } clés API
     }
 
@@ -2905,7 +2793,6 @@ game-mode-off-body = Vérifications et notifications normales rétablies
 # src/ui/settings_window/command_palette.rs
 command-palette = Command Palette
 
-# src/ui/settings_window/command_palette.rs
 stream-deck = Stream Deck
 
 # src/ui/settings_window/command_palette.rs
@@ -2980,13 +2867,10 @@ before-when = Avant { $when }
 # src/ui/popup_window/ui/cards.rs
 time-ago = il y a { $time }
 
-# src/ui/popup_window/ui/cards.rs
 new-codex-banked-reset-info = Nouvelles informations sur une réinitialisation Codex en réserve
 
-# src/ui/popup_window/ui/cards.rs
 a-possible-codex-reset-is-expected-before-when-within-countdown = Une éventuelle réinitialisation de Codex est attendue avant { $when } (d'ici { $countdown })
 
-# src/ui/popup_window/ui/cards.rs
 label-possible-reset-before-when-within-countdown = { $label } : réinitialisation possible avant { $when } (d'ici { $countdown })
 
 # src/ui/popup_window/ui/cards.rs
@@ -3014,7 +2898,6 @@ popup-placement-bottom-center = En bas au centre
 popup-placement-bottom-right = En bas à droite
 linux-popup-placement-description = Où la fenêtre s’ouvre à l’écran.
 linux-popup-placement-wayland = Sous Wayland, le bureau choisit où s’ouvrent les fenêtres : ce réglage ne s’applique donc qu’aux sessions X11.
-popup-drag-header = Faire glisser pour déplacer
 popup-close = Fermer le panneau
 
 show-popup-action-bar = Afficher la barre d’actions du panneau
@@ -3125,7 +3008,6 @@ linux-popup-shortcut-choose = Définir le raccourci
 linux-popup-shortcut-dialog-hint = Appuyez sur la combinaison de touches souhaitée. Elle sera enregistrée comme raccourci personnalisé dans les paramètres clavier de votre bureau.
 linux-popup-shortcut-needs-modifier = Incluez Ctrl, Alt ou Super, ou utilisez F13–F24.
 linux-popup-shortcut-save-failed = Le bureau n’a pas accepté le raccourci. Réessayez ou ajoutez la commande dans ses paramètres clavier.
-# src/ui/settings_window/providers.rs
 linux-reads-subscription-quota-from-your-existing-official-agy-windows = Lit le quota d'abonnement à partir de votre connexion officielle agy existante.
 linux-folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = Dossier contenant l'exécutable agy. Laissez vide pour le retrouver automatiquement.
 
@@ -3153,10 +3035,10 @@ freebuff-daily-hours = Heures quotidiennes
 freebuff-wallet = Portefeuille
 freebuff-cli-folder = Dossier de la CLI Freebuff
 freebuff-cli-folder-description = Dossier contenant le lanceur Freebuff. Laissez ce champ vide pour le détecter automatiquement.
-freebuff-sign-in-found = Une connexion ? Freebuff a ?t? trouv?e sur cet appareil.
+freebuff-sign-in-found = Une connexion à Freebuff a été trouvée sur cet appareil.
 freebuff-sign-in-required = Ouvrez Freebuff et connectez-vous.
 freebuff-runtime-description = Lit les heures quotidiennes et le solde du portefeuille de votre compte Freebuff.
-freebuff-sign-in-rejected = Freebuff a refus? la connexion. Reconnectez-vous dans Freebuff.
+freebuff-sign-in-rejected = Freebuff a refusé la connexion. Reconnectez-vous dans Freebuff.
 freebuff-keychain-unavailable = Impossible de lire le jeton Freebuff dans le gestionnaire d’identifiants du système.
 freebuff-quota-unavailable = Freebuff n’a indiqué aucun quota pour ce compte.
 
@@ -3198,7 +3080,7 @@ create-account-group = Créer un groupe
 account-group-required = Saisissez un nom de groupe et sélectionnez au moins un compte disponible.
 account-group-exists = Ce fournisseur a déjà un groupe de ce nom.
 disband-account-group = Dissoudre le groupe
-disband-account-group-confirm = Le groupe « {$name} » sera supprimé. Les {$count} comptes resteront disponibles individuellement avec leurs paramètres et leur historique d’utilisation. Les widgets liés à ce groupe seront désactivés.
+disband-account-group-confirm = Le groupe « {$name} » sera supprimé. Les comptes ({$count}) resteront disponibles individuellement avec leurs paramètres et leur historique d’utilisation. Les widgets liés à ce groupe seront désactivés.
 account-group-disbanded = Groupe « {$name} » dissous
 account-group-shared = Partagé (par défaut)
 account-group-standalone = Séparé
@@ -3262,3 +3144,11 @@ using-github-cli-sign-in = Utilise la connexion GitHub CLI
 kimi-code-cli-sign-in = Connexion Kimi Code CLI
 using-kimi-code-cli-sign-in = Utilise la connexion Kimi Code CLI
 optional-only-needed-without-kimi-cli-or-env = Facultatif. Uniquement nécessaire sans connexion Kimi Code CLI ni KIMI_CODE_API_KEY.
+
+linux-game-mode-description = Vérifie les limites et l’utilisation moins souvent, s’exécute en priorité basse et suspend les notifications. Le mode automatique s’active tant qu’un jeu détecté est en cours d’exécution.
+linux-kiro-crew-folder-hint = Sélectionnez l’exécutable de Kiro Crew. La détection automatique est indisponible sous Linux.
+linux-codex-folder-hint = Dossier contenant codex. Laissez ce champ vide pour une détection automatique.
+linux-claude-folder-hint = Dossier contenant claude. Laissez ce champ vide pour une détection automatique.
+linux-cursor-folder-hint = Dossier contenant cursor. Laissez ce champ vide pour une détection automatique.
+linux-kiro-folder-hint = Dossier contenant kiro. Laissez ce champ vide pour une détection automatique.
+linux-kiro-cli-folder-hint = Dossier contenant kiro-cli. Laissez ce champ vide pour une détection automatique.

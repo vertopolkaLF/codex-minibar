@@ -18,7 +18,8 @@ npm run studio          # preview and scrub every composition
 | `HomeStill` | `home.png` |
 | `Notifications`, `NotificationsLight` | transparent `.webp`, `.webm` (VP9 alpha), `.mov` (ProRes 4444), `.gif` |
 | `Home`, `Layouts`, `Themes`, `Languages`, `Usage` | `.webp`, `.gif`, `.mp4` |
-| `Launch` | `launch-1080p.mp4` with notification sounds |
+| `Patchnotes` | `patchnotes/home.png` (`Hero`) and `patchnotes/*.webp` (`Chapter-*`) |
+| `Launch` | `launch-4k.mp4`, `launch-1080p.mp4` with notification sounds |
 
 Clips render at 2x and 60 fps; WebP and GIF are reduced to 30 and 25 fps.
 `Launch` reuses the clip compositions, so a change to a clip updates the

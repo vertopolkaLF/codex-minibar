@@ -12,7 +12,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 
 use crate::{
-    providers::drivers::{Credential, Driver, InstallStatus, SettingsCopy, Sources},
+    providers::drivers::{Driver, InstallStatus, SettingsCopy, Sources},
     providers::http::{self, Request},
     providers::instances::{ProviderId, ProviderInstance},
     providers::keys,
@@ -52,18 +52,12 @@ fn start_zai_worker(instance: &ProviderInstance, options: WorkerOptions) -> Resu
 fn detect(instance: &ProviderInstance) -> InstallStatus {
     let fallback = local_bigmodel_key()
         .is_some()
-        .then_some(crate::i18n::tr("api-key-from-the-environment"));
+        .then_some(crate::i18n::tr("found-an-api-key"));
     keys::detect_api_key_provider(instance, fallback)
 }
 
 fn settings_copy() -> SettingsCopy {
-    SettingsCopy {
-        found: crate::i18n::tr("found-an-api-key"),
-        not_found: crate::i18n::tr("add-its-api-key-in-providers-after-setup"),
-        credential: Credential::ApiKey,
-        binary_source: None,
-        ..SettingsCopy::new(crate::i18n::tr("zai-provider-description"))
-    }
+    SettingsCopy::api_key(crate::i18n::tr("zai-provider-description"))
 }
 
 fn local_bigmodel_key() -> Option<String> {
@@ -154,37 +148,31 @@ impl LimitProvider for ZaiClient {
         let (key, preferred) = resolve_key(self.provider)?;
         let first = self.host.unwrap_or(preferred);
         let second = (first + 1) % HOSTS.len();
+        let accepted = |host: usize, body: &Value| {
+            body.get("success").and_then(Value::as_bool) == Some(true)
+                || (host == 1 && is_no_coding_plan(body))
+        };
         let (used_host, body) = match self.fetch(first, &key) {
-            Ok(body) if body.get("success").and_then(Value::as_bool) == Some(true) => {
-                self.host = Some(first);
-                (first, body)
-            }
-            Ok(body) if first == 1 && is_no_coding_plan(&body) => {
-                self.host = Some(first);
-                (first, body)
-            }
+            Ok(body) if accepted(first, &body) => (first, body),
             Ok(first_body) => match self.fetch(second, &key) {
-                Ok(second_body)
-                    if second_body.get("success").and_then(Value::as_bool) == Some(true)
-                        || (second == 1 && is_no_coding_plan(&second_body)) =>
-                {
-                    self.host = Some(second);
-                    (second, second_body)
+                Ok(body) if accepted(second, &body) => (second, body),
+                Err(error) if crate::platform::net::is_rate_limited_error(&error) => {
+                    return Err(error);
                 }
-                _ => (first, first_body),
+                _ => return parse_quota(&first_body, Utc::now()),
             },
-            Err(error) if error.to_string() == UNAUTHORIZED => {
-                let body = self.fetch(second, &key)?;
-                self.host = Some(second);
-                (second, body)
-            }
+            Err(error) if error.to_string() == UNAUTHORIZED => (second, self.fetch(second, &key)?),
             Err(error) => return Err(error),
         };
-        if used_host == 1
-            && is_no_coding_plan(&body)
-            && let Ok(Some(balance)) = self.fetch_bigmodel_balance(&key)
-        {
-            return Ok(balance);
+        self.host = Some(used_host);
+        if used_host == 1 && is_no_coding_plan(&body) {
+            match self.fetch_bigmodel_balance(&key) {
+                Ok(Some(balance)) => return Ok(balance),
+                Err(error) if crate::platform::net::is_rate_limited_error(&error) => {
+                    return Err(error);
+                }
+                _ => {}
+            }
         }
         parse_quota(&body, Utc::now())
     }
@@ -262,7 +250,7 @@ fn parse_limit(raw: &Value, now: DateTime<Utc>) -> Option<Limit> {
         };
         per_unit
             .filter(|_| number > 0)
-            .and_then(|per_unit| u32::try_from(number * per_unit).ok())
+            .and_then(|per_unit| u32::try_from(number).ok()?.checked_mul(per_unit))
     };
     let mut resets_at = http::timestamp(raw.get("nextResetTime"));
     // A five-hour reset cannot be further away than five hours; a later one
@@ -349,6 +337,13 @@ mod tests {
         chrono::DateTime::parse_from_rfc3339("2026-12-23T10:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn impossible_duration_is_unknown() {
+        let raw =
+            json!({"type":"TOKENS_LIMIT","unit":3,"number":4611686018427387905_i64,"percentage":1});
+        assert_eq!(parse_limit(&raw, now()).unwrap().minutes, None);
     }
 
     #[test]

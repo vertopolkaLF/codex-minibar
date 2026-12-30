@@ -24,10 +24,43 @@ pub fn hourly_window_start(now: DateTime<Local>) -> DateTime<Local> {
     truncate_hour(now) - Duration::hours(HOURLY_WINDOW_HOURS - 1)
 }
 
-/// Local midnight starting `date`, or now when that midnight does not exist
-/// or is ambiguous.
+/// The first representable instant of this local date. A backward transition
+/// can repeat midnight, and a forward transition can skip it (or a whole day).
 pub fn start_of_local_day(date: NaiveDate) -> DateTime<Local> {
-    date.and_hms_opt(0, 0, 0)
-        .and_then(|naive| Local.from_local_datetime(&naive).single())
-        .unwrap_or_else(Local::now)
+    let midnight = date.and_time(chrono::NaiveTime::MIN);
+    first_local_instant(|seconds| {
+        let time = midnight.checked_add_signed(Duration::seconds(seconds))?;
+        Local.from_local_datetime(&time).earliest()
+    })
+    .unwrap_or_else(|| Local.from_utc_datetime(&midnight))
+}
+
+fn first_local_instant<T>(resolve: impl Fn(i64) -> Option<T>) -> Option<T> {
+    if let Some(midnight) = resolve(0) {
+        return Some(midnight);
+    }
+    // Probe by hour, then narrow the gap to the second for historical offsets.
+    let mut end = (1..=24)
+        .map(|hour| hour * 3600)
+        .find(|&s| resolve(s).is_some())?;
+    let mut start = end - 3600;
+    while end - start > 1 {
+        let middle = (start + end) / 2;
+        if resolve(middle).is_some() {
+            end = middle;
+        } else {
+            start = middle;
+        }
+    }
+    resolve(end)
+}
+
+#[test]
+fn skipped_midnight_starts_at_the_end_of_the_gap() {
+    for first in [0, 1, 1800, 3600, 3651, 86400] {
+        assert_eq!(
+            first_local_instant(|s| (s >= first).then_some(s)),
+            Some(first)
+        );
+    }
 }

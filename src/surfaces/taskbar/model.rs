@@ -4,10 +4,6 @@
 //! renderer, the hover card and the Settings previews all read the same
 //! labels, values and colors.
 
-// The taskbar strip is a Windows Explorer feature; Linux keeps only the
-// settings model it shares with the tray.
-#![cfg_attr(not(windows), allow(dead_code))]
-
 use chrono::{DateTime, Utc};
 
 use crate::{
@@ -117,7 +113,7 @@ impl Row {
         self.pace.map(|tip| (tip.percent / 100.0) as f32)
     }
 
-    pub(super) fn card_value(&self) -> String {
+    pub(crate) fn card_value(&self) -> String {
         if self.progress.is_none() {
             return self.value.clone();
         }
@@ -318,7 +314,6 @@ impl WidgetView {
             view.style = TaskbarWidgetStyle::Meters;
             view.rows
                 .truncate(TaskbarWidgetStyle::Meters.max_indicators());
-            view.show_labels = false;
             view.show_values = false;
         }
         view
@@ -343,8 +338,6 @@ fn icon_for(provider: ProviderId, appearance: Appearance) -> Icon {
 
 /// Use the reporting window for signed pace on both the widget and card.
 fn use_pace_window(metric: &mut WidgetMetric, provider: ProviderId, limits: &RateLimits) {
-    use crate::providers::registry::ProviderKind;
-
     if provider.kind() == ProviderKind::OpenCodeGo {
         // Settings samples give every quota a duration. Go reports only the reset.
         metric.window.duration_minutes = None;
@@ -507,7 +500,6 @@ fn named_row(
     Some(row)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resolve_group_row(
     indicator: &TrayIndicator,
     driver: ProviderKind,
@@ -525,6 +517,16 @@ fn resolve_group_row(
         .into_iter()
         .next()
         .unwrap_or_else(|| ProviderId::primary(driver));
+    empty_group_row(indicator, first, group_name, appearance, now)
+}
+
+fn empty_group_row(
+    indicator: &TrayIndicator,
+    first: ProviderId,
+    group_name: &str,
+    appearance: Appearance,
+    now: DateTime<Utc>,
+) -> Row {
     let mut row = row_for(
         indicator,
         first,
@@ -704,17 +706,7 @@ fn combined_rows<'a>(
                 let group_name = widget.group_name().unwrap_or("");
                 let row = named_row(indicator, group_name, accounts, limits, appearance, now)
                     .unwrap_or_else(|| {
-                        let mut row = row_for(
-                            indicator,
-                            first,
-                            None,
-                            LimitWindow::default(),
-                            appearance,
-                            now,
-                        );
-                        row.icon.badge = None;
-                        row.group = Some(group_name.to_owned());
-                        row
+                        empty_group_row(indicator, first, group_name, appearance, now)
                     });
                 return Some((row, None));
             }
@@ -946,7 +938,6 @@ pub(crate) fn group_title(kind: ProviderKind, group_name: &str) -> String {
     format!("{} \u{00b7} {suffix}", kind.display_name())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn group_card_section(
     configured: &[&TrayIndicator],
     accounts: &[ProviderId],
@@ -1502,10 +1493,7 @@ pub(crate) fn resolve_visible(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        providers::registry::ProviderKind,
-        quota::limits::{LimitWindow, RateLimits},
-    };
+    use crate::quota::limits::{LimitWindow, RateLimits};
 
     fn appearance(light: bool) -> Appearance {
         Appearance {
@@ -2010,10 +1998,17 @@ mod tests {
         assert_eq!(widget.style, TaskbarWidgetStyle::Glance);
     }
 
+    fn go_key_widget(provider: ProviderId, key_id: &str, metric_id: &str) -> TaskbarWidget {
+        TaskbarWidget {
+            style: TaskbarWidgetStyle::Glance,
+            show_icon: false,
+            indicators: vec![TrayIndicator::for_key(provider, key_id, metric_id)],
+            ..TaskbarWidget::for_provider(provider)
+        }
+    }
+
     #[test]
     fn a_removed_key_keeps_the_instance_heading_and_metadata() {
-        use crate::providers::registry::ProviderKind;
-
         let provider = ProviderId::primary(ProviderKind::OpenCodeGo);
         let mut limits = ProviderLimits::default();
         {
@@ -2022,16 +2017,7 @@ mod tests {
             snapshot.secondary.used_percent = Some(20);
             snapshot.plan_type = Some("Go".into());
         }
-        let widget = TaskbarWidget {
-            style: TaskbarWidgetStyle::Glance,
-            show_icon: false,
-            indicators: vec![TrayIndicator::for_key(
-                provider,
-                "gone",
-                "opencode-go.weekly",
-            )],
-            ..TaskbarWidget::for_provider(provider)
-        };
+        let widget = go_key_widget(provider, "gone", "opencode-go.weekly");
         let view = resolve(
             &widget,
             &limits,
@@ -2069,16 +2055,7 @@ mod tests {
                 ..Default::default()
             }];
         }
-        let widget = TaskbarWidget {
-            style: TaskbarWidgetStyle::Glance,
-            show_icon: false,
-            indicators: vec![TrayIndicator::for_key(
-                provider,
-                "key-a",
-                "opencode-go.weekly",
-            )],
-            ..TaskbarWidget::for_provider(provider)
-        };
+        let widget = go_key_widget(provider, "key-a", "opencode-go.weekly");
         let view = resolve(
             &widget,
             &limits,
@@ -2111,16 +2088,7 @@ mod tests {
                 ..Default::default()
             }];
         }
-        let widget = TaskbarWidget {
-            style: TaskbarWidgetStyle::Glance,
-            show_icon: false,
-            indicators: vec![TrayIndicator::for_key(
-                provider,
-                "key-a",
-                "opencode-go.rolling",
-            )],
-            ..TaskbarWidget::for_provider(provider)
-        };
+        let widget = go_key_widget(provider, "key-a", "opencode-go.rolling");
         let view = resolve(&widget, &limits, appearance(false));
         let [section] = view.card.as_slice() else {
             panic!("one key section");
@@ -2144,16 +2112,7 @@ mod tests {
                 ..Default::default()
             }];
         }
-        let widget = TaskbarWidget {
-            style: TaskbarWidgetStyle::Glance,
-            show_icon: false,
-            indicators: vec![TrayIndicator::for_key(
-                provider,
-                "key-a",
-                "opencode-go.rolling",
-            )],
-            ..TaskbarWidget::for_provider(provider)
-        };
+        let widget = go_key_widget(provider, "key-a", "opencode-go.rolling");
         let view = resolve(&widget, &limits, appearance(false));
         let [section] = view.card.as_slice() else {
             panic!("one key section");
@@ -2175,6 +2134,18 @@ mod tests {
             ProviderId::new(kind, "antigravity-c"),
             ProviderId::new(kind, "antigravity-d"),
         ]
+    }
+
+    fn gemini_weekly(used: u8, resets_at: DateTime<Utc>) -> crate::quota::limits::AdditionalLimit {
+        crate::quota::limits::AdditionalLimit {
+            id: crate::providers::registry::ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+            title: "Gemini weekly".into(),
+            window: LimitWindow {
+                used_percent: Some(used),
+                resets_at: Some(resets_at),
+                duration_minutes: Some(10_080),
+            },
+        }
     }
 
     fn gemini_session(used: u8, resets_at: DateTime<Utc>) -> RateLimits {
@@ -2370,15 +2341,7 @@ mod tests {
         // The second account's weekly allowance is spent, so Antigravity
         // turned its 5h session off: it reports only the weekly lane.
         let weekly_spent = RateLimits {
-            additional_limits: vec![crate::quota::limits::AdditionalLimit {
-                id: crate::providers::registry::ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-                title: "Gemini weekly".into(),
-                window: LimitWindow {
-                    used_percent: Some(100),
-                    resets_at: Some(later),
-                    duration_minutes: Some(10_080),
-                },
-            }],
+            additional_limits: vec![gemini_weekly(100, later)],
             ..RateLimits::default()
         };
         let limits = ProviderLimits::from_entries([
@@ -2416,15 +2379,7 @@ mod tests {
             resets_at: Some(later),
             duration_minutes: Some(300),
         };
-        both.additional_limits = vec![crate::quota::limits::AdditionalLimit {
-            id: crate::providers::registry::ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-            title: "Gemini weekly".into(),
-            window: LimitWindow {
-                used_percent: Some(50),
-                resets_at: Some(Utc::now() + chrono::Duration::days(3)),
-                duration_minutes: Some(10_080),
-            },
-        }];
+        both.additional_limits = vec![gemini_weekly(50, Utc::now() + chrono::Duration::days(3))];
         let limits = ProviderLimits::from_entries([(accounts[0], both)]);
         let widget = |metrics: [&str; 2]| TaskbarWidget {
             all_accounts: true,
@@ -2541,26 +2496,10 @@ mod tests {
         let now = Utc::now();
         let soon = now + chrono::Duration::minutes(40);
         let later = now + chrono::Duration::minutes(120);
-        limits.get_mut(maria).primary = LimitWindow {
-            used_percent: Some(20),
-            resets_at: Some(later),
-            duration_minutes: Some(300),
-        };
-        limits.get_mut(emilio).primary = LimitWindow {
-            used_percent: Some(50),
-            resets_at: Some(later),
-            duration_minutes: Some(300),
-        };
-        limits.get_mut(stacy).primary = LimitWindow {
-            used_percent: Some(100),
-            resets_at: Some(soon),
-            duration_minutes: Some(300),
-        };
-        limits.get_mut(maria).secondary = LimitWindow {
-            used_percent: Some(10),
-            resets_at: Some(later),
-            duration_minutes: Some(300),
-        };
+        limits.get_mut(maria).primary = gemini_session(20, later).primary;
+        limits.get_mut(emilio).primary = gemini_session(50, later).primary;
+        limits.get_mut(stacy).primary = gemini_session(100, soon).primary;
+        limits.get_mut(maria).secondary = gemini_session(10, later).primary;
 
         let mut codex_indicator = TrayIndicator::new(codex, "codex.session");
         codex_indicator.limit_value = LimitValue::Remaining;
@@ -2814,10 +2753,6 @@ mod tests {
     #[test]
     fn shared_group_widget_and_hover_card_exclude_five_hour_when_weekly_is_at_or_below_two_percent()
     {
-        use crate::{
-            providers::registry::ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, quota::limits::AdditionalLimit,
-        };
-
         let maria = ProviderId::new(ProviderKind::Antigravity, "antigravity-gate-maria");
         let emilio = ProviderId::new(ProviderKind::Antigravity, "antigravity-gate-emilio");
         let stacy = ProviderId::new(ProviderKind::Antigravity, "antigravity-gate-stacy");
@@ -2848,35 +2783,11 @@ mod tests {
 
         let mut limits = ProviderLimits::default();
         limits.get_mut(maria).primary = gemini_session(0, maria_5h_reset).primary;
-        limits.get_mut(maria).additional_limits = vec![AdditionalLimit {
-            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-            title: "Gemini weekly".into(),
-            window: LimitWindow {
-                used_percent: Some(100),
-                resets_at: Some(maria_weekly_reset),
-                duration_minutes: Some(10_080),
-            },
-        }];
+        limits.get_mut(maria).additional_limits = vec![gemini_weekly(100, maria_weekly_reset)];
         limits.get_mut(emilio).primary = gemini_session(0, emilio_5h_reset).primary;
-        limits.get_mut(emilio).additional_limits = vec![AdditionalLimit {
-            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-            title: "Gemini weekly".into(),
-            window: LimitWindow {
-                used_percent: Some(25),
-                resets_at: Some(emilio_weekly_reset),
-                duration_minutes: Some(10_080),
-            },
-        }];
+        limits.get_mut(emilio).additional_limits = vec![gemini_weekly(25, emilio_weekly_reset)];
         limits.get_mut(stacy).primary = gemini_session(68, stacy_5h_reset).primary;
-        limits.get_mut(stacy).additional_limits = vec![AdditionalLimit {
-            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-            title: "Gemini weekly".into(),
-            window: LimitWindow {
-                used_percent: Some(98),
-                resets_at: Some(stacy_weekly_reset),
-                duration_minutes: Some(10_080),
-            },
-        }];
+        limits.get_mut(stacy).additional_limits = vec![gemini_weekly(98, stacy_weekly_reset)];
 
         let widget = TaskbarWidget {
             account_group: Some((ProviderKind::Antigravity, String::new())),
@@ -2954,10 +2865,6 @@ mod tests {
 
     #[test]
     fn combined_all_accounts_widget_excludes_five_hour_when_weekly_is_zero() {
-        use crate::{
-            providers::registry::ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, quota::limits::AdditionalLimit,
-        };
-
         let accounts = antigravity_accounts();
         let now = Utc::now();
         let blocked_5h_reset = now + chrono::Duration::hours(5);
@@ -2965,37 +2872,13 @@ mod tests {
         let healthy_5h_reset = now + chrono::Duration::hours(4);
 
         let mut blocked = gemini_session(0, blocked_5h_reset);
-        blocked.additional_limits = vec![AdditionalLimit {
-            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-            title: "Gemini weekly".into(),
-            window: LimitWindow {
-                used_percent: Some(100),
-                resets_at: Some(blocked_weekly_reset),
-                duration_minutes: Some(10_080),
-            },
-        }];
+        blocked.additional_limits = vec![gemini_weekly(100, blocked_weekly_reset)];
 
         let mut healthy = gemini_session(0, healthy_5h_reset);
-        healthy.additional_limits = vec![AdditionalLimit {
-            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-            title: "Gemini weekly".into(),
-            window: LimitWindow {
-                used_percent: Some(25),
-                resets_at: Some(now + chrono::Duration::days(6)),
-                duration_minutes: Some(10_080),
-            },
-        }];
+        healthy.additional_limits = vec![gemini_weekly(25, now + chrono::Duration::days(6))];
 
         let mut third = gemini_session(68, healthy_5h_reset);
-        third.additional_limits = vec![AdditionalLimit {
-            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-            title: "Gemini weekly".into(),
-            window: LimitWindow {
-                used_percent: Some(97),
-                resets_at: Some(now + chrono::Duration::days(3)),
-                duration_minutes: Some(10_080),
-            },
-        }];
+        third.additional_limits = vec![gemini_weekly(97, now + chrono::Duration::days(3))];
 
         let limits = ProviderLimits::from_entries([
             (accounts[0], blocked),

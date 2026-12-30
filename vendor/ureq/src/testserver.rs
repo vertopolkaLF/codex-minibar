@@ -4,7 +4,6 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use crate::{Agent, AgentBuilder};
 
@@ -21,13 +20,6 @@ fn test_server_handler(stream: TcpStream) -> io::Result<()> {
     match serve_single(i, o, "https://hootbin.test/") {
         Ok(()) => {}
         Err(e) => {
-            if let hootbin::Error::Io(ioe) = &e {
-                if ioe.kind() == io::ErrorKind::UnexpectedEof {
-                    // accept this. the pre-connect below is always erroring.
-                    return Ok(());
-                }
-            }
-
             println!("TestServer error: {:?}", e);
         }
     };
@@ -133,16 +125,6 @@ impl TestServer {
                 }
             }
         });
-        // before returning from new(), ensure the server is ready to accept connections
-        while let Err(e) = TcpStream::connect(format!("127.0.0.1:{}", port)) {
-            match e.kind() {
-                io::ErrorKind::ConnectionRefused => {
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-                _ => eprintln!("testserver: pre-connect with error {}", e),
-            }
-        }
         TestServer {
             port,
             done: done_clone,

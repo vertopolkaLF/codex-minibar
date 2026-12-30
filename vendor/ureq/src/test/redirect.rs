@@ -16,9 +16,19 @@ fn redirect_on() {
         test::make_response(302, "Go here", vec!["Location: /redirect_on2"], vec![])
     });
     test::set_handler("/redirect_on2", |_| {
+        test::make_response(302, "Go here", vec!["Location: /redirect_on3"], vec![])
+    });
+    test::set_handler("/redirect_on3", |_| {
         test::make_response(200, "OK", vec!["x-foo: bar"], vec![])
     });
     let resp = get("test://host/redirect_on1").call().unwrap();
+    assert_eq!(
+        resp.history
+            .iter()
+            .map(|url| url.as_str())
+            .collect::<Vec<_>>(),
+        ["test://host/redirect_on1", "test://host/redirect_on2"]
+    );
     assert!(resp.has("x-foo"));
     assert_eq!(resp.header("x-foo").unwrap(), "bar");
 }
@@ -320,7 +330,6 @@ fn redirect_keep_auth_same_host() {
 
     let resp = agent
         .get("test://host/redirect_keep_auth_same_host1")
-        // should not be kept in second handler.
         .set("authorization", "Bearer abc123")
         .call()
         .unwrap();
@@ -363,4 +372,33 @@ fn redirect_no_keep_auth_different_host() {
     // ensure second handler runs
     assert!(resp.has("x-foo"));
     assert_eq!(resp.header("x-foo").unwrap(), "bar");
+}
+
+#[test]
+fn redirect_limit_applies_only_when_following() {
+    let agent = builder().redirects(1).build();
+    test::set_handler("/not_modified", |_| {
+        test::make_response(304, "Not Modified", vec![], vec![])
+    });
+    let response = agent.get("test://host/not_modified").call().unwrap();
+    assert_eq!(response.status(), 304);
+    test::set_handler("/no_replay", |_| {
+        test::make_response(307, "Redirect", vec!["Location: /never"], vec![])
+    });
+    let response = agent
+        .post("test://host/no_replay")
+        .send_string("body")
+        .unwrap();
+    assert_eq!(response.status(), 307);
+}
+
+#[test]
+fn invalid_redirect_identifies_the_failing_target() {
+    test::set_handler("/missing_host", |_| {
+        test::make_response(302, "Found", vec!["Location: file:///tmp/example"], vec![])
+    });
+    let error = get("test://host/missing_host").call().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidUrl);
+    let transport = error.into_transport().unwrap();
+    assert_eq!(transport.url().unwrap().as_str(), "file:///tmp/example");
 }

@@ -18,7 +18,9 @@ use super::widget_list::ListEditor;
 use super::{
     Host,
     nav::{NavMode, Page, Tab, first_provider_page, provider_nav_order},
-    providers::{LiveProviderData, ProviderDialog, ProviderReadiness, provider_readiness},
+    providers::{
+        CredentialStatus, LiveProviderData, ProviderDialog, ProviderReadiness, provider_readiness,
+    },
 };
 use crate::app::AppState;
 use crate::providers::drivers::InstallStatus;
@@ -46,8 +48,37 @@ const CONTENT_MAX_WIDTH: f32 = 1000.0;
 /// Smooth wheel scrolling: one notch glides over this duration.
 const SCROLL_GLIDE: Duration = Duration::from_millis(140);
 
-/// What install detection reads; names, badges and toggles never re-run it.
-type DetectionInput = (String, crate::providers::instances::SourceKey);
+/// Import can replace an account or its tracked slots without bumping the
+/// credential revision. Names and badges still do not trigger key reads.
+#[derive(PartialEq, Eq)]
+struct DetectionInput {
+    id: String,
+    source: crate::providers::instances::SourceKey,
+    revision: u64,
+    account: Option<String>,
+    keys: Vec<String>,
+    management_only: bool,
+}
+
+impl DetectionInput {
+    fn new(instance: &ProviderInstance, management_only: bool) -> Self {
+        let account = instance.openrouter.as_ref();
+        Self {
+            id: instance.id.clone(),
+            source: instance.source_key(),
+            revision: instance.credentials_revision,
+            account: account.map(|account| account.id.clone()),
+            keys: if management_only {
+                Vec::new()
+            } else if let Some(account) = account {
+                account.api_key_ids.clone()
+            } else {
+                instance.opencode_keys().to_vec()
+            },
+            management_only,
+        }
+    }
+}
 
 pub(crate) struct SettingsWindow {
     pub(super) state: Arc<AppState>,
@@ -77,6 +108,7 @@ pub(crate) struct SettingsWindow {
     inputs: Inputs<SettingsWindow>,
     // Provider pages.
     pub(super) install_statuses: HashMap<String, InstallStatus>,
+    pub(super) credentials: HashMap<String, CredentialStatus>,
     detection_inputs: Option<Vec<DetectionInput>>,
     detection_revision: u64,
     detection_task: Option<Task<()>>,
@@ -227,6 +259,7 @@ impl SettingsWindow {
             scroll_glide: None,
             inputs: Inputs::default(),
             install_statuses: HashMap::new(),
+            credentials: HashMap::new(),
             detection_inputs: None,
             detection_revision: 0,
             detection_task: None,
@@ -249,7 +282,7 @@ impl SettingsWindow {
             hotkey_recording: false,
             hotkey_rejected: false,
             #[cfg(not(windows))]
-            desktop_shortcut: super::shortcut::DesktopShortcut::load(),
+            desktop_shortcut: super::shortcut::DesktopShortcut::load(cx),
             #[cfg(not(windows))]
             shortcut_dialog: None,
             overlays: Overlays::default(),
@@ -330,6 +363,7 @@ impl SettingsWindow {
             self,
             id.into(),
             value,
+            false,
             placeholder.into(),
             password,
             disabled,
@@ -401,6 +435,9 @@ impl SettingsWindow {
         if self.page == page {
             return;
         }
+        if self.credentials.values().any(CredentialStatus::failed) {
+            self.status_revision = self.status_revision.wrapping_add(1);
+        }
         self.page = page;
         self.stop_hotkey_recording();
         // A theme preview belongs to the Appearance page it was started on.
@@ -412,6 +449,37 @@ impl SettingsWindow {
         self.scroll_glide = None;
         self.kit.menus.close_silently();
         cx.notify();
+    }
+
+    /// External commands can arrive on top of a modal. Keep pending
+    /// operations attached to their dialog and close any idle editors.
+    pub(super) fn prepare_navigation(&mut self, cx: &mut Context<Self>) -> bool {
+        if self
+            .provider_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.checking)
+        {
+            return false;
+        }
+        #[cfg(not(windows))]
+        {
+            if self
+                .shortcut_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.saving)
+            {
+                return false;
+            }
+            self.shortcut_dialog = None;
+        }
+        self.dismiss_provider_dialog(cx);
+        self.troubleshoot = None;
+        self.close_widget_dialog();
+        self.close_open_vsx(cx);
+        self.confirm_reset = false;
+        self.kit.menus.close_silently();
+        cx.notify();
+        true
     }
 
     /// Shows a root tab, leaving the Providers drill-in if it is open.
@@ -467,61 +535,91 @@ impl SettingsWindow {
     /// Re-run install detection when an instance's driver or paths change
     /// (or a dialog asks for a fresh look after saving credentials).
     fn refresh_detection(&mut self, cx: &mut Context<Self>) {
-        if self.mode != NavMode::Providers {
+        let providers = self.mode == NavMode::Providers;
+        if !providers && self.page != Page::Root(Tab::General) {
             return;
         }
+        // General only needs the management-key status of enabled accounts.
+        let relevant = |instance: &&ProviderInstance| {
+            providers
+                || (instance.enabled
+                    && instance.driver == crate::providers::registry::ProviderKind::OpenRouter)
+        };
         let inputs = self
             .settings
             .instances
             .iter()
-            .map(|instance| (instance.id.clone(), instance.source_key()))
+            .filter(relevant)
+            .map(|instance| DetectionInput::new(instance, !providers))
             .collect::<Vec<_>>();
         let revision = self.status_revision;
         if self.detection_inputs.as_ref() == Some(&inputs) && self.detection_revision == revision {
             return;
         }
-        // Only a path edit resets rows to "Checking…". A credential change
-        // re-detects quietly so saved keys do not flash the page.
-        let previous = self.detection_inputs.replace(inputs.clone());
+        // Drop stale masks immediately, even when an ID was reused.
         self.detection_revision = revision;
         self.install_statuses
-            .retain(|id, _| inputs.iter().any(|input| &input.0 == id));
-        for (input, instance) in inputs.iter().zip(&self.settings.instances) {
-            let unchanged = previous
+            .retain(|id, _| inputs.iter().any(|input| &input.id == id));
+        self.credentials
+            .retain(|id, _| inputs.iter().any(|input| &input.id == id));
+        for input in &inputs {
+            if self
+                .detection_inputs
                 .as_ref()
-                .is_some_and(|previous| previous.contains(input));
-            if !unchanged || !self.install_statuses.contains_key(&input.0) {
-                self.install_statuses
-                    .insert(input.0.clone(), InstallStatus::checking(instance));
+                .is_none_or(|previous| !previous.contains(input))
+            {
+                self.credentials.remove(&input.id);
+                self.install_statuses.remove(&input.id);
             }
         }
-        let instances = self.settings.instances.clone();
+        self.detection_inputs = Some(inputs);
+        let instances: Vec<_> = self
+            .settings
+            .instances
+            .iter()
+            .filter(relevant)
+            .cloned()
+            .collect();
         self.detection_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(250))
                 .await;
-            let statuses = cx
+            let (statuses, credentials) = cx
                 .background_executor()
                 .spawn(async move {
-                    instances
-                        .iter()
-                        .map(|instance| {
-                            (
+                    let mut statuses = HashMap::new();
+                    let mut credentials = HashMap::new();
+                    for instance in &instances {
+                        if providers {
+                            statuses.insert(
                                 instance.id.clone(),
                                 crate::providers::drivers::detect(instance),
-                            )
-                        })
-                        .collect::<HashMap<_, _>>()
+                            );
+                        }
+                        credentials.insert(
+                            instance.id.clone(),
+                            CredentialStatus::read(instance, !providers),
+                        );
+                    }
+                    (statuses, credentials)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.install_statuses = statuses;
+                this.credentials = credentials;
                 cx.notify();
             });
         }));
     }
 
     pub(super) fn readiness(&self, provider: ProviderId) -> ProviderReadiness {
+        if self
+            .credentials
+            .get(provider.id())
+            .is_some_and(CredentialStatus::failed)
+        {
+            return ProviderReadiness::NeedsSetup;
+        }
         self.install_statuses
             .get(provider.id())
             .map_or(ProviderReadiness::Checking, provider_readiness)
@@ -535,10 +633,7 @@ impl SettingsWindow {
     }
 
     pub(super) fn instance(&self, provider: ProviderId) -> Option<&ProviderInstance> {
-        self.settings
-            .instances
-            .iter()
-            .find(|instance| instance.id == provider.id())
+        self.settings.instance(provider)
     }
 
     // ----- keyboard ------------------------------------------------------------
@@ -1097,6 +1192,15 @@ impl SettingsWindow {
         if instance.t3_id.is_some() {
             return item.into_any_element();
         }
+        Self::draggable_provider(item, instance, theme, cx)
+    }
+
+    fn draggable_provider(
+        item: gpui::Stateful<gpui::Div>,
+        instance: &ProviderInstance,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         // Drag within the same group to reorder.
         let dragged = DraggedProvider {
             id: instance.id.clone(),
@@ -1171,26 +1275,7 @@ impl SettingsWindow {
             k.theme.plate(),
         ));
         let tile = kit::with_tooltip(k, tile, instance.display_name());
-        let dragged = DraggedProvider {
-            id: instance.id.clone(),
-            enabled: false,
-            label: instance.display_name().into(),
-            theme: theme.clone(),
-        };
-        let target_id = instance.id.clone();
-        let drop_color = theme.accent_soft;
-        tile.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-            .drag_over::<DraggedProvider>(move |style, dragged, _, _| {
-                if dragged.enabled {
-                    style
-                } else {
-                    style.bg(drop_color)
-                }
-            })
-            .on_drop(cx.listener(move |this, dragged: &DraggedProvider, _, cx| {
-                this.reorder_provider(&dragged.id, &target_id, cx);
-            }))
-            .into_any_element()
+        Self::draggable_provider(tile, instance, theme, cx)
     }
 
     fn reorder_provider(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
@@ -1263,10 +1348,8 @@ impl SettingsWindow {
                 }
                 rows
             }
-            Page::Provider(provider) if self.instance(provider).is_some() => {
-                self.provider_page(provider, k, window, cx)
-            }
-            Page::Provider(_) | Page::NoProviders => self.no_providers_page(k, cx),
+            Page::Provider(provider) => self.provider_page(provider, k, window, cx),
+            Page::NoProviders => self.no_providers_page(k, cx),
         }
     }
 
@@ -1429,31 +1512,15 @@ impl Render for SettingsWindow {
         );
         let content = self.content(&mut k, window, cx);
         let mut overlays: Vec<AnyElement> = Vec::new();
-        if let Some(overlay) = self.provider_dialog_overlay(&mut k, window, cx) {
-            overlays.push(overlay);
-        }
-        if let Some(overlay) = self.troubleshoot_overlay(&mut k, cx) {
-            overlays.push(overlay);
-        }
-        if let Some(overlay) = self.tray_dialog_overlay(&mut k, window, cx) {
-            overlays.push(overlay);
-        }
-        if let Some(overlay) = self.taskbar_dialog_overlay(&mut k, window, cx) {
-            overlays.push(overlay);
-        }
-        if let Some(overlay) = self.dock_dialog_overlay(&mut k, window, cx) {
-            overlays.push(overlay);
-        }
-        if let Some(overlay) = self.reset_confirm_overlay(&mut k, cx) {
-            overlays.push(overlay);
-        }
-        if let Some(overlay) = self.open_vsx_overlay(&mut k, window, cx) {
-            overlays.push(overlay);
-        }
+        overlays.extend(self.provider_dialog_overlay(&mut k, window, cx));
+        overlays.extend(self.troubleshoot_overlay(&mut k, cx));
+        overlays.extend(self.tray_dialog_overlay(&mut k, window, cx));
+        overlays.extend(self.taskbar_dialog_overlay(&mut k, window, cx));
+        overlays.extend(self.dock_dialog_overlay(&mut k, window, cx));
+        overlays.extend(self.reset_confirm_overlay(&mut k, cx));
+        overlays.extend(self.open_vsx_overlay(&mut k, window, cx));
         #[cfg(not(windows))]
-        if let Some(overlay) = self.shortcut_overlay(&mut k, cx) {
-            overlays.push(overlay);
-        }
+        overlays.extend(self.shortcut_overlay(&mut k, cx));
         k.end_frame(window);
         let theme = k.theme.clone();
         self.kit = k;
@@ -1548,4 +1615,33 @@ pub(super) fn install_update() {
     std::thread::spawn(|| {
         let _ = crate::update::apply_pending_update();
     });
+}
+
+#[cfg(test)]
+mod detection_tests {
+    use super::*;
+    use crate::providers::registry::ProviderKind;
+
+    #[test]
+    fn detection_tracks_credentials_and_imported_slots_but_not_names() {
+        let mut instance = ProviderInstance::primary(ProviderKind::OpenRouter);
+        instance.openrouter = Some(crate::settings::OpenRouterAccount::default());
+        let before = DetectionInput::new(&instance, false);
+        instance.name = "Another name".into();
+        assert!(before == DetectionInput::new(&instance, false));
+        instance.credentials_revision += 1;
+        assert!(before != DetectionInput::new(&instance, false));
+        instance.credentials_revision -= 1;
+        instance
+            .openrouter
+            .as_mut()
+            .unwrap()
+            .api_key_ids
+            .push("new".into());
+        assert!(before != DetectionInput::new(&instance, false));
+        let management = DetectionInput::new(&instance, true);
+        assert!(management != DetectionInput::new(&instance, false));
+        instance.openrouter.as_mut().unwrap().id.push_str("-other");
+        assert!(management != DetectionInput::new(&instance, true));
+    }
 }

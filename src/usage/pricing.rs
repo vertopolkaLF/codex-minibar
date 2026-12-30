@@ -64,8 +64,6 @@ fn retry_delay(failures: u32) -> StdDuration {
 }
 
 /// Identifies the installed catalog; `0` while none is loaded.
-// Only the non-test worker loop reprices.
-#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn catalog_generation() -> u64 {
     CATALOG_GENERATION.load(Ordering::Acquire)
 }

@@ -1,6 +1,6 @@
 //! Home page: reorderable provider widgets and the Usage Stats summary.
 
-use std::{collections::HashMap, f32::consts::PI, rc::Rc};
+use std::{f32::consts::PI, rc::Rc};
 
 use gpui::{
     AnyElement, AppContext, Bounds, ClickEvent, Context, DragMoveEvent, Hsla, InteractiveElement,
@@ -38,35 +38,40 @@ pub(super) struct WidgetDrag {
     pub(super) source_window: gpui::WindowId,
 }
 
+fn drag_pill(
+    window: &Window,
+    source_window: gpui::WindowId,
+    palette: &Palette,
+    label: &SharedString,
+) -> gpui::Div {
+    if window.window_handle().window_id() != source_window || super::drag_bridge::is_over_gallery()
+    {
+        return div();
+    }
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(px(6.0))
+        .bg(palette.solid_background.opacity(0.94))
+        .border_1()
+        .border_color(palette.accent.opacity(0.6))
+        .shadow_md()
+        .font_family(palette.font_family.clone())
+        .child(crate::ui::gui::mark::icon(
+            "fluent-drag",
+            14.0,
+            palette.chrome_icon,
+        ))
+        .child(components::body_strong(label.clone(), palette.text_primary))
+}
+
 impl Render for WidgetDrag {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        if window.window_handle().window_id() != self.source_window
-            || super::drag_bridge::is_over_gallery()
-        {
-            return div();
-        }
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(6.0))
-            .rounded(px(6.0))
-            .bg(self.palette.solid_background.opacity(0.94))
-            .border_1()
-            .border_color(self.palette.accent.opacity(0.6))
-            .shadow_md()
-            .font_family(self.palette.font_family.clone())
-            .child(crate::ui::gui::mark::icon(
-                "fluent-drag",
-                14.0,
-                self.palette.chrome_icon,
-            ))
-            .child(components::body_strong(
-                self.label.clone(),
-                self.palette.text_primary,
-            ))
+        drag_pill(window, self.source_window, &self.palette, &self.label)
     }
 }
 
@@ -110,33 +115,7 @@ pub(super) struct BrickDrag {
 
 impl Render for BrickDrag {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        if window.window_handle().window_id() != self.source_window
-            || super::drag_bridge::is_over_gallery()
-        {
-            return div();
-        }
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(6.0))
-            .rounded(px(6.0))
-            .bg(self.palette.solid_background.opacity(0.94))
-            .border_1()
-            .border_color(self.palette.accent.opacity(0.6))
-            .shadow_md()
-            .font_family(self.palette.font_family.clone())
-            .child(crate::ui::gui::mark::icon(
-                "fluent-drag",
-                14.0,
-                self.palette.chrome_icon,
-            ))
-            .child(components::body_strong(
-                self.label.clone(),
-                self.palette.text_primary,
-            ))
+        drag_pill(window, self.source_window, &self.palette, &self.label)
     }
 }
 
@@ -293,7 +272,7 @@ impl PopupRoot {
         let provider_statuses = Rc::clone(&self.provider_statuses);
         let show_tabs = self.show_provider_tabs();
         let show_spend = show_total_spend(&ui) && show_tabs;
-        let widgets = visible_home_widgets(&ui, show_spend);
+        let widgets = visible_home_widgets(&ui.settings, show_spend);
         let two_columns = self.two_columns();
         {
             let mut measured = self.widget_bounds.borrow_mut();
@@ -379,7 +358,7 @@ impl PopupRoot {
                     .into_any_element(),
             ];
         }
-        let right_column = home_widget_right_column(&ui, show_spend);
+        let right_column = home_widget_right_column(&ui.settings, show_spend);
         let can_reorder = widgets.len() > 1 || two_columns;
         let has_gallery_drag = self.gallery_drag_over.is_some();
         let gallery_target_empty = self
@@ -398,7 +377,7 @@ impl PopupRoot {
             let is_first = placed[column] == 0;
             let section = if widget.is_total_spend() {
                 Some(self.render_total_spend(is_first, can_reorder, window, cx))
-            } else if let Some(anchor) = model::home_widget_group_anchor(&ui, &widget) {
+            } else if let Some(anchor) = model::home_widget_group_anchor(&ui.settings, &widget) {
                 Some(self.group_overview(
                     anchor,
                     Some(widget.clone()),
@@ -409,7 +388,7 @@ impl PopupRoot {
                     cx,
                 ))
             } else {
-                model::home_widget_provider(&ui, &widget).map(|provider| {
+                model::home_widget_provider(&ui.settings, &widget).map(|provider| {
                     let options = self.card_options(
                         &ui,
                         &provider_statuses,
@@ -642,12 +621,9 @@ impl PopupRoot {
             .toggle(fx::key(("drop-zone", column)), dragging, fx::FAST);
         if sections.is_empty() || reveal >= 0.001 {
             let palette = self.palette.clone();
-            let widget_over = self.widget_drop.as_ref()
-                == self
-                    .widget_drag
-                    .as_ref()
-                    .map(|widget| (widget.clone(), Some(column)))
-                    .as_ref();
+            let widget_over = self.widget_drop.as_ref().is_some_and(|(widget, target)| {
+                self.widget_drag.as_ref() == Some(widget) && *target == Some(column)
+            });
             let gallery_over = self.gallery_drag_over.as_ref().is_some_and(|hover| {
                 hover.target_widget.is_none() && hover.target_column == Some(column)
             });
@@ -731,20 +707,19 @@ impl PopupRoot {
         let dim = self
             .fx
             .toggle(fx::key(("widget-dim", widget.id())), active, fx::FAST);
-        let dx = self
-            .fx
-            .value(fx::key(("widget-dx", widget.id())), 0.0, fx::NORMAL);
-        let dy = self
-            .fx
-            .value(fx::key(("widget-dy", widget.id())), 0.0, fx::NORMAL);
+        let reflow = self.fx.value(fx::key("home-reflow"), 0.0, fx::NORMAL);
+        let previous = self
+            .widget_bounds
+            .borrow()
+            .reflow_from
+            .get(&widget)
+            .copied();
         let bounds = Rc::clone(&self.widget_bounds);
         let measured_widget = widget.clone();
         let hover_widget = widget.clone();
         let mut element = div()
             .id(eid(format!("widget-{}", widget.id())))
             .relative()
-            .left(px(dx))
-            .top(px(dy))
             .opacity(1.0 - 0.45 * dim)
             .child(section)
             .child(
@@ -789,7 +764,19 @@ impl PopupRoot {
                     .border_color(palette.accent.alpha(outline)),
             );
         }
-        element.into_any_element()
+        let child = element.into_any_element();
+        if reflow > 0.0
+            && let Some(origin) = previous
+        {
+            MovingWidget {
+                child,
+                origin,
+                reflow,
+            }
+            .into_any_element()
+        } else {
+            child
+        }
     }
 
     fn resolve_gallery_drop_target(
@@ -838,7 +825,7 @@ impl PopupRoot {
             .flatten();
         let resolved_column = if let (Some(target), true) = (&target_widget, two_columns) {
             let show_spend = show_total_spend(&self.ui) && self.show_provider_tabs();
-            let right = home_widget_right_column(&self.ui, show_spend);
+            let right = home_widget_right_column(&self.ui.settings, show_spend);
             Some(usize::from(right.contains(target)))
         } else {
             target_column
@@ -877,28 +864,8 @@ impl PopupRoot {
         }
     }
 
-    fn apply_gallery_mutation(&mut self, cx: &mut Context<Self>, edit: impl Fn(&mut Settings)) {
-        let mut preview = (*self.ui.settings).clone();
-        edit(&mut preview);
-        preview.normalize_all();
-        let show_spend = preview.usage_stats_enabled
-            && preview.show_total_spend_on_all_tab
-            && preview
-                .instances
-                .iter()
-                .filter(|instance| {
-                    instance.enabled
-                        && instance.in_usage_overview
-                        && crate::providers::registry::descriptor(instance.driver)
-                            .include_in_total_spend
-                        && self.ui.usage_stats_provider_enabled(instance.provider_id())
-                })
-                .count()
-                > 1
-            && show_provider_tabs_for_settings(&preview);
-        let order = home_widget_order_for_settings(&preview);
-        let right = home_widget_right_column_for_settings(&preview, show_spend);
-        self.animate_widget_reflow(&order, &right);
+    fn apply_gallery_mutation(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Settings)) {
+        self.animate_widget_reflow();
         self.persist(cx, edit);
     }
 
@@ -908,23 +875,22 @@ impl PopupRoot {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.gallery_drag_over = None;
-        let (target_widget, target_column) = self.resolve_gallery_drop_target(position);
-        let limits = Rc::clone(&self.limits);
-        self.apply_gallery_mutation(cx, move |settings| {
-            home_gallery::add_catalog_item_to_home(
-                settings,
-                Some(limits.as_ref()),
-                &item,
-                target_widget.as_ref(),
-                target_column,
-            );
-        });
+        let target = self.resolve_gallery_drop_target(position);
+        self.insert_gallery_item(item, target, cx);
     }
 
     pub(crate) fn add_gallery_item(
         &mut self,
         item: home_gallery::HomeCatalogItem,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_gallery_item(item, (None, None), cx);
+    }
+
+    fn insert_gallery_item(
+        &mut self,
+        item: home_gallery::HomeCatalogItem,
+        (widget, column): (Option<HomeWidgetId>, Option<usize>),
         cx: &mut Context<Self>,
     ) {
         self.gallery_drag_over = None;
@@ -934,8 +900,8 @@ impl PopupRoot {
                 settings,
                 Some(limits.as_ref()),
                 &item,
-                None,
-                None,
+                widget.as_ref(),
+                column,
             );
         });
     }
@@ -996,72 +962,22 @@ impl PopupRoot {
             cx.notify();
             return;
         };
-        self.animate_widget_reflow(&order, &right);
-        self.persist(cx, move |settings| {
-            settings.popup_home_order = order.clone();
-            settings.popup_home_right_column = Some(right.clone());
+        self.apply_gallery_mutation(cx, move |settings| {
+            settings.popup_home_order = order;
+            settings.popup_home_right_column = Some(right);
         });
     }
 
-    /// FLIP: predict where each block lands in the new order (from the last
-    /// measured heights) and glide it there from its old position, so the
-    /// first frame of the new layout never jumps.
-    fn animate_widget_reflow(&mut self, order: &[HomeWidgetId], right: &[HomeWidgetId]) {
-        let gap = self.card_gap();
-        if !self.fx.enabled() {
-            return;
+    fn animate_widget_reflow(&mut self) {
+        if self.fx.enabled() {
+            let mut layout = self.widget_bounds.borrow_mut();
+            layout.reflow_from = layout
+                .widgets
+                .iter()
+                .map(|(id, bounds)| (id.clone(), bounds.origin))
+                .collect();
+            self.fx.snap(fx::key("home-reflow"), 1.0);
         }
-        let measured = self.widget_bounds.borrow();
-        let two_columns = self.two_columns();
-        let mut columns: [Vec<HomeWidgetId>; 2] = [Vec::new(), Vec::new()];
-        for widget in order {
-            if measured.widgets.contains_key(widget) {
-                let column = if two_columns {
-                    usize::from(right.contains(widget))
-                } else {
-                    0
-                };
-                columns[column].push(widget.clone());
-            }
-        }
-        let mut targets: HashMap<HomeWidgetId, (f32, f32)> = HashMap::new();
-        for (column, widgets) in columns.iter().enumerate() {
-            let Some(origin) = measured.columns[column].or(measured.columns[0]) else {
-                continue;
-            };
-            let x = f32::from(origin.origin.x);
-            let mut y = f32::from(origin.origin.y);
-            for (index, widget) in widgets.iter().enumerate() {
-                let old = measured.widgets[widget];
-                let was_first = old_is_first(&measured.widgets, old);
-                let mut height = f32::from(old.size.height);
-                // Headings drop their top margin when they lead a column.
-                match (was_first, index == 0) {
-                    (true, false) => height += HEADING_TOP,
-                    (false, true) => height -= HEADING_TOP,
-                    _ => {}
-                }
-                targets.insert(widget.clone(), (x, y));
-                y += height + gap;
-            }
-        }
-        let deltas = targets
-            .into_iter()
-            .map(|(widget, (x, y))| {
-                let old = measured.widgets[&widget];
-                (
-                    widget,
-                    f32::from(old.origin.x) - x,
-                    f32::from(old.origin.y) - y,
-                )
-            })
-            .collect::<Vec<_>>();
-        drop(measured);
-        for (widget, dx, dy) in deltas {
-            self.fx.snap(fx::key(("widget-dx", widget.id())), dx);
-            self.fx.snap(fx::key(("widget-dy", widget.id())), dy);
-        }
-        self.fx.mark_animating();
     }
 
     fn render_total_spend(
@@ -1207,7 +1123,6 @@ impl PopupRoot {
         {
             body = body.child(layer);
         }
-        let _ = window;
         div()
             .flex()
             .flex_col()
@@ -1275,7 +1190,7 @@ impl PopupRoot {
             );
         }
         let total_label = self.spend_amount(SCOPE, None, total, 28.0, 36.0, window);
-        let bar = self.share_bar(SCOPE, entries, total);
+        let bar = self.share_bar(SCOPE, entries, total, true);
         div()
             .flex()
             .flex_col()
@@ -1519,6 +1434,7 @@ impl PopupRoot {
         scope: &'static str,
         entries: &[(UsageBucket, u64)],
         total: u64,
+        even_when_empty: bool,
     ) -> gpui::Div {
         let mut segments = div()
             .absolute()
@@ -1526,7 +1442,7 @@ impl PopupRoot {
             .bottom_0()
             .left(px(-2.0))
             .right(px(-2.0));
-        for (bucket, start, end) in self.spend_spans(scope, entries, total, true) {
+        for (bucket, start, end) in self.spend_spans(scope, entries, total, even_when_empty) {
             segments = segments.child(
                 div()
                     .absolute()
@@ -1543,7 +1459,11 @@ impl PopupRoot {
                     ),
             );
         }
-        div().relative().w_full().h(px(10.0)).child(segments)
+        let mut bar = div().relative().w_full().h(px(10.0));
+        if total == 0 && !even_when_empty {
+            bar = bar.rounded(px(4.0)).bg(self.palette.subtle_fill);
+        }
+        bar.child(segments)
     }
 }
 
@@ -1560,12 +1480,61 @@ fn set_card_layout(
     }
 }
 
-/// Did this block start its column (no measured block above it)?
-fn old_is_first(widgets: &HashMap<HomeWidgetId, Bounds<Pixels>>, bounds: Bounds<Pixels>) -> bool {
-    !widgets.values().any(|other| {
-        (f32::from(other.origin.x) - f32::from(bounds.origin.x)).abs() < 1.0
-            && other.origin.y < bounds.origin.y
-    })
+/// Use the actual new layout, including added/removed cards and heading
+/// margins. Prepaint offsets both hitboxes and drawing on the first frame.
+struct MovingWidget {
+    child: AnyElement,
+    origin: Point<Pixels>,
+    reflow: f32,
+}
+
+impl gpui::Element for MovingWidget {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        let delta = self.origin - bounds.origin;
+        let offset = point(delta.x * self.reflow, delta.y * self.reflow);
+        window.with_element_offset(offset, |window| self.child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        self.child.paint(window, cx);
+    }
 }
 
 /// Each provider's share as `(start, end)` fractions of the whole, in
@@ -1659,38 +1628,19 @@ fn paint_donut(bounds: Bounds<Pixels>, segments: &[(Hsla, f32, f32)], window: &m
         let mut builder = PathBuilder::fill();
         if sweep >= 359.0 {
             // Full ring: two half arcs outside, two inside (even-odd hole).
-            builder.move_to(at(OUTER, -90.0));
-            builder.arc_to(
-                point(px(OUTER), px(OUTER)),
-                px(0.0),
-                false,
-                true,
-                at(OUTER, 90.0),
-            );
-            builder.arc_to(
-                point(px(OUTER), px(OUTER)),
-                px(0.0),
-                false,
-                true,
-                at(OUTER, 270.0),
-            );
-            builder.close();
-            builder.move_to(at(INNER, -90.0));
-            builder.arc_to(
-                point(px(INNER), px(INNER)),
-                px(0.0),
-                false,
-                false,
-                at(INNER, 90.0),
-            );
-            builder.arc_to(
-                point(px(INNER), px(INNER)),
-                px(0.0),
-                false,
-                false,
-                at(INNER, 270.0),
-            );
-            builder.close();
+            for (radius, clockwise) in [(OUTER, true), (INNER, false)] {
+                builder.move_to(at(radius, -90.0));
+                for angle in [90.0, 270.0] {
+                    builder.arc_to(
+                        point(px(radius), px(radius)),
+                        px(0.0),
+                        false,
+                        clockwise,
+                        at(radius, angle),
+                    );
+                }
+                builder.close();
+            }
         } else {
             let large = sweep > 180.0;
             builder.move_to(at(OUTER, *start));

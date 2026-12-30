@@ -50,7 +50,11 @@ fn missing_key_description(instance: &ProviderInstance) -> String {
 }
 
 /// One-line status shared by the page header and the sidebar dot.
-fn status_line(instance: &ProviderInstance, status: &InstallStatus) -> (String, Option<Dot>) {
+fn status_line(
+    instance: &ProviderInstance,
+    status: &InstallStatus,
+    credentials: &CredentialStatus,
+) -> (String, Option<Dot>) {
     let copy = crate::providers::drivers::settings_copy(instance.driver);
     if !instance.enabled {
         return (crate::i18n::tr("off").into(), None);
@@ -61,14 +65,21 @@ fn status_line(instance: &ProviderInstance, status: &InstallStatus) -> (String, 
         ProviderReadiness::Ready => Some(Dot::Success),
         ProviderReadiness::NeedsSetup => Some(Dot::Caution),
     };
+    if credentials.failed() {
+        return (
+            crate::i18n::tr("could-not-read-key").into(),
+            Some(Dot::Caution),
+        );
+    }
     if copy.credential == Credential::KeyAccounts {
+        if let Some(message) = credentials.primary.message() {
+            return (message.into(), None);
+        }
         let keys = instance
             .openrouter
             .as_ref()
             .map_or(0, |account| account.api_key_ids.len());
-        let management = instance.openrouter.as_ref().is_some_and(|account| {
-            crate::providers::openrouter::has_management_key(std::slice::from_ref(account))
-        });
+        let management = credentials.primary.saved();
         if keys == 0 && !management {
             return (crate::i18n::tr("no-keys-yet").into(), Some(Dot::Caution));
         }
@@ -123,26 +134,28 @@ fn status_line(instance: &ProviderInstance, status: &InstallStatus) -> (String, 
             | ProviderKind::Kimi
             | ProviderKind::DeepSeek
             | ProviderKind::Groq => {
-                if crate::providers::keys::has_saved_key(instance.provider_id()) {
+                if credentials.primary.saved() {
                     crate::i18n::tr("using-a-saved-api-key").to_owned()
                 } else if instance.driver == ProviderKind::Copilot {
-                    if crate::providers::copilot::has_editor_token() {
+                    if matches!(credentials.fallback, Some(Fallback::CopilotEditor)) {
                         crate::i18n::tr("using-the-copilot-sign-in-from-your-editor").to_owned()
                     } else {
                         crate::i18n::tr("using-github-cli-sign-in").to_owned()
                     }
-                } else if instance.driver == ProviderKind::Kimi
-                    && crate::providers::keys::resolve_env(ProviderKind::Kimi).is_none()
-                    && crate::providers::kimi::has_cli_credentials()
-                {
+                } else if matches!(credentials.fallback, Some(Fallback::KimiCli)) {
                     crate::i18n::tr("using-kimi-code-cli-sign-in").to_owned()
+                } else if matches!(credentials.fallback, Some(Fallback::ZaiFile)) {
+                    // Z.ai also supports a key in a local configuration file.
+                    crate::i18n::tr("found-an-api-key").to_owned()
                 } else {
                     crate::i18n::tr("using-an-api-key-from-the-environment").to_owned()
                 }
             }
             _ => match copy.credential {
                 Credential::ApiKey => {
-                    if crate::providers::opencode::has_saved_key(instance) {
+                    if credentials.primary.saved()
+                        || credentials.keys.values().any(KeyStatus::saved)
+                    {
                         crate::i18n::tr("using-a-saved-api-key").to_owned()
                     } else {
                         crate::i18n::tr("using-opencode-sign-in-or-local-history").to_owned()
@@ -339,7 +352,13 @@ impl SettingsWindow {
     ) -> AnyElement {
         let provider = instance.provider_id();
         let theme = k.theme.clone();
-        let (status_text, dot) = status_line(instance, status);
+        let (status_text, dot) = status_line(
+            instance,
+            status,
+            self.credentials
+                .get(&instance.id)
+                .unwrap_or(&CredentialStatus::default()),
+        );
         let mut status_row = div().flex().items_center().gap(px(8.0));
         if let Some(dot) = dot {
             status_row = status_row.child(kit::status_dot(match dot {
@@ -743,43 +762,46 @@ impl SettingsWindow {
             })
         };
         let row = if instance.uses_manual_credential() {
-            let saved = crate::providers::claude::load_manual_credential(&instance.id)
-                .ok()
-                .flatten()
-                .filter(|value| !value.trim().is_empty());
+            let saved = self
+                .credentials
+                .get(&instance.id)
+                .map_or(&KeyStatus::Checking, |status| &status.primary);
             let mut row = Row::new("account-manual", crate::i18n::tr("credential"))
                 .icon(kit::row_icon(k, "key-fill"))
                 .description(
                     k,
-                    match (&saved, &identity) {
-                        (Some(_), Some(identity)) => crate::i18n::format(
+                    match (saved, &identity) {
+                        (KeyStatus::Saved(_), Some(identity)) => crate::i18n::format(
                             "signed-in-as-identity",
                             &[("identity", identity.to_string())],
                         ),
-                        (Some(_), None) => (if cfg!(windows) {
+                        (KeyStatus::Saved(_), None) => (if cfg!(windows) {
                             crate::i18n::tr("saved-in-windows-user-storage")
                         } else {
                             crate::i18n::tr("linux-saved-in-windows-user-storage")
                         })
                         .into(),
-                        (None, _) => {
-                            crate::i18n::tr("paste-a-sessionkey-or-an-oauth-access-token").into()
-                        }
+                        _ => saved
+                            .message()
+                            .unwrap_or_else(|| {
+                                crate::i18n::tr("paste-a-sessionkey-or-an-oauth-access-token")
+                            })
+                            .into(),
                     },
                 );
-            if saved.is_some() {
+            if saved.saved() {
                 row = row.description(
                     k,
                     crate::i18n::tr("reads-limits-only-minibar-cannot-refresh-a-pasted-credential"),
                 );
             }
-            if let Some(saved) = &saved {
-                row = row.trailing(masked(k, crate::platform::secrets::masked_hint(saved)));
+            if let KeyStatus::Saved(hint) = saved {
+                row = row.trailing(masked(k, hint.clone()));
             }
             row.trailing(
                 Button::new(
                     "account-manual-button",
-                    if saved.is_some() {
+                    if saved.saved() {
                         crate::i18n::tr("replace-credential")
                     } else {
                         crate::i18n::tr("add-credential")
@@ -876,12 +898,12 @@ impl SettingsWindow {
             None,
         )];
         if driver == ProviderKind::Zed {
-            out.push(self.zed_source_card(status, k));
+            out.push(Self::sign_in_source_card(driver, status, k));
             return out;
         }
         if copy.credential == Credential::ApiKey {
             if instance.is_primary() {
-                out.push(self.opencode_source_card(status, k));
+                out.push(Self::sign_in_source_card(driver, status, k));
             } else {
                 out.pop();
             }
@@ -901,44 +923,45 @@ impl SettingsWindow {
                     .filter(|_| instance.config_folder().is_some());
                 let choosable =
                     |source| crate::providers::drivers::source_path_field(driver, source);
-                if status.sources.app {
-                    cards.push(self.source_row(
-                        k,
-                        cx,
-                        provider,
+                for (available, source, icon, label, path, note) in [
+                    (
+                        status.sources.app,
+                        InstallSource::App,
                         "desktop-fill",
                         copy.app,
                         status.app.as_deref(),
-                        status.used == Some(InstallSource::App),
-                        choosable(InstallSource::App),
                         app_note,
-                    ));
-                }
-                if status.sources.crew {
-                    cards.push(self.source_row(
-                        k,
-                        cx,
-                        provider,
+                    ),
+                    (
+                        status.sources.crew,
+                        InstallSource::Crew,
                         "desktop-fill",
                         copy.crew,
                         status.crew.as_deref(),
-                        status.used == Some(InstallSource::Crew),
-                        choosable(InstallSource::Crew),
                         None,
-                    ));
-                }
-                if status.sources.cli {
-                    cards.push(self.source_row(
-                        k,
-                        cx,
-                        provider,
+                    ),
+                    (
+                        status.sources.cli,
+                        InstallSource::Cli,
                         "terminal-window-fill",
                         copy.cli,
                         status.cli.as_deref(),
-                        status.used == Some(InstallSource::Cli),
-                        choosable(InstallSource::Cli),
                         None,
-                    ));
+                    ),
+                ] {
+                    if available {
+                        cards.push(self.source_row(
+                            k,
+                            cx,
+                            provider,
+                            icon,
+                            label,
+                            path,
+                            status.used == Some(source),
+                            choosable(source),
+                            note,
+                        ));
+                    }
                 }
             }
         }
@@ -1336,14 +1359,19 @@ impl SettingsWindow {
                 })
             }),
         )];
-        if descriptor.supports_secondary_activation {
-            rows.push(kit::toggle_row_with(
-                k,
-                format!("provider-{}-auto", provider.id()),
+        if descriptor.supports_activation || descriptor.supports_secondary_activation {
+            let title = if descriptor.supports_secondary_activation {
                 crate::i18n::format(
                     "automatic-activation-pool",
                     &[("pool", crate::i18n::tr("gemini-5h").to_owned())],
-                ),
+                )
+            } else {
+                crate::i18n::tr("automatic-activation").to_owned()
+            };
+            rows.push(kit::toggle_row_with(
+                k,
+                format!("provider-{}-auto", provider.id()),
+                title,
                 Some(
                     crate::i18n::tr(
                         "starts-this-account-s-5-hour-window-when-it-resets-using-its-own",
@@ -1358,6 +1386,8 @@ impl SettingsWindow {
                     })
                 }),
             ));
+        }
+        if descriptor.supports_secondary_activation {
             rows.push(kit::toggle_row_with(
                 k,
                 format!("provider-{}-auto-secondary", provider.id()),
@@ -1377,25 +1407,6 @@ impl SettingsWindow {
                 Self::h(cx, move |this, value: bool, _, cx| {
                     this.edit_instance(cx, provider, move |instance| {
                         instance.auto_activation_secondary = value
-                    })
-                }),
-            ));
-        } else if descriptor.supports_activation {
-            rows.push(kit::toggle_row_with(
-                k,
-                format!("provider-{}-auto", provider.id()),
-                crate::i18n::tr("automatic-activation"),
-                Some(
-                    crate::i18n::tr(
-                        "starts-this-account-s-5-hour-window-when-it-resets-using-its-own",
-                    )
-                    .into(),
-                ),
-                instance.auto_activation,
-                Capabilities::reason(instance, Capability::AutoActivation).map(SharedString::from),
-                Self::h(cx, move |this, value: bool, _, cx| {
-                    this.edit_instance(cx, provider, move |instance| {
-                        instance.auto_activation = value
                     })
                 }),
             ));
@@ -1437,7 +1448,7 @@ impl SettingsWindow {
         ]
     }
 
-    fn opencode_source_card(&self, status: &InstallStatus, k: &Kit) -> AnyElement {
+    fn sign_in_source_card(driver: ProviderKind, status: &InstallStatus, k: &Kit) -> AnyElement {
         if status.checking {
             return kit::row_card(
                 k,
@@ -1445,57 +1456,28 @@ impl SettingsWindow {
                     .icon(kit::row_icon(k, "arrow-clockwise-bold")),
             );
         }
-        let found = status.used.is_some();
-        let mut row = Row::new(
-            "source-opencode",
-            crate::i18n::tr("opencode-sign-in-or-local-history"),
-        )
-        .icon(kit::row_icon(k, "terminal-window-fill"))
-        .description(
-            k,
-            if found {
-                crate::i18n::tr("found-in-opencode-auth-environment-a-saved-key-or-local-history")
-            } else {
-                crate::i18n::tr("nothing-found-in-opencode-auth-environment-or-local-history")
-            },
-        );
-        if found {
-            row = row.trailing(kit::status_dot(k.theme.success));
-        }
-        row = row.trailing(
-            kit::text(
-                if found {
-                    crate::i18n::tr("found")
-                } else {
-                    crate::i18n::tr("not-found")
-                },
-                12.0,
-                k.theme.text_secondary,
+        let (found, id, title, icon, yes, no) = if driver == ProviderKind::Zed {
+            (
+                status.signed_in,
+                "source-zed",
+                "zed-sign-in",
+                "key-fill",
+                "found-a-zed-sign-in-on-this-pc",
+                "not-found-sign-in-to-zed-before-enabling-it",
             )
-            .into_any_element(),
-        );
-        kit::row_card(k, row)
-    }
-
-    fn zed_source_card(&self, status: &InstallStatus, k: &Kit) -> AnyElement {
-        if status.checking {
-            return kit::row_card(
-                k,
-                Row::new("sources-checking", checking_message(status))
-                    .icon(kit::row_icon(k, "arrow-clockwise-bold")),
-            );
-        }
-        let found = status.signed_in;
-        let mut row = Row::new("source-zed", crate::i18n::tr("zed-sign-in"))
-            .icon(kit::row_icon(k, "key-fill"))
-            .description(
-                k,
-                if found {
-                    crate::i18n::tr("found-a-zed-sign-in-on-this-pc")
-                } else {
-                    crate::i18n::tr("not-found-sign-in-to-zed-before-enabling-it")
-                },
-            );
+        } else {
+            (
+                status.used.is_some(),
+                "source-opencode",
+                "opencode-sign-in-or-local-history",
+                "terminal-window-fill",
+                "found-in-opencode-auth-environment-a-saved-key-or-local-history",
+                "nothing-found-in-opencode-auth-environment-or-local-history",
+            )
+        };
+        let mut row = Row::new(id, crate::i18n::tr(title))
+            .icon(kit::row_icon(k, icon))
+            .description(k, crate::i18n::tr(if found { yes } else { no }));
         if found {
             row = row.trailing(kit::status_dot(k.theme.success));
         }
@@ -1522,10 +1504,10 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let provider = instance.provider_id();
-        let saved_key = crate::providers::keys::manual_key(provider)
-            .ok()
-            .flatten()
-            .filter(|value| !value.trim().is_empty());
+        let saved_key = self
+            .credentials
+            .get(&instance.id)
+            .map_or(&KeyStatus::Checking, |status| &status.primary);
         let label = if instance.driver == ProviderKind::Copilot {
             crate::i18n::tr("github-token")
         } else {
@@ -1533,7 +1515,7 @@ impl SettingsWindow {
         };
         let row = Row::new("opencode-api-key", label).icon(kit::row_icon(k, "key-fill"));
         let row = match saved_key {
-            Some(key) => row
+            KeyStatus::Saved(hint) => row
                 .description(
                     k,
                     if cfg!(windows) {
@@ -1542,7 +1524,7 @@ impl SettingsWindow {
                         crate::i18n::tr("linux-saved-in-windows-user-storage")
                     },
                 )
-                .trailing(masked(k, crate::platform::secrets::masked_hint(&key)))
+                .trailing(masked(k, hint.clone()))
                 .trailing(kit::more_menu(
                     k,
                     format!("opencode-key-{}", provider.id()),
@@ -1568,8 +1550,15 @@ impl SettingsWindow {
                         this.open_provider_dialog(ProviderDialog::new(kind), window, cx)
                     }),
                 )),
-            None => row
-                .description(k, missing_key_description(instance))
+            KeyStatus::Checking => row.description(k, crate::i18n::tr("checking")),
+            _ => row
+                .description(
+                    k,
+                    saved_key
+                        .message()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| missing_key_description(instance)),
+                )
                 .trailing(
                     Button::new("opencode-add-key", crate::i18n::tr("add-api-key"))
                         .with_icon("plus-bold")
@@ -1637,9 +1626,17 @@ impl SettingsWindow {
         let key_ids = crate::providers::opencode::tracked_key_ids(instance);
         let mut rows: Vec<AnyElement> = Vec::with_capacity(key_ids.len() + 1);
         for (index, key_id) in key_ids.iter().enumerate() {
-            let hint = crate::providers::opencode::key_hint(provider, key_id)
-                .ok()
-                .flatten();
+            let hint = match self
+                .credentials
+                .get(&instance.id)
+                .map_or(&KeyStatus::Checking, |status| status.key(key_id))
+            {
+                KeyStatus::Saved(hint) => hint.clone(),
+                status => status
+                    .message()
+                    .unwrap_or_else(|| crate::i18n::tr("not-saved"))
+                    .to_owned(),
+            };
             let name = instance
                 .opencode
                 .as_ref()
@@ -1660,10 +1657,7 @@ impl SettingsWindow {
             let key_id = key_id.clone();
             let row = Row::new(format!("opencode-go-key-{key_id}"), name)
                 .icon(kit::row_icon(k, "key-fill"))
-                .description(
-                    k,
-                    hint.unwrap_or_else(|| crate::i18n::tr("not-saved").to_owned()),
-                )
+                .description(k, hint)
                 .trailing(kit::more_menu(
                     k,
                     format!("opencode-go-key-menu-{key_id}"),
@@ -1740,12 +1734,8 @@ impl SettingsWindow {
             ),
             None,
         )];
-        let snapshot = self
-            .live
-            .openrouter_accounts
-            .iter()
-            .find(|snapshot| snapshot.id == account.id)
-            .cloned();
+        let sample = self.live.openrouter_accounts.get(&account.id);
+        let snapshot = sample.map(|(_, snapshot)| snapshot);
         let theme = k.theme.clone();
         let account_id = account.id.clone();
         let open = move |cx: &mut Context<Self>, kind: ProviderDialogKind| {
@@ -1754,31 +1744,37 @@ impl SettingsWindow {
             })
         };
 
-        let management = match crate::providers::openrouter::management_key_hint(&account.id) {
-            Err(error) => Row::new("management-key", crate::i18n::tr("management-key"))
+        let pending = CredentialStatus::default();
+        let credentials = self.credentials.get(&instance.id).unwrap_or(&pending);
+        let management = match &credentials.primary {
+            KeyStatus::Checking => Row::new("management-key", crate::i18n::tr("management-key"))
                 .icon(kit::row_icon(k, "key-fill"))
-                .detail(kit::tooltip_host(
-                    k,
-                    "management-key-error",
-                    format!("{error:#}"),
-                    kit::text(
-                        crate::i18n::tr("could-not-read-the-saved-key-reopen-this-page-to-retry"),
-                        12.0,
-                        theme.caution,
-                    )
-                    .into_any_element(),
-                )),
-            Ok(Some(hint)) => {
+                .description(k, crate::i18n::tr("checking")),
+            KeyStatus::Failed(error) => {
+                Row::new("management-key", crate::i18n::tr("management-key"))
+                    .icon(kit::row_icon(k, "key-fill"))
+                    .detail(kit::tooltip_host(
+                        k,
+                        "management-key-error",
+                        error.clone(),
+                        kit::text(
+                            crate::i18n::tr(
+                                "could-not-read-the-saved-key-reopen-this-page-to-retry",
+                            ),
+                            12.0,
+                            theme.caution,
+                        )
+                        .into_any_element(),
+                    ))
+            }
+            KeyStatus::Saved(hint) => {
                 let mut row = Row::new("management-key", crate::i18n::tr("management-key"))
                     .icon(kit::row_icon(k, "key-fill"))
                     .description(
                         k,
                         crate::i18n::tr("credit-balance-and-account-wide-usage-history"),
                     );
-                if let Some(balance) = snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.balance_microusd)
-                {
+                if let Some(balance) = snapshot.and_then(|snapshot| snapshot.balance_microusd) {
                     row = row.detail(
                         div()
                             .text_size(px(12.0))
@@ -1792,31 +1788,33 @@ impl SettingsWindow {
                     );
                 }
                 let account_id = account_id.clone();
-                row.trailing(masked(k, hint)).trailing(kit::more_menu(
-                    k,
-                    format!("management-{}", account.id),
-                    vec![
-                        MenuItem::new(crate::i18n::tr("replace-key")).icon("pencil-simple-fill"),
-                        MenuItem::new(crate::i18n::tr("remove-key"))
-                            .icon("trash-fill")
-                            .danger(),
-                    ],
-                    Self::h(cx, move |this, choice: usize, window, cx| {
-                        let kind = if choice == 1 {
-                            ProviderDialogKind::RemoveOpenRouterManagementKey {
-                                account_id: account_id.clone(),
-                            }
-                        } else {
-                            ProviderDialogKind::OpenRouterManagementKey {
-                                account_id: account_id.clone(),
-                                replace: true,
-                            }
-                        };
-                        this.open_provider_dialog(ProviderDialog::new(kind), window, cx)
-                    }),
-                ))
+                row.trailing(masked(k, hint.clone()))
+                    .trailing(kit::more_menu(
+                        k,
+                        format!("management-{}", account.id),
+                        vec![
+                            MenuItem::new(crate::i18n::tr("replace-key"))
+                                .icon("pencil-simple-fill"),
+                            MenuItem::new(crate::i18n::tr("remove-key"))
+                                .icon("trash-fill")
+                                .danger(),
+                        ],
+                        Self::h(cx, move |this, choice: usize, window, cx| {
+                            let kind = if choice == 1 {
+                                ProviderDialogKind::RemoveOpenRouterManagementKey {
+                                    account_id: account_id.clone(),
+                                }
+                            } else {
+                                ProviderDialogKind::OpenRouterManagementKey {
+                                    account_id: account_id.clone(),
+                                    replace: true,
+                                }
+                            };
+                            this.open_provider_dialog(ProviderDialog::new(kind), window, cx)
+                        }),
+                    ))
             }
-            Ok(None) => Row::new("management-key", crate::i18n::tr("management-key"))
+            KeyStatus::Missing => Row::new("management-key", crate::i18n::tr("management-key"))
                 .icon(kit::row_icon(k, "key-fill"))
                 .description(
                     k,
@@ -1862,7 +1860,7 @@ impl SettingsWindow {
                     .render(k),
             )
             .into_any_element();
-        let table = self.openrouter_key_table(&account, snapshot.as_ref(), k, cx);
+        let table = Self::openrouter_key_table(&account, snapshot, credentials, k, cx);
         out.push(kit::card_of(k, |k| {
             vec![
                 management.render(k),
@@ -1874,7 +1872,7 @@ impl SettingsWindow {
                     .into_any_element(),
             ]
         }));
-        if let Some(at) = self.live.openrouter_sampled_at {
+        if let Some((at, _)) = sample {
             out.push(
                 div()
                     .pt(px(6.0))
@@ -1904,9 +1902,9 @@ impl SettingsWindow {
     }
 
     fn openrouter_key_table(
-        &mut self,
         account: &OpenRouterAccount,
         snapshot: Option<&OpenRouterAccountSnapshot>,
+        credentials: &CredentialStatus,
         k: &Kit,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1954,11 +1952,11 @@ impl SettingsWindow {
         for key_id in &account.api_key_ids {
             let key_snapshot = snapshot
                 .and_then(|snapshot| snapshot.api_keys.iter().find(|key| &key.id == key_id));
-            let hint_result = crate::providers::openrouter::api_key_hint(&account.id, key_id);
-            let read_error = hint_result.as_ref().err().map(|error| format!("{error:#}"));
-            let hint = hint_result.ok().flatten();
-            let saved = hint.is_some();
-            let name: AnyElement = if let Some(error) = &read_error {
+            let status = credentials.key(key_id);
+            let saved = status.saved();
+            let name: AnyElement = if matches!(status, KeyStatus::Checking) {
+                kit::text(crate::i18n::tr("checking"), 13.0, theme.text_tertiary).into_any_element()
+            } else if let KeyStatus::Failed(error) = status {
                 kit::tooltip_host(
                     k,
                     format!("key-error-{key_id}"),
@@ -1988,7 +1986,10 @@ impl SettingsWindow {
             };
             // The saved key is authoritative immediately after a replacement;
             // the worker may still be showing its previous snapshot.
-            let masked_key = hint.unwrap_or_else(|| "—".into());
+            let masked_key = match status {
+                KeyStatus::Saved(hint) => hint.clone(),
+                _ => "—".into(),
+            };
             let spending = key_snapshot
                 .and_then(available_key_spending)
                 .filter(|_| saved);
@@ -2064,7 +2065,8 @@ impl SettingsWindow {
             };
             let mut items =
                 vec![MenuItem::new(crate::i18n::tr("rename-key")).icon("pencil-simple-fill")];
-            if !(saved || read_error.is_some()) {
+            let can_add = matches!(status, KeyStatus::Missing);
+            if can_add {
                 items.push(MenuItem::new(crate::i18n::tr("add-key")).icon("plus-bold"));
             }
             items.push(
@@ -2072,11 +2074,6 @@ impl SettingsWindow {
                     .icon("trash-fill")
                     .danger(),
             );
-            let actions: Vec<&'static str> = if saved || read_error.is_some() {
-                vec!["rename", "remove"]
-            } else {
-                vec!["rename", "add", "remove"]
-            };
             let menu_account = account.id.clone();
             let menu_key = key_id.clone();
             let local_name = account
@@ -2089,21 +2086,21 @@ impl SettingsWindow {
                 format!("key-{}-{key_id}", account.id),
                 items,
                 Self::h(cx, move |this, choice: usize, window, cx| {
-                    let dialog = match actions.get(choice).copied() {
-                        Some("rename") => ProviderDialog::with_name(
+                    let dialog = match (choice, can_add) {
+                        (0, _) => ProviderDialog::with_name(
                             ProviderDialogKind::RenameOpenRouterApiKey {
                                 account_id: menu_account.clone(),
                                 key_id: menu_key.clone(),
                             },
                             local_name.clone(),
                         ),
-                        Some("remove") => {
+                        (1, false) | (2, true) => {
                             ProviderDialog::new(ProviderDialogKind::RemoveOpenRouterApiKey {
                                 account_id: menu_account.clone(),
                                 key_id: menu_key.clone(),
                             })
                         }
-                        Some("add") => ProviderDialog::new(ProviderDialogKind::OpenRouterApiKey {
+                        (1, true) => ProviderDialog::new(ProviderDialogKind::OpenRouterApiKey {
                             account_id: menu_account.clone(),
                             key_id: Some(menu_key.clone()),
                         }),

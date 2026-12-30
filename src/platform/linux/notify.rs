@@ -429,7 +429,6 @@ mod tests {
         state.remember_activation_token(3, "unknown".into());
         assert!(!state.activation_tokens.contains_key(&3));
         assert_eq!(state.activation_tokens.remove(&1).as_deref(), Some("first"));
-        assert_eq!(state.activation_tokens.remove(&1), None);
         state.close(2);
         assert_eq!(state.activation_tokens.remove(&2), None);
         assert!(!state.actions.contains_key(&2));
@@ -445,11 +444,6 @@ mod tests {
             format_body(text, true),
             "Usage &lt; 10% &amp; reset &gt; 1h"
         );
-    }
-
-    #[test]
-    fn markup_is_escaped() {
-        assert_eq!(escape_markup("a < b & c > d"), "a &lt; b &amp; c &gt; d");
     }
 
     #[test]

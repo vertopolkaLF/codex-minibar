@@ -215,6 +215,7 @@ mod tests {
                 crate::providers::support::find_cli(Some(&explicit), &agy)[0],
                 explicit.join("agy")
             );
+            println!("nvm probe completed");
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -241,7 +242,7 @@ mod tests {
             // A separate test process gives us a desktop-like environment
             // without mutating the multithreaded test harness's environment.
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "linux::node_discovery::tests::providers_discover_nvm_clis_without_replacing_path_or_explicit_choices"])
+                .args(["--exact", "platform::linux::node_discovery::tests::providers_discover_nvm_clis_without_replacing_path_or_explicit_choices", "--nocapture"])
                 .env(PROBE_BIN, expected)
                 .env("HOME", root.path().join("home"))
                 .env("XDG_CONFIG_HOME", root.path().join("config"))
@@ -250,7 +251,8 @@ mod tests {
                 .env("PATH", path)
                 .output().unwrap();
             assert!(
-                output.status.success(),
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("nvm probe completed"),
                 "{}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)

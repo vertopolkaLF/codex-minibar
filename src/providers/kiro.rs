@@ -37,7 +37,7 @@ pub struct KiroClient {
     crew_path: Option<PathBuf>,
     cli_path: Option<PathBuf>,
     state_path: Option<PathBuf>,
-    cli_identity_cache: Option<(Instant, Option<String>)>,
+    cli_identity_cache: Option<(Instant, KiroRuntimeMetadata)>,
 }
 
 impl KiroClient {
@@ -63,59 +63,48 @@ impl KiroClient {
         }
     }
 
-    fn read_usage_limits(&mut self) -> Result<RateLimits> {
-        if self.app_path.is_none()
-            && self.crew_path.is_none()
-            && self.cli_path.is_none()
-            && !self.state_path.as_ref().is_some_and(|path| path.is_file())
-        {
-            return Err(anyhow!("Kiro IDE, Kiro Crew, and Kiro CLI were not found"));
+    fn with_cli_identity(
+        &mut self,
+        mut limits: RateLimits,
+        expected: Option<String>,
+    ) -> RateLimits {
+        if limits.account_name.is_some() {
+            return limits;
         }
-
-        match read_live_usage_limits() {
-            Ok(limits) => Ok(self.with_cli_identity(limits)),
-            Err(error) if crate::platform::net::is_rate_limited_error(&error) => Err(error),
-            Err(live_error)
-                if self.app_path.is_some()
-                    || self.state_path.as_ref().is_some_and(|path| path.is_file()) =>
-            {
-                self.read_cached_usage_limits()
-                    .map(|limits| self.with_cli_identity(limits))
-                    .map_err(|cache_error| {
-                    anyhow!(
-                        "Kiro's live quota request failed ({live_error:#}) and its local cache could not be read ({cache_error:#})"
-                    )
-                    })
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn with_cli_identity(&mut self, mut limits: RateLimits) -> RateLimits {
-        if limits.account_name.is_none() {
-            let now = Instant::now();
-            let cached = self
-                .cli_identity_cache
-                .as_ref()
-                .and_then(|(sampled_at, name)| {
-                    let ttl = if name.is_some() {
-                        Duration::from_secs(600)
-                    } else {
-                        Duration::from_secs(60)
-                    };
-                    (now.duration_since(*sampled_at) < ttl).then(|| name.clone())
-                });
-            limits.account_name = cached.unwrap_or_else(|| {
-                let name = self.cli_path.as_deref().and_then(cli_identity_account_name);
-                self.cli_identity_cache = Some((Instant::now(), name.clone()));
-                name
+        let Some(cli) = self.cli_path.as_deref() else {
+            return limits;
+        };
+        let fresh = self
+            .cli_identity_cache
+            .as_ref()
+            .is_some_and(|(at, metadata)| {
+                let ttl = if metadata.account_name.is_some() {
+                    600
+                } else {
+                    60
+                };
+                at.elapsed() < Duration::from_secs(ttl)
             });
+        if !fresh {
+            let metadata = cli_identity_account_name(cli).unwrap_or_default();
+            self.cli_identity_cache = Some((Instant::now(), metadata));
+        }
+        if let Some((_, metadata)) = &self.cli_identity_cache
+            && (expected.is_none() || metadata.user_id == expected)
+        {
+            limits.account_name.clone_from(&metadata.account_name);
         }
         limits
     }
 
-    fn read_cached_usage_limits(&self) -> Result<RateLimits> {
-        self.read_cached_usage_limits_with(local_runtime_metadata)
+    fn read_cached_usage_limits(&self) -> Result<(RateLimits, Option<String>)> {
+        let mut user_id = None;
+        let limits = self.read_cached_usage_limits_with(|| {
+            let mut metadata = local_runtime_metadata();
+            user_id = metadata.user_id.take();
+            metadata
+        })?;
+        Ok((limits, user_id))
     }
 
     fn read_cached_usage_limits_with(
@@ -161,27 +150,18 @@ impl KiroClient {
         let limit = numeric_field(credits, "usageLimit")
             .filter(|value| value.is_finite() && *value > 0.0)
             .ok_or_else(|| anyhow!("Kiro IDE's monthly credit limit is unavailable"))?;
-        let used_percent = ((used / limit) * 100.0).round().clamp(0.0, 100.0) as u8;
         let resets_at = credits
             .get("resetDate")
             .and_then(Value::as_str)
             .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
             .map(|value| value.with_timezone(&Utc));
-        let duration_minutes = resets_at.and_then(month_duration_minutes);
-        let metadata = load_metadata();
-
-        Ok(RateLimits {
+        Ok(credit_limits(
             sampled_at,
-            account_name: metadata.account_name,
-            plan_type: metadata.plan_name,
-            secondary: LimitWindow {
-                used_percent: Some(used_percent),
-                resets_at,
-                duration_minutes,
-            },
-            secondary_usage_amount: Some(UsageAmount { used, limit }),
-            ..RateLimits::default()
-        })
+            load_metadata(),
+            used,
+            limit,
+            resets_at,
+        ))
     }
 }
 
@@ -232,7 +212,7 @@ fn parse_cached_usage_state(raw: &str) -> serde_json::Result<Option<Value>> {
 /// Kiro CLI can still identify its account after the IDE's older shared token
 /// expires. Only invoke `whoami` when the CLI's own cached token is unexpired;
 /// otherwise some CLI versions launch browser sign-in automatically.
-fn cli_identity_account_name(executable: &Path) -> Option<String> {
+fn cli_identity_account_name(executable: &Path) -> Option<KiroRuntimeMetadata> {
     if !cli_auth_cache_is_fresh() {
         return None;
     }
@@ -242,7 +222,10 @@ fn cli_identity_account_name(executable: &Path) -> Option<String> {
     cli_identity_from_command(command, Duration::from_secs(5))
 }
 
-fn cli_identity_from_command(mut command: Command, timeout: Duration) -> Option<String> {
+fn cli_identity_from_command(
+    mut command: Command,
+    timeout: Duration,
+) -> Option<KiroRuntimeMetadata> {
     // A file avoids filling a pipe while waiting for exit, and does not wait
     // for EOF from helpers that inherit the CLI output descriptor.
     let mut stdout = tempfile::tempfile().ok()?;
@@ -269,7 +252,7 @@ fn cli_identity_from_command(mut command: Command, timeout: Duration) -> Option<
         .or_else(|| response.get("user_info"))
         .unwrap_or(&response);
     let user: KiroUserInfo = serde_json::from_value(user.clone()).ok()?;
-    account_display_name(&user)
+    Some(runtime_metadata(Some(&user), None))
 }
 
 fn cli_auth_cache_is_fresh() -> bool {
@@ -324,7 +307,31 @@ fn cli_auth_cache_is_fresh_at(path: &Path, now: DateTime<Utc>) -> bool {
 
 impl LimitProvider for KiroClient {
     fn read_limits(&mut self) -> Result<RateLimits> {
-        self.read_usage_limits()
+        if self.app_path.is_none()
+            && self.crew_path.is_none()
+            && self.cli_path.is_none()
+            && !self.state_path.as_ref().is_some_and(|path| path.is_file())
+        {
+            return Err(anyhow!("Kiro IDE, Kiro Crew, and Kiro CLI were not found"));
+        }
+
+        match read_live_usage_limits() {
+            Ok((limits, user_id)) => Ok(self.with_cli_identity(limits, user_id)),
+            Err(error) if crate::platform::net::is_rate_limited_error(&error) => Err(error),
+            Err(live_error)
+                if self.app_path.is_some()
+                    || self.state_path.as_ref().is_some_and(|path| path.is_file()) =>
+            {
+                self.read_cached_usage_limits()
+                    .map(|(limits, user_id)| self.with_cli_identity(limits, user_id))
+                    .map_err(|cache_error| {
+                    anyhow!(
+                        "Kiro's live quota request failed ({live_error:#}) and its local cache could not be read ({cache_error:#})"
+                    )
+                    })
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -386,26 +393,44 @@ fn settings_copy() -> SettingsCopy {
         folders: vec![
             FolderField::binary(
                 crate::i18n::tr("kiro-ide-folder"),
-                crate::i18n::tr(
-                    "folder-containing-kiro-exe-or-the-executable-itself-leave-empty-t",
-                ),
-                r"C:\Users\you\AppData\Local\Programs\Kiro",
+                crate::i18n::tr(if cfg!(windows) {
+                    "folder-containing-kiro-exe-or-the-executable-itself-leave-empty-t"
+                } else {
+                    "linux-kiro-folder-hint"
+                }),
+                if cfg!(windows) {
+                    r"C:\Users\you\AppData\Local\Programs\Kiro"
+                } else {
+                    "/usr/bin/kiro"
+                },
             ),
             FolderField {
                 field: PathField::KiroCrew,
                 label: crate::i18n::tr("kiro-crew-app-path"),
-                description: crate::i18n::tr(
-                    "folder-containing-kirocrew-exe-or-the-executable-itself-leave-emp",
-                ),
-                placeholder: r"C:\Users\you\AppData\Local\Programs\KiroCrew",
+                description: crate::i18n::tr(if cfg!(windows) {
+                    "folder-containing-kirocrew-exe-or-the-executable-itself-leave-emp"
+                } else {
+                    "linux-kiro-crew-folder-hint"
+                }),
+                placeholder: if cfg!(windows) {
+                    r"C:\Users\you\AppData\Local\Programs\KiroCrew"
+                } else {
+                    "/opt/kiro-crew/kiro-crew"
+                },
             },
             FolderField {
                 field: PathField::KiroCli,
                 label: crate::i18n::tr("kiro-cli-folder"),
-                description: crate::i18n::tr(
-                    "folder-containing-kiro-cli-exe-or-the-executable-itself-leave-emp",
-                ),
-                placeholder: r"C:\Users\you\AppData\Local\kiro-cli",
+                description: crate::i18n::tr(if cfg!(windows) {
+                    "folder-containing-kiro-cli-exe-or-the-executable-itself-leave-emp"
+                } else {
+                    "linux-kiro-cli-folder-hint"
+                }),
+                placeholder: if cfg!(windows) {
+                    r"C:\Users\you\AppData\Local\kiro-cli"
+                } else {
+                    "/home/you/.local/bin/kiro-cli"
+                },
             },
         ],
         found: crate::i18n::tr("found-kiro-ide-kiro-crew-or-a-signed-in-kiro-cli"),
@@ -422,20 +447,19 @@ fn settings_copy() -> SettingsCopy {
 
 /// Used for Settings and onboarding readiness without making a network call.
 pub fn app_source_is_ready(explicit: Option<&Path>) -> bool {
-    let app_found = installation_path(explicit).is_some();
-    app_found
-        && (read_kiro_auth_token().is_ok()
+    ide_source_path(explicit).is_some()
+        && (live_token_ready()
             || KiroClient::with_paths(explicit, None, None)
-                .read_cached_usage_limits()
+                .read_cached_usage_limits_with(KiroRuntimeMetadata::default)
                 .is_ok())
 }
 
 pub fn crew_source_is_ready(explicit: Option<&Path>) -> bool {
-    crew_installation_path(explicit).is_some() && read_kiro_auth_token().is_ok()
+    crew_installation_path(explicit).is_some() && live_token_ready()
 }
 
 pub fn cli_source_is_ready(explicit: Option<&Path>) -> bool {
-    cli_path(explicit).is_some() && read_kiro_auth_token().is_ok()
+    cli_path(explicit).is_some() && live_token_ready()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -668,7 +692,7 @@ fn state_database_path() -> Option<PathBuf> {
     })
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct KiroRuntimeMetadata {
     user_id: Option<String>,
     plan_name: Option<String>,
@@ -745,10 +769,11 @@ struct KiroUsageBreakdown {
     reset_date: Option<Value>,
 }
 
-/// Fetches the same monthly quota response used by Kiro's installed clients. The request
-/// only reads Kiro data; credentials are read from its cache and never updated.
-fn read_live_usage_limits() -> Result<RateLimits> {
-    let token = read_kiro_auth_token()?;
+fn live_token_ready() -> bool {
+    read_kiro_auth_token().is_ok_and(|token| usage_request(&token).is_ok())
+}
+
+fn usage_request(token: &KiroAuthToken) -> Result<(String, &str)> {
     let profile_arn = token
         .profile_arn
         .as_deref()
@@ -767,6 +792,14 @@ fn read_live_usage_limits() -> Result<RateLimits> {
         .as_deref()
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| anyhow!("Kiro sign-in token has no access token"))?;
+    Ok((url, access_token))
+}
+
+/// Fetches the same monthly quota response used by Kiro's installed clients. The request
+/// only reads Kiro data; credentials are read from its cache and never updated.
+fn read_live_usage_limits() -> Result<(RateLimits, Option<String>)> {
+    let token = read_kiro_auth_token()?;
+    let (url, access_token) = usage_request(&token)?;
     let authorization = format!("Bearer {access_token}");
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
@@ -806,7 +839,11 @@ fn read_live_usage_limits() -> Result<RateLimits> {
         .context("could not read Kiro usage response")?;
     let response: KiroLiveUsageResponse =
         serde_json::from_str(&raw).context("Kiro returned an unsupported usage response")?;
-    limits_from_live_usage(response)
+    let user_id = response
+        .user_info
+        .as_ref()
+        .and_then(|user| nonempty(user.user_id.as_deref()));
+    Ok((limits_from_live_usage(response)?, user_id))
 }
 
 fn limits_from_live_usage(response: KiroLiveUsageResponse) -> Result<RateLimits> {
@@ -836,43 +873,43 @@ fn limits_from_live_usage(response: KiroLiveUsageResponse) -> Result<RateLimits>
         .or_else(|| credits.usage_limit.as_ref().and_then(numeric_value))
         .filter(|value| value.is_finite() && *value > 0.0)
         .ok_or_else(|| anyhow!("Kiro usage response has no monthly credit limit"))?;
-    let resets_at = credits
+    let mut resets_at = credits
         .next_date_reset
         .as_ref()
         .or(credits.reset_date.as_ref())
         .or(response.next_date_reset.as_ref())
         .and_then(timestamp_value);
-    let mut metadata = KiroRuntimeMetadata {
-        user_id: response
-            .user_info
-            .as_ref()
-            .and_then(|user| nonempty(user.user_id.as_deref())),
-        plan_name: response
-            .subscription_info
-            .as_ref()
-            .and_then(display_plan_name),
-        account_name: response.user_info.as_ref().and_then(account_display_name),
-    };
-    let local_fallback =
-        if resets_at.is_none() || metadata.plan_name.is_none() || metadata.account_name.is_none() {
-            KiroClient::new().read_cached_usage_limits().ok()
-        } else {
-            None
+    let mut metadata = runtime_metadata(
+        response.user_info.as_ref(),
+        response.subscription_info.as_ref(),
+    );
+    if resets_at.is_none() || metadata.plan_name.is_none() || metadata.account_name.is_none() {
+        let cache = KiroClient {
+            state_path: state_database_path(),
+            ..KiroClient::default()
         };
-    if let Some(local) = &local_fallback {
-        metadata.plan_name = metadata.plan_name.or_else(|| local.plan_type.clone());
-        metadata.account_name = metadata.account_name.or_else(|| local.account_name.clone());
+        if let Ok(cached) = cache.read_cached_usage_limits_with(KiroRuntimeMetadata::default) {
+            let local = local_runtime_metadata();
+            if metadata.fill_missing(local) {
+                resets_at = resets_at.or(cached.secondary.resets_at);
+            }
+        }
     }
-    let resets_at = resets_at.or_else(|| {
-        local_fallback
-            .as_ref()
-            .and_then(|local| local.secondary.resets_at)
-    });
+    Ok(credit_limits(Utc::now(), metadata, used, limit, resets_at))
+}
+
+fn credit_limits(
+    sampled_at: DateTime<Utc>,
+    metadata: KiroRuntimeMetadata,
+    used: f64,
+    limit: f64,
+    resets_at: Option<DateTime<Utc>>,
+) -> RateLimits {
     let used_percent = ((used / limit) * 100.0).round().clamp(0.0, 100.0) as u8;
     let duration_minutes = resets_at.and_then(month_duration_minutes);
 
-    Ok(RateLimits {
-        sampled_at: Utc::now(),
+    RateLimits {
+        sampled_at,
         account_name: metadata.account_name,
         plan_type: metadata.plan_name,
         secondary: LimitWindow {
@@ -882,7 +919,7 @@ fn limits_from_live_usage(response: KiroLiveUsageResponse) -> Result<RateLimits>
         },
         secondary_usage_amount: Some(UsageAmount { used, limit }),
         ..RateLimits::default()
-    })
+    }
 }
 
 fn read_kiro_auth_token() -> Result<KiroAuthToken> {
@@ -910,8 +947,10 @@ fn read_kiro_auth_token() -> Result<KiroAuthToken> {
 }
 
 fn profile_region(profile_arn: &str) -> Option<&str> {
-    let fields: Vec<_> = profile_arn.split(':').collect();
-    (fields.len() >= 6 && fields[0] == "arn" && fields[2] == "codewhisperer").then_some(fields[3])
+    match profile_arn.split(':').collect::<Vec<_>>().as_slice() {
+        ["arn", _, "codewhisperer", region, _, _, ..] => Some(*region),
+        _ => None,
+    }
 }
 
 /// These trusted q-service endpoints mirror the region table in the installed
@@ -955,11 +994,7 @@ fn timestamp_value(value: &Value) -> Option<DateTime<Utc>> {
         }
         return value.parse::<f64>().ok().and_then(unix_timestamp);
     }
-    value
-        .as_i64()
-        .map(|timestamp| timestamp as f64)
-        .or_else(|| value.as_f64())
-        .and_then(unix_timestamp)
+    value.as_f64().and_then(unix_timestamp)
 }
 
 fn unix_timestamp(timestamp: f64) -> Option<DateTime<Utc>> {
@@ -990,23 +1025,16 @@ fn local_runtime_metadata() -> KiroRuntimeMetadata {
     logs.reverse();
 
     let mut selected = KiroRuntimeMetadata::default();
+    let mut found = false;
     for path in logs {
         let Some(candidate) = latest_usage_metadata_in_log(&path) else {
             continue;
         };
-        let same_user = match (&selected.user_id, &candidate.user_id) {
-            (Some(selected), Some(candidate)) => selected == candidate,
-            (Some(_), None) => false,
-            _ => true,
-        };
-        if selected.plan_name.is_none() {
-            selected.plan_name = candidate.plan_name;
-        }
-        if selected.user_id.is_none() {
-            selected.user_id = candidate.user_id;
-        }
-        if same_user && selected.account_name.is_none() {
-            selected.account_name = candidate.account_name;
+        if found {
+            selected.fill_missing(candidate);
+        } else {
+            selected = candidate;
+            found = true;
         }
         if selected.plan_name.is_some() && selected.account_name.is_some() {
             break;
@@ -1073,51 +1101,40 @@ fn latest_usage_metadata_in_log(path: &Path) -> Option<KiroRuntimeMetadata> {
             continue;
         };
 
-        let plan_name = output
-            .subscription_info
-            .as_ref()
-            .and_then(display_plan_name);
-        let user = output.user_info;
-        let candidate = KiroRuntimeMetadata {
-            user_id: user
-                .as_ref()
-                .and_then(|user| nonempty(user.user_id.as_deref())),
-            plan_name,
-            account_name: user.as_ref().and_then(account_display_name),
-        };
+        let mut candidate =
+            runtime_metadata(output.user_info.as_ref(), output.subscription_info.as_ref());
         if candidate.plan_name.is_some()
             || candidate.account_name.is_some()
             || candidate.user_id.is_some()
         {
-            if let Some(current) = latest.as_mut() {
-                merge_log_metadata(current, candidate);
-            } else {
-                latest = Some(candidate);
+            if let Some(older) = latest {
+                candidate.fill_missing(older);
             }
+            latest = Some(candidate);
         }
     }
     latest
 }
 
-fn merge_log_metadata(current: &mut KiroRuntimeMetadata, candidate: KiroRuntimeMetadata) {
-    let user_changed = matches!(
-        (&current.user_id, &candidate.user_id),
-        (Some(current), Some(candidate)) if current != candidate
-    );
-    if user_changed {
-        *current = candidate;
-        return;
+fn runtime_metadata(
+    user: Option<&KiroUserInfo>,
+    subscription: Option<&KiroSubscriptionInfo>,
+) -> KiroRuntimeMetadata {
+    KiroRuntimeMetadata {
+        user_id: user.and_then(|user| nonempty(user.user_id.as_deref())),
+        plan_name: subscription.and_then(display_plan_name),
+        account_name: user.and_then(account_display_name),
     }
-    if current.user_id.is_none() && candidate.user_id.is_some() {
-        // An earlier label without an id cannot be safely tied to this user.
-        current.account_name = None;
-        current.user_id = candidate.user_id;
-    }
-    if candidate.plan_name.is_some() {
-        current.plan_name = candidate.plan_name;
-    }
-    if candidate.account_name.is_some() {
-        current.account_name = candidate.account_name;
+}
+
+impl KiroRuntimeMetadata {
+    fn fill_missing(&mut self, older: Self) -> bool {
+        if self.user_id != older.user_id {
+            return false;
+        }
+        self.plan_name = self.plan_name.take().or(older.plan_name);
+        self.account_name = self.account_name.take().or(older.account_name);
+        true
     }
 }
 
@@ -1165,18 +1182,16 @@ fn known_plan_from_type(value: &str) -> Option<String> {
 }
 
 fn account_display_name(user: &KiroUserInfo) -> Option<String> {
-    first_nonempty([
+    [
         user.account_name.as_deref(),
         user.display_name.as_deref(),
         user.name.as_deref(),
         user.user_name.as_deref(),
         user.username.as_deref(),
         user.email.as_deref(),
-    ])
-}
-
-fn first_nonempty<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
-    values.into_iter().find_map(nonempty)
+    ]
+    .into_iter()
+    .find_map(nonempty)
 }
 
 fn nonempty(value: Option<&str>) -> Option<String> {
@@ -1266,15 +1281,76 @@ mod tests {
             "printf '%131072s{\"userInfo\":{\"email\":\"fixture@example.com\"}}' ' '",
         ]);
         assert_eq!(
-            cli_identity_from_command(command, Duration::from_secs(2)).as_deref(),
+            cli_identity_from_command(command, Duration::from_secs(2))
+                .and_then(|identity| identity.account_name)
+                .as_deref(),
             Some("fixture@example.com")
         );
         let mut oversized = Command::new("/bin/sh");
         oversized.args(["-c", "printf '%1048577s{}' ' '"]);
+        assert!(cli_identity_from_command(oversized, Duration::from_secs(2)).is_none());
+    }
+
+    fn cached_client(path: &Path) -> KiroClient {
+        KiroClient {
+            state_path: Some(path.into()),
+            ..KiroClient::default()
+        }
+    }
+
+    #[test]
+    fn malformed_or_incomplete_sign_in_is_not_ready() {
+        for raw in [
+            r#"{}"#,
+            r#"{"profileArn":"broken","accessToken":"a"}"#,
+            r#"{"profileArn":"arn:aws:codewhisperer:us-east-1:123:profile/a"}"#,
+            r#"{"profileArn":"arn:aws:codewhisperer:moon:123:profile/a","accessToken":"a"}"#,
+        ] {
+            assert!(usage_request(&serde_json::from_str(raw).unwrap()).is_err());
+        }
         assert_eq!(
-            cli_identity_from_command(oversized, Duration::from_secs(2)),
-            None
+            profile_region("arn:aws:codewhisperer:us-east-1:123:profile/a"),
+            Some("us-east-1")
         );
+    }
+
+    #[test]
+    fn ignores_labels_from_a_different_account() {
+        let mut client = KiroClient {
+            cli_path: Some("unused".into()),
+            cli_identity_cache: Some((
+                Instant::now(),
+                KiroRuntimeMetadata {
+                    user_id: Some("A".into()),
+                    account_name: Some("Alice".into()),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        assert!(
+            client
+                .with_cli_identity(RateLimits::default(), Some("B".into()))
+                .account_name
+                .is_none()
+        );
+        assert_eq!(
+            client
+                .with_cli_identity(RateLimits::default(), Some("A".into()))
+                .account_name
+                .as_deref(),
+            Some("Alice")
+        );
+        let mut current = KiroRuntimeMetadata {
+            user_id: Some("B".into()),
+            ..Default::default()
+        };
+        current.fill_missing(KiroRuntimeMetadata {
+            user_id: Some("A".into()),
+            account_name: Some("alice".into()),
+            plan_name: Some("Pro".into()),
+        });
+        assert!(current.plan_name.is_none() && current.account_name.is_none());
     }
 
     #[test]
@@ -1440,10 +1516,7 @@ mod tests {
         }"#;
         write_state_db_raw(&db_path, raw);
         let before = fs::read(&db_path).unwrap();
-        let client = KiroClient {
-            state_path: Some(db_path.clone()),
-            ..KiroClient::default()
-        };
+        let client = cached_client(&db_path);
         let limits = client
             .read_cached_usage_limits_with(|| KiroRuntimeMetadata {
                 user_id: Some("u-1".into()),
@@ -1473,10 +1546,7 @@ mod tests {
     fn cached_usage_limits_match_value_last_key_wins_on_duplicate_usage_key() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("state.vscdb");
-        let client = KiroClient {
-            state_path: Some(db_path.clone()),
-            ..KiroClient::default()
-        };
+        let client = cached_client(&db_path);
 
         // Second valid occurrence overrides first valid occurrence.
         write_state_db_raw(
@@ -1540,10 +1610,7 @@ mod tests {
     fn cached_usage_limits_preserve_errors_for_wrong_root_missing_keys_and_invalid_json() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("state.vscdb");
-        let client = KiroClient {
-            state_path: Some(db_path.clone()),
-            ..KiroClient::default()
-        };
+        let client = cached_client(&db_path);
 
         // Valid JSON with wrong root type or missing/non-object usageState.
         for raw in [
@@ -1657,10 +1724,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("state.vscdb");
         write_synthetic_state_db(&db_path, 20);
-        let client = KiroClient {
-            state_path: Some(db_path.clone()),
-            ..KiroClient::default()
-        };
+        let client = cached_client(&db_path);
 
         // Verify no SQLite read lock is held when metadata log I/O executes.
         let limits = client
@@ -1699,10 +1763,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("state.vscdb");
             let json_bytes = write_synthetic_state_db(&db_path, extra_keys);
-            let client = KiroClient {
-                state_path: Some(db_path.clone()),
-                ..KiroClient::default()
-            };
+            let client = cached_client(&db_path);
             for _ in 0..warmup {
                 let limits = client
                     .read_cached_usage_limits_with(KiroRuntimeMetadata::default)

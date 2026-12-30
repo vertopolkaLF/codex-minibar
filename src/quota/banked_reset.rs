@@ -47,13 +47,21 @@ pub(crate) fn process_started_at() -> chrono::DateTime<chrono::Utc> {
     *PROCESS_STARTED.get_or_init(chrono::Utc::now)
 }
 
-static AUTO_RESET_CHOICES: Mutex<Vec<AutoResetChoice>> = Mutex::new(Vec::new());
+type QueuedChoice = (AutoResetChoice, Option<String>);
+static AUTO_RESET_CHOICES: Mutex<Vec<QueuedChoice>> = Mutex::new(Vec::new());
 
 pub fn choose(choice: AutoResetChoice) {
-    AUTO_RESET_CHOICES.lock().unwrap().push(choice);
+    AUTO_RESET_CHOICES.lock().unwrap().push((choice, None));
 }
 
-pub(crate) fn take_choices() -> Vec<AutoResetChoice> {
+pub(crate) fn choose_announced(choice: AutoResetChoice, credit: String) {
+    AUTO_RESET_CHOICES
+        .lock()
+        .unwrap()
+        .push((choice, Some(credit)));
+}
+
+pub(crate) fn take_choices() -> Vec<QueuedChoice> {
     std::mem::take(&mut *AUTO_RESET_CHOICES.lock().unwrap())
 }
 

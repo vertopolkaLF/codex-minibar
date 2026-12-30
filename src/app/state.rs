@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 
 use super::limits_persist::LimitsPersister;
 use crate::{
@@ -89,8 +89,6 @@ pub struct AppState {
     /// They remain visible until that provider returns a successful limits
     /// response, just like errors received from a running worker.
     pub startup_provider_errors: Vec<(ProviderId, String)>,
-    /// Last activation attempt loaded from persisted activation state.
-    pub last_activation_at: Option<DateTime<Utc>>,
     /// Live settings pushes from the settings window; drained by the tray bridge.
     pub settings_rx: Mutex<Option<Receiver<Settings>>>,
     /// Destructive usage actions are serialized by the tray bridge and then
@@ -201,12 +199,8 @@ impl AppState {
 
     pub(crate) fn clear_usage_snapshot(&self) {
         if let Ok(mut limits) = self.limits.lock() {
-            let providers = limits
-                .iter()
-                .map(|(provider, _)| provider)
-                .collect::<Vec<_>>();
-            for provider in providers {
-                limits.get_mut(provider).usage = crate::usage::UsageStatistics::default();
+            for (_, snapshot) in limits.iter_mut() {
+                snapshot.usage = crate::usage::UsageStatistics::default();
             }
             self.mark(Changes::USAGE);
         }
@@ -469,35 +463,36 @@ impl AppState {
 }
 
 #[cfg(test)]
+pub(super) fn idle_state() -> AppState {
+    let (worker_events_tx, worker_events_rx) = std::sync::mpsc::channel();
+    let (usage_actions_tx, usage_actions_rx) = std::sync::mpsc::channel();
+    AppState {
+        settings: Settings::default(),
+        limits: Mutex::new(ProviderLimits::default()),
+        forced_resets: Mutex::new(Vec::new()),
+        provider_statuses: Mutex::new(Vec::new()),
+        changes: Default::default(),
+        commands: Mutex::new(HashMap::new()),
+        workers: Mutex::new(HashMap::new()),
+        worker_events_rx: Mutex::new(Some(worker_events_rx)),
+        worker_events_tx,
+        reset_feed_worker: Mutex::new(None),
+        provider_status_worker: Mutex::new(None),
+        activation_path: PathBuf::new(),
+        startup_provider_errors: Vec::new(),
+        settings_rx: Mutex::new(None),
+        usage_actions_rx: Mutex::new(Some(usage_actions_rx)),
+        usage_actions_tx,
+        updates: crate::update::UpdateController::new(),
+    }
+}
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::quota::limits::LimitWindow;
     use chrono::TimeZone;
 
-    fn empty_state() -> AppState {
-        let (worker_events_tx, worker_events_rx) = std::sync::mpsc::channel();
-        let (usage_actions_tx, usage_actions_rx) = std::sync::mpsc::channel();
-        AppState {
-            settings: Settings::default(),
-            limits: Mutex::new(ProviderLimits::default()),
-            forced_resets: Mutex::new(Vec::new()),
-            provider_statuses: Mutex::new(Vec::new()),
-            changes: Default::default(),
-            commands: Mutex::new(HashMap::new()),
-            workers: Mutex::new(HashMap::new()),
-            worker_events_rx: Mutex::new(Some(worker_events_rx)),
-            worker_events_tx,
-            reset_feed_worker: Mutex::new(None),
-            provider_status_worker: Mutex::new(None),
-            activation_path: PathBuf::new(),
-            startup_provider_errors: Vec::new(),
-            last_activation_at: None,
-            settings_rx: Mutex::new(None),
-            usage_actions_rx: Mutex::new(Some(usage_actions_rx)),
-            usage_actions_tx,
-            updates: crate::update::UpdateController::new(),
-        }
-    }
+    use super::idle_state as empty_state;
 
     fn sample_limits(used_percent: u8, account: &str) -> RateLimits {
         RateLimits {

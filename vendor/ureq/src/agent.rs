@@ -526,10 +526,8 @@ impl AgentBuilder {
     /// # fn main() -> Result<(), ureq::Error> {
     /// # ureq::is_test(true);
     /// let result = ureq::builder()
-    ///     .redirects(1)
+    ///     .redirects(2)
     ///     .build()
-    ///     # ;
-    /// # let result = ureq::agent()
     ///     .get("http://httpbin.org/status/301")
     ///     .call()?;
     /// assert_ne!(result.status(), 301);

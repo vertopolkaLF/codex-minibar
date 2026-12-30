@@ -46,17 +46,7 @@ internal sealed partial class OpenPopupCommand : InvokableCommand
 
     public override ICommandResult Invoke()
     {
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await MinibarBridge.OpenPopupAsync(_provider).ConfigureAwait(false);
-            }
-            catch (BridgeUnavailableException)
-            {
-                MinibarBridge.Launch();
-            }
-        });
+        _ = Task.Run(() => MinibarBridge.NavigateAsync(() => MinibarBridge.OpenPopupAsync(_provider)));
         return CommandResult.Dismiss();
     }
 }
@@ -85,9 +75,9 @@ internal sealed partial class RefreshCommand : InvokableCommand
                 // The refresh runs in the background; give it a moment.
                 await Task.Delay(3000).ConfigureAwait(false);
             }
-            catch (BridgeUnavailableException)
+            catch (System.Exception error) when (error is BridgeUnavailableException or System.InvalidOperationException)
             {
-                // The poll below reports it.
+                // Poll current limits even if the refresh request was rejected.
             }
 
             _state.Poke();
@@ -108,17 +98,7 @@ internal sealed partial class OpenSettingsCommand : InvokableCommand
 
     public override ICommandResult Invoke()
     {
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await MinibarBridge.OpenSettingsAsync().ConfigureAwait(false);
-            }
-            catch (BridgeUnavailableException)
-            {
-                MinibarBridge.Launch();
-            }
-        });
+        _ = Task.Run(() => MinibarBridge.NavigateAsync(MinibarBridge.OpenSettingsAsync));
         return CommandResult.Dismiss();
     }
 }

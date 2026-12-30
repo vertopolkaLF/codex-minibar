@@ -263,6 +263,16 @@ pub(crate) struct SettingsCopy {
 }
 
 impl SettingsCopy {
+    pub(crate) fn api_key(description: &'static str) -> Self {
+        Self {
+            found: crate::i18n::tr("found-an-api-key"),
+            not_found: crate::i18n::tr("add-its-api-key-in-providers-after-setup"),
+            credential: Credential::ApiKey,
+            binary_source: None,
+            ..Self::new(description)
+        }
+    }
+
     pub(crate) fn new(description: &'static str) -> Self {
         Self {
             description,

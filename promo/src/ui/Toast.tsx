@@ -1,5 +1,6 @@
 // In-app notifications, mirrored from src/ui/popup_window/ui/toast.rs.
 import React from "react";
+import { FillLayers, ResetStatus, titleOf } from "./cards";
 import { Palette } from "./palette";
 import { Icon, ProviderMark, T, cardStyle } from "./kit";
 import { Quota, Strings } from "../data";
@@ -80,28 +81,10 @@ const LimitCard: React.FC<{
   const fill = focused ? easeOutCubic((age - FILL_DELAY) / FILL) : 1;
   const value = q.left * fill;
   const color = focused && kind === "warning" ? p.caution : p.accent;
-  const title = (q.title === "session" ? s.session : q.title === "weekly" ? s.weekly : q.title).toUpperCase();
+  const title = titleOf(q, s);
   return (
     <div style={{ ...cardStyle(p), height: LIMIT_CARD }}>
-      <div style={{ position: "absolute", inset: 0, clipPath: `inset(0 ${100 - value}% 0 0)` }}>
-        <div
-          style={{
-            position: "absolute",
-            inset: 0,
-            borderRadius: p.cardRadius - 1,
-            background: `color-mix(in srgb, ${color} 20%, transparent)`,
-          }}
-        />
-      </div>
-      <div style={{ position: "absolute", inset: 0, display: "flex" }}>
-        {Array.from({ length: q.ticks + 1 }, (_, i) => (
-          <div key={i} style={{ flex: 1, display: "flex", justifyContent: "flex-end", alignItems: "flex-end" }}>
-            {i < q.ticks && (
-              <div style={{ width: 2, height: 6, borderRadius: "1px 1px 0 0", background: p.intervalTick }} />
-            )}
-          </div>
-        ))}
-      </div>
+      <FillLayers q={q} p={p} fill={value} color={color} pace={false} />
       <div
         style={{
           position: "relative",
@@ -118,12 +101,7 @@ const LimitCard: React.FC<{
         <T size={14} color={color} weight={600}>
           {s.left(Math.round(value))}
         </T>
-        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-          <Icon name="fluent-arrow-clockwise-dashes-16-regular" size={14} color={p.textSecondary} />
-          <T size={14} color={p.textPrimary}>
-            {q.reset}
-          </T>
-        </div>
+        <ResetStatus value={q.reset} p={p} />
       </div>
     </div>
   );
@@ -288,23 +266,38 @@ export const ToastStack: React.FC<{
   s: Strings;
   height: number;
 }> = ({ toasts, time, p, s, height }) => {
-  const specAt = (toast: Timed) => {
+  const specAt = (toast: Timed, at = time) => {
     let spec = toast.spec;
-    for (const step of toast.replaces ?? []) if (time >= step.at) spec = step.spec;
+    for (const step of toast.replaces ?? []) if (at >= step.at) spec = step.spec;
     return spec;
   };
   // Bottom offset of a card at a given moment: heights of newer live cards below it.
   const live = (at: number) => toasts.filter((t) => t.at <= at && (t.leave === undefined || at < t.leave + EXIT));
   const offsetAt = (toast: Timed, at: number) => {
     const below = live(at).filter((t) => t.at > toast.at && (t.leave === undefined || at < t.leave));
-    return below.reduce((sum, t) => sum + measure(specAt(t), p) + GAP, 0);
+    return below.reduce((sum, t) => sum + measure(specAt(t, at), p) + GAP, 0);
+  };
+  const heightChanges = (t: Timed) => {
+    const out: number[] = [];
+    let prev = measure(t.spec, p);
+    for (const step of t.replaces ?? []) {
+      const next = measure(step.spec, p);
+      if (next !== prev) {
+        out.push(step.at);
+        prev = next;
+      }
+    }
+    return out;
   };
   // Glide: interpolate the target offset over SETTLE after each change.
   const glided = (toast: Timed) => {
-    const events = toasts
-      .flatMap((t) => [t.at, ...(t.leave !== undefined ? [t.leave] : [])])
-      .filter((e) => e > toast.at && e <= time)
-      .sort((a, b) => a - b);
+    const events = [
+      ...new Set(
+        toasts
+          .flatMap((t) => [t.at, ...heightChanges(t), ...(t.leave !== undefined ? [t.leave] : [])])
+          .filter((e) => e > toast.at && e <= time),
+      ),
+    ].sort((a, b) => a - b);
     let value = offsetAt(toast, toast.at);
     for (const e of events) {
       const target = offsetAt(toast, e + 0.0001);
@@ -315,8 +308,7 @@ export const ToastStack: React.FC<{
   };
   return (
     <div style={{ position: "absolute", inset: 0 }}>
-      {toasts
-        .filter((t) => time >= t.at && (t.leave === undefined || time < t.leave + EXIT))
+      {live(time)
         .map((toast) => {
           const spec = specAt(toast);
           const age = time - toast.at;

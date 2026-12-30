@@ -148,13 +148,11 @@ pub(crate) fn usage(members: &[ProviderId], limits: &ProviderLimits) -> Option<U
         .collect();
 
     Some(UsageStatistics {
-        accounts: BTreeMap::new(),
-        error: None,
-        account_id: None,
         today,
         history,
         history_days,
         daily,
+        ..Default::default()
     })
 }
 
@@ -396,6 +394,32 @@ fn merge_history_series(id: &str, sources: &[&Series]) -> Option<Series> {
 }
 
 #[cfg(test)]
+pub(super) fn gemini_test_limits(
+    used: u8,
+    reset: DateTime<Utc>,
+    weekly: u8,
+    deadline: DateTime<Utc>,
+) -> super::limits::RateLimits {
+    super::limits::RateLimits {
+        primary: LimitWindow {
+            used_percent: Some(used),
+            resets_at: Some(reset),
+            duration_minutes: Some(300),
+        },
+        additional_limits: vec![super::limits::AdditionalLimit {
+            id: registry::ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+            title: "Gemini weekly".into(),
+            window: LimitWindow {
+                used_percent: Some(weekly),
+                resets_at: Some(deadline),
+                duration_minutes: Some(10_080),
+            },
+        }],
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::providers::{instances::ProviderInstance, registry::ProviderKind};
@@ -533,9 +557,7 @@ mod tests {
     #[test]
     fn excludes_five_hour_session_when_backing_weekly_is_zero() {
         use crate::{
-            providers::registry::{
-                ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
-            },
+            providers::registry::ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
             quota::limits::AdditionalLimit,
         };
 
@@ -551,51 +573,20 @@ mod tests {
         let stacy_5h_reset = now + chrono::Duration::minutes(24);
         let stacy_weekly_reset = now + chrono::Duration::days(3) + chrono::Duration::hours(1);
 
-        let mut limits = ProviderLimits::default();
-        limits.get_mut(maria).primary = LimitWindow {
-            used_percent: Some(0),
-            resets_at: Some(maria_5h_reset),
-            duration_minutes: Some(300),
-        };
-        limits.get_mut(maria).additional_limits = vec![AdditionalLimit {
-            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-            title: "Gemini weekly".into(),
-            window: LimitWindow {
-                used_percent: Some(100),
-                resets_at: Some(maria_weekly_reset),
-                duration_minutes: Some(10_080),
-            },
-        }];
-
-        limits.get_mut(emilio).primary = LimitWindow {
-            used_percent: Some(0),
-            resets_at: Some(emilio_5h_reset),
-            duration_minutes: Some(300),
-        };
-        limits.get_mut(emilio).additional_limits = vec![AdditionalLimit {
-            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-            title: "Gemini weekly".into(),
-            window: LimitWindow {
-                used_percent: Some(25),
-                resets_at: Some(emilio_weekly_reset),
-                duration_minutes: Some(10_080),
-            },
-        }];
-
-        limits.get_mut(stacy).primary = LimitWindow {
-            used_percent: Some(68),
-            resets_at: Some(stacy_5h_reset),
-            duration_minutes: Some(300),
-        };
-        limits.get_mut(stacy).additional_limits = vec![AdditionalLimit {
-            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-            title: "Gemini weekly".into(),
-            window: LimitWindow {
-                used_percent: Some(97),
-                resets_at: Some(stacy_weekly_reset),
-                duration_minutes: Some(10_080),
-            },
-        }];
+        let mut limits = ProviderLimits::from_entries([
+            (
+                maria,
+                gemini_test_limits(0, maria_5h_reset, 100, maria_weekly_reset),
+            ),
+            (
+                emilio,
+                gemini_test_limits(0, emilio_5h_reset, 25, emilio_weekly_reset),
+            ),
+            (
+                stacy,
+                gemini_test_limits(68, stacy_5h_reset, 97, stacy_weekly_reset),
+            ),
+        ]);
 
         let gemini_5h = quota(&members, &limits, "antigravity.gemini").unwrap();
         assert_eq!((gemini_5h.remaining(), gemini_5h.capacity()), (132, 300));
@@ -761,26 +752,15 @@ mod tests {
 
         let mut limits = ProviderLimits::default();
         // Both 5h and weekly at 0%, and 5h resets later -> uses max(weekly, session).
-        limits.get_mut(c1).primary = LimitWindow {
-            used_percent: Some(100),
-            resets_at: Some(session_later),
-            duration_minutes: Some(300),
+        let window = |used, reset, minutes| LimitWindow {
+            used_percent: Some(used),
+            resets_at: Some(reset),
+            duration_minutes: Some(minutes),
         };
-        limits.get_mut(c1).secondary = LimitWindow {
-            used_percent: Some(100),
-            resets_at: Some(weekly_sooner),
-            duration_minutes: Some(10_080),
-        };
-        limits.get_mut(c2).primary = LimitWindow {
-            used_percent: Some(25),
-            resets_at: Some(now + chrono::Duration::hours(2)),
-            duration_minutes: Some(300),
-        };
-        limits.get_mut(c2).secondary = LimitWindow {
-            used_percent: Some(40),
-            resets_at: Some(now + chrono::Duration::days(6)),
-            duration_minutes: Some(10_080),
-        };
+        limits.get_mut(c1).primary = window(100, session_later, 300);
+        limits.get_mut(c1).secondary = window(100, weekly_sooner, 10_080);
+        limits.get_mut(c2).primary = window(25, now + chrono::Duration::hours(2), 300);
+        limits.get_mut(c2).secondary = window(40, now + chrono::Duration::days(6), 10_080);
         let claude = quota(&[c1, c2], &limits, "claude.session").unwrap();
         assert_eq!((claude.remaining(), claude.capacity()), (75, 200));
         assert_eq!(claude.segments[0].remaining, 0);
@@ -791,26 +771,10 @@ mod tests {
         let x1 = ProviderId::new(ProviderKind::Codex, "codex-1");
         let x2 = ProviderId::new(ProviderKind::Codex, "codex-2");
         let codex_weekly_reset = now + chrono::Duration::days(3);
-        limits.get_mut(x1).primary = LimitWindow {
-            used_percent: Some(0),
-            resets_at: Some(now + chrono::Duration::hours(5)),
-            duration_minutes: Some(300),
-        };
-        limits.get_mut(x1).secondary = LimitWindow {
-            used_percent: Some(100),
-            resets_at: Some(codex_weekly_reset),
-            duration_minutes: Some(10_080),
-        };
-        limits.get_mut(x2).primary = LimitWindow {
-            used_percent: Some(10),
-            resets_at: Some(now + chrono::Duration::hours(3)),
-            duration_minutes: Some(300),
-        };
-        limits.get_mut(x2).secondary = LimitWindow {
-            used_percent: Some(20),
-            resets_at: Some(now + chrono::Duration::days(4)),
-            duration_minutes: Some(10_080),
-        };
+        limits.get_mut(x1).primary = window(0, now + chrono::Duration::hours(5), 300);
+        limits.get_mut(x1).secondary = window(100, codex_weekly_reset, 10_080);
+        limits.get_mut(x2).primary = window(10, now + chrono::Duration::hours(3), 300);
+        limits.get_mut(x2).secondary = window(20, now + chrono::Duration::days(4), 10_080);
         let codex_gated = quota(&[x1, x2], &limits, "codex.session").unwrap();
         assert_eq!((codex_gated.remaining(), codex_gated.capacity()), (90, 200));
         assert_eq!(codex_gated.segments[0].remaining, 0);

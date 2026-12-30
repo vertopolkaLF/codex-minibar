@@ -46,19 +46,16 @@ unlimited = Sınırsız
 # src/ui/popup_window/ui/activity.rs
 unavailable = Kullanılamıyor
 
-# src/ui/popup_window/formatting.rs
 days-d-hours-h = { $days }g { $hours }sa
 
 # src/ui/popup_window/formatting.rs
 days-d = { $days }g
 
-# src/ui/popup_window/formatting.rs
 hours-h-minutes-m = { $hours }sa { $minutes }dk
 
 # src/ui/popup_window/formatting.rs
 hours-h = { $hours }sa
 
-# src/ui/popup_window/formatting.rs
 minutes-m = { $minutes }dk
 
 # src/ui/popup_window/formatting.rs
@@ -249,9 +246,6 @@ usage = Kullanım:
 remove-key = Anahtarı kaldır
 
 # src/ui/popup_window/ui/cards.rs
-msg-1-banked-reset = 1 Birikmiş Sıfırlama
-
-# src/ui/popup_window/ui/cards.rs
 count-banked-resets = { $count } Sıfırlama
 
 # src/ui/popup_window/ui/cards.rs
@@ -320,7 +314,6 @@ usage-stats = Kullanım İstatistikleri
 # src/ui/popup_window/ui/usage.rs
 loading-usage = Kullanım yükleniyor…
 
-# src/ui/settings_window/window.rs
 update-failed = Güncelleme başarısız
 
 # src/ui/popup_window/ui/root.rs
@@ -773,8 +766,6 @@ accent-color = Vurgu rengi
 windows-follows-your-system-accent = Windows seçeneği sisteminizin vurgu rengini izler.
 
 # src/ui/settings_window/appearance.rs
-
-# src/ui/settings_window/appearance.rs
 font = Yazı tipi
 
 # src/ui/settings_window/appearance.rs
@@ -783,10 +774,6 @@ no-matching-fonts = Eşleşen yazı tipi yok
 
 # src/ui/settings_window/appearance.rs
 windows-default = Windows varsayılanı
-
-# src/ui/settings_window/appearance.rs
-
-# src/ui/settings_window/appearance.rs
 
 # src/ui/settings_window/tray.rs
 monochrome = Tek renk
@@ -905,8 +892,6 @@ use-two-columns = İki sütun kullan
 
 # src/ui/settings_window/customize.rs
 several-accounts-of-one-provider = Tek sağlayıcının birden fazla hesabı
-follow-t3-code-accounts = T3 Code hesaplarını otomatik ekle
-follow-t3-code-accounts-description = T3 Code'da oturum açtığınız her Antigravity hesabı burada T3 Code'daki adıyla kendi örneğini alır.
 
 # src/ui/settings_window/customize.rs
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = Ayrı sekmeler her örneğe kendi sekmesini verir. Gruplu görünüm, hesap seçicisiyle veya tüm hesaplar alt alta olacak şekilde sağlayıcı başına tek sekme gösterir.
@@ -975,13 +960,11 @@ choose-which-cards-this-account-shows-on-home-and-on-its-own-tab = Bu hesabın A
 # src/ui/settings_window/customize.rs
 choose-which-cards-this-account-shows-on-its-own-tab-turn-on-show = Bu hesabın kendi sekmesinde hangi kartları göstereceğini seçin. Ana Sayfa kartlarını seçmek için Ana Sayfada göster'i açın.
 
-# src/ui/settings_window/general.rs
 msg-30-seconds = 30 saniye
 
 # src/ui/settings_window/general.rs
 msg-1-minute = 1 dakika
 
-# src/ui/settings_window/general.rs
 msg-2-minutes = 2 dakika
 
 # src/ui/settings_window/general.rs
@@ -1008,10 +991,8 @@ start-with-windows = Windows ile başlat
 # src/ui/settings_window/general.rs
 open-codex-minibar-in-the-tray-when-you-sign-in = Oturum açtığınızda Codex Minibar'ı sistem tepsisinde aç.
 
-# src/ui/settings_window/onboarding.rs
 refresh-interval = Yenileme aralığı
 
-# src/ui/settings_window/general.rs
 how-often-this-instance-s-quotas-are-read = Bu örneğin kotalarının ne sıklıkla okunacağı. Daha uzun aralıklar sağlayıcı hız limitlerini önler.
 
 # src/ui/settings_window/general.rs
@@ -1050,10 +1031,8 @@ msg-1-hour = 1 saat
 # src/ui/settings_window/general.rs
 msg-3-hours = 3 saat
 
-# src/ui/settings_window/general.rs
 msg-2-hours = 2 saat
 
-# src/ui/settings_window/general.rs
 msg-5-hours = 5 saat
 
 # src/ui/settings_window/general.rs
@@ -1213,7 +1192,7 @@ when-5-hour-remaining-hits = Kalan 5 saatlik kota %{ $v0 } olduğunda
 when-weekly-remaining-hits = Kalan haftalık kota %{ $v0 } olduğunda
 
 # src/ui/settings_window/onboarding.rs
-low-usage = Düşük kullanım
+low-usage = Kalan kota düşük
 
 # src/ui/settings_window/notifications.rs
 shows-a-notification-once-per-window-when-the-remaining-share-dro = Kalan pay eşiğe düştüğünde her dönem için bir kez bildirim gösterir.
@@ -1853,107 +1832,77 @@ none = Yok
 # src/ui/settings_window/providers/page.rs
 add-key = Anahtar ekle
 
-# src/ui/settings_window/providers.rs
 openrouter-account-credentials-are-configured = OpenRouter hesap kimlik bilgileri yapılandırıldı
 
 # src/ui/settings_window/providers.rs
 saved-api-key = Kayıtlı API anahtarı
 
-# src/ui/settings_window/providers.rs
 saved-credential = Kayıtlı kimlik bilgisi
 
-# src/ui/settings_window/providers.rs
 opencode-auth-json-or-local-database = OpenCode auth.json veya yerel veritabanı
 
 # src/ui/settings_window/providers.rs
 that-doesn-t-look-like-an-openrouter-key-keys-start-with-sk-or = Bu bir OpenRouter anahtarına benzemiyor. Anahtarlar sk-or- ile başlar.
 
-# src/ui/settings_window/providers.rs
 codex-cli-folder = Codex CLI klasörü
 
-# src/ui/settings_window/providers.rs
 claude-code-cli-folder = Claude Code CLI klasörü
 
-# src/ui/settings_window/providers.rs
 cursor-app-folder = Cursor uygulama klasörü
 grok-build-app-folder = Grok Build uygulama klasörü
 
-# src/ui/settings_window/providers.rs
 grok-cli-folder = Grok CLI klasörü
 
-# src/ui/settings_window/providers.rs
 command-code-cli-folder = Command Code CLI klasörü
 
-# src/ui/settings_window/providers.rs
 kiro-ide-folder = Kiro IDE klasörü
 
-# src/ui/settings_window/providers.rs
 kiro-crew-app-path = Kiro Crew uygulama yolu
 
-# src/ui/settings_window/providers.rs
 kiro-cli-folder = Kiro CLI klasörü
 
-# src/ui/settings_window/providers.rs
 reads-the-signed-in-codex-cli-or-desktop-app = Oturum açılmış Codex CLI veya masaüstü uygulamasını okur.
 
-# src/ui/settings_window/providers.rs
 reads-your-existing-claude-code-login = Mevcut Claude Code oturumunuzu okur.
 
-# src/ui/settings_window/providers.rs
 reads-the-signed-in-cursor-app-for-this-billing-cycle = Bu faturalama dönemi için oturum açılmış Cursor uygulamasını okur.
 grok-build-billing-description = Bu faturalama dönemi için oturum açılmış Grok Build uygulamasını okur.
 
-# src/ui/settings_window/providers.rs
 reads-zen-auth-and-local-opencode-history = Zen kimlik doğrulamasını ve yerel OpenCode geçmişini okur.
 
-# src/ui/settings_window/providers.rs
 reads-go-quota-windows-and-local-opencode-history = Go kota dönemlerini ve yerel OpenCode geçmişini okur.
 
-# src/ui/settings_window/providers.rs
 reads-api-key-usage-and-spend-limits-a-management-key-also-enable = API anahtarı kullanımını ve harcama limitlerini okur. Yönetim anahtarı ayrıca kullanım geçmişini ve kredi bakiyesini etkinleştirir.
 
-# src/ui/settings_window/providers.rs
 reads-subscription-quota-from-your-existing-official-agy-windows = Mevcut resmî agy Windows oturumunuzdan abonelik kotasını okur.
 
-# src/ui/settings_window/providers.rs
 reads-supergrok-subscription-credits-from-your-existing-official = Mevcut resmî Grok CLI oturumunuzdan SuperGrok abonelik kredilerini okur.
 
-# src/ui/settings_window/providers.rs
 reads-command-code-5h-weekly-and-monthly-credits-from-your-existin = Mevcut resmî CLI oturumunuzdan Command Code 5 saatlik, haftalık ve aylık kredilerini okur.
 
-# src/ui/settings_window/providers.rs
 fetches-kiro-s-live-monthly-credits-with-its-shared-sign-in-recog = Kiro'nun güncel aylık kredilerini paylaşılan oturumuyla alır; IDE, Crew ve CLI kurulumlarını tanır.
 
-# src/ui/settings_window/providers.rs
 codex-desktop-app = Codex masaüstü uygulaması
 
-# src/ui/settings_window/providers.rs
 codex-cli = Codex CLI
 
-# src/ui/settings_window/providers.rs
 claude-desktop-app = Claude masaüstü uygulaması
 
-# src/ui/settings_window/providers.rs
 claude-code-cli = Claude Code CLI
 
-# src/ui/settings_window/providers.rs
 cursor-app = Cursor uygulaması
 grok-build-app = Grok Build uygulaması
 
-# src/ui/settings_window/providers.rs
 antigravity-app = Antigravity uygulaması
 antigravity-profile-folder = Antigravity profil klasörü
 antigravity-default-profile = Varsayılan agy oturumunu kullanmak için boş bırakın veya oturum açılmış bir profilin GEMINI_HOME klasörünü seçin.
 antigravity-isolated-profile = Oturum açılmış bir T3 Code profili seçin veya GEMINI_HOME'u bu klasöre ayarlayıp SSH modunda agy acp --login çalıştırın.
 antigravity-renewal-failed = Antigravity profil oturumunun süresi doldu ve agy oturumu yenileyemedi; bu hesabı T3 Code'da açın veya bu profille agy acp çalıştırın
 
-# src/ui/settings_window/providers.rs
 grok-cli = Grok CLI
 
-# src/ui/settings_window/providers.rs
 command-code-cli = Command Code CLI
 
-# src/ui/settings_window/providers.rs
 kiro-ide = Kiro IDE
 
 # src/ui/settings_window/providers.rs
@@ -2133,181 +2082,118 @@ now-running-version = Şu an { $version } çalışıyor.
 # src/usage/overview.rs
 past-24h = Son 24 saat
 
-# application
 language = Dil
 
-# application
 applies-immediately-to-every-app-window-and-notification-auto-fol = Tüm uygulama pencerelerine ve bildirimlere hemen uygulanır. Otomatik seçeneği Windows görüntüleme dilini izler.
 
-# application
 auto-windows = Otomatik (Windows)
 
-# application
-english = English
-
-# application
-msg-russian = Русский
-
-# application
 codex-minibar-settings = Codex Minibar Ayarları
 
-# application
 welcome-to-codex-minibar = Codex Minibar'a Hoş Geldiniz
 
-# application
 exit = Çıkış
 
-# application
 update-available-67fd3a = Güncelleme Mevcut
 
-# application
 name-weekly = { $name } haftalık
 
-# application
 tokens-94e0b9 = { $v0 }: { $v1 } token
 
-# application
 requests-priced = { $v0 } istek · { $v1 } fiyatlandırıldı
 
-# application
 requests = { $v0 } istek
 
-# application
 credits-338f52 = KREDİLER
 
-# application
 cloud-session-credits = BULUT OTURUM KREDİLERİ
 
-# application
 name-login-expires-in-days-left = { $name } oturumunun süresi { $days_left } gün sonra doluyor
 
-# application
 name-error = { $name } hatası
 
-# application
 sessions = { $v0 } oturum
 
-# application
 api-estimate = API tahmini
 
-# application
 start-to-end = { $start } – { $end }
 
-# application
 to = { $v0 } – { $v1 }
 
-# application
 share-1-of-other = { $v0 } toplamının %{ $share } kadarı · { $other }
 
-# application
 excluded-other = Hariç · { $other }
 
-# application
 exclude-from-usage-stats = Kullanım istatistiklerinden çıkarmak için tıklayın
 
-# application
 include-in-usage-stats = Kullanım istatistiklerine dahil etmek için tıklayın
 
-# application
 cost-885dc4 = maliyet
 
-# application
 tokens-339143 = token
 
-# application
 sessions-0e5e29 = · { $v0 } oturum
 
-# application
 api-key = API anahtarı
 
-# application
 api-keys = API anahtarları
 
-# application
 name-deleted = { $name } silindi.
 
-# application
 openrouter-api-key-no-longer-exists = OpenRouter API anahtarı artık mevcut değil
 
-# application
 openrouter-account-no-longer-exists = OpenRouter hesabı artık mevcut değil
 
-# application
 credit = { $v0 } kredi
 
-# application
 agy-cli-folder = agy CLI klasörü
 
-# application
 folder-with-codex-exe-codex-cmd-or-codex-ps1-leave-empty-to-find = codex.exe, codex.cmd veya codex.ps1 içeren klasör. Otomatik bulmak için boş bırakın.
 
-# application
 folder-with-claude-exe-claude-cmd-or-claude-ps1-leave-empty-to-fi = claude.exe, claude.cmd veya claude.ps1 içeren klasör. Otomatik bulmak için boş bırakın.
 
-# application
 folder-with-cursor-exe-leave-empty-to-find-it-automatically-usage = Cursor.exe içeren klasör. Otomatik bulmak için boş bırakın. Kullanım verisi yine oturum açılan profilden gelir.
 
-# application
 folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = agy.exe, agy.cmd veya agy.ps1 içeren klasör. Otomatik bulmak için boş bırakın.
 
-# application
 folder-with-grok-exe-grok-cmd-or-grok-ps1-leave-empty-to-find-it = grok.exe, grok.cmd veya grok.ps1 içeren klasör. Otomatik bulmak için boş bırakın.
 
-# src/ui/settings_window/providers.rs
 folder-with-cmdc-cmd-or-cmdc-ps1-leave-empty-to-find-it-automati = cmdc.cmd veya cmdc.ps1 içeren klasör. Otomatik bulmak için boş bırakın.
 
-# application
 folder-containing-kiro-exe-or-the-executable-itself-leave-empty-t = Kiro.exe içeren klasör veya yürütülebilir dosyanın kendisi. Otomatik bulmak için boş bırakın.
 
-# application
 folder-containing-kirocrew-exe-or-the-executable-itself-leave-emp = KiroCrew.exe içeren klasör veya yürütülebilir dosyanın kendisi. Kullanıcıya özel ve tüm kullanıcılar için kurulumları otomatik algılamak için boş bırakın.
 
-# application
 folder-containing-kiro-cli-exe-or-the-executable-itself-leave-emp = kiro-cli.exe içeren klasör veya yürütülebilir dosyanın kendisi. Otomatik bulmak için boş bırakın.
 
-# application
 off-45080e = { $v0 } (kapalı)
 
-# application
 each-widget-is-one-icon-in-the-notification-area-indicators-show = Her araç bildirim alanında bir simgedir. Göstergeler sağlayıcı kotasını sayı, çubuk, halka veya sıfırlama saati olarak gösterir.
 
-# application
 a-reset-clock-follows-one-quota = Sıfırlama saati tek bir kotayı izler.
 
-# application
 ai-tool = Yapay zekâ aracı
 
-# application
 msg-7-days = 7 gün
 
-# application
 msg-30-days = 30 gün
 
-# application
 msg-90-days = 90 gün
 
-# application
 yellow = Sarı
 
-# application
 custom = Özel
 
-# application
 not-available-for-manual-credentials-switch-source-to-config-fold = Manuel kimlik bilgileri için kullanılamaz. Kaynak seçeneğini Yapılandırma klasörü olarak değiştirin.
 
-# application
 opencode-s-local-history-is-tracked-by-the-first-opencode-instanc = OpenCode yerel geçmişi ilk OpenCode örneği tarafından izlenir.
 
-# application
 this-provider-has-no-local-usage-history = Bu sağlayıcının yerel kullanım geçmişi yok.
 
-# application
 this-provider-has-no-session-window-to-start = Bu sağlayıcının başlatılacak oturum dönemi yok.
 
-# application
 this-provider-does-not-use-a-config-folder = Bu sağlayıcı yapılandırma klasörü kullanmıyor.
 
-# application
 could-not-save-provider-settings-error-restoring-its-previous-cre = Sağlayıcı ayarları kaydedilemedi ({ $error }); önceki kimlik bilgisini geri yükleme de başarısız oldu ({ $rollback_error }).
 
 # API key count in the provider header.
@@ -2876,7 +2762,6 @@ game-mode-off-body = Normal denetimlere ve bildirimlere dönüldü
 # src/ui/settings_window/command_palette.rs
 command-palette = Command Palette
 
-# src/ui/settings_window/command_palette.rs
 stream-deck = Stream Deck
 
 # src/ui/settings_window/command_palette.rs
@@ -2951,13 +2836,10 @@ before-when = { $when } öncesinde
 # src/ui/popup_window/ui/cards.rs
 time-ago = { $time } önce
 
-# src/ui/popup_window/ui/cards.rs
 new-codex-banked-reset-info = Yeni Codex birikmiş sıfırlama bilgisi
 
-# src/ui/popup_window/ui/cards.rs
 a-possible-codex-reset-is-expected-before-when-within-countdown = { $when } öncesinde olası bir Codex sıfırlaması bekleniyor ({ $countdown } içinde)
 
-# src/ui/popup_window/ui/cards.rs
 label-possible-reset-before-when-within-countdown = { $label }: { $when } öncesinde olası sıfırlama ({ $countdown } içinde)
 
 # src/ui/popup_window/ui/cards.rs
@@ -2985,7 +2867,6 @@ popup-placement-bottom-center = Alt orta
 popup-placement-bottom-right = Sağ alt
 linux-popup-placement-description = Pencerenin ekranda açılacağı yer.
 linux-popup-placement-wayland = Wayland'de pencerelerin nerede açılacağına masaüstü karar verir, bu nedenle bu ayar yalnızca X11 oturumlarında geçerlidir.
-popup-drag-header = Taşımak için sürükleyin
 popup-close = Paneli kapat
 
 show-popup-action-bar = Açılır panel eylem çubuğunu göster
@@ -3096,7 +2977,6 @@ linux-popup-shortcut-choose = Kısayol ayarla
 linux-popup-shortcut-dialog-hint = Kullanmak istediğiniz tuş birleşimine basın. Masaüstünüzün klavye ayarlarında özel kısayol olarak kaydedilir.
 linux-popup-shortcut-needs-modifier = Ctrl, Alt veya Super ekleyin ya da F13–F24 kullanın.
 linux-popup-shortcut-save-failed = Masaüstü kısayolu kabul etmedi. Yeniden deneyin veya komutu klavye ayarlarına ekleyin.
-# src/ui/settings_window/providers.rs
 linux-reads-subscription-quota-from-your-existing-official-agy-windows = Mevcut resmî agy oturumunuzdan abonelik kotasını okur.
 linux-folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = agy çalıştırılabilir dosyasını içeren klasör. Otomatik bulmak için boş bırakın.
 
@@ -3125,9 +3005,9 @@ freebuff-wallet = Cüzdan
 freebuff-cli-folder = Freebuff CLI klasörü
 freebuff-cli-folder-description = Freebuff başlatıcısının bulunduğu klasör. Otomatik bulmak için boş bırakın.
 freebuff-sign-in-found = Bu cihazda bir Freebuff oturumu bulundu.
-freebuff-sign-in-required = Freebuff?? a??p oturum a??n.
-freebuff-runtime-description = Freebuff hesab?n?z?n g?nl?k saatlerini ve c?zdan bakiyesini okur.
-freebuff-sign-in-rejected = Freebuff oturumunuzu reddetti. Freebuff?ta yeniden oturum a??n.
+freebuff-sign-in-required = Freebuff’ı açıp oturum açın.
+freebuff-runtime-description = Freebuff hesabınızın günlük saatlerini ve cüzdan bakiyesini okur.
+freebuff-sign-in-rejected = Freebuff oturumunuzu reddetti. Freebuff’ta yeniden oturum açın.
 freebuff-keychain-unavailable = Freebuff jetonu sistemin kimlik bilgisi deposundan okunamadı.
 freebuff-quota-unavailable = Freebuff bu hesap için kota bildirmedi.
 
@@ -3157,7 +3037,7 @@ quota-zoom-in = Yakınlaştır
 quota-zoom-out = Uzaklaştır
 quota-zoom-help = Fare tekerleğiyle yakınlaştırın veya uzaklaştırın. Kaydırmak için sürükleyin. Yakınlaştırmayı açıp kapatmak için çift tıklayın.
 quota-history-summary = Ortalama kullanım %{ $average } · { $total } dönemin { $hits } tanesinde sınıra ulaşıldı
-quota-history-summary-left = Ortalama kalan%{ $average } · { $total } dönemin { $hits } tanesinde sınıra ulaşıldı
+quota-history-summary-left = Ortalama kalan %{ $average } · { $total } dönemin { $hits } tanesinde sınıra ulaşıldı
 
 taskbar-hover = Widget
 taskbar-hover-description = Ana sayfada, sağlayıcı sekmesinde ve görev çubuğu widget’ının üzerine geldiğinizde gösterilecek kartları seçin.
@@ -3233,3 +3113,11 @@ using-github-cli-sign-in = GitHub CLI oturumu kullanılıyor
 kimi-code-cli-sign-in = Kimi Code CLI oturumu
 using-kimi-code-cli-sign-in = Kimi Code CLI oturumu kullanılıyor
 optional-only-needed-without-kimi-cli-or-env = İsteğe bağlı. Yalnızca Kimi Code CLI oturumu veya KIMI_CODE_API_KEY yoksa gereklidir.
+
+linux-game-mode-description = Limitleri ve kullanımı daha seyrek denetler, düşük öncelikle çalışır ve bildirimleri duraklatır. Otomatik mod, algılanan bir oyun çalıştığı sürece etkin kalır.
+linux-kiro-crew-folder-hint = Kiro Crew çalıştırılabilir dosyasını seçin. Linux’ta otomatik algılama kullanılamaz.
+linux-codex-folder-hint = codex dosyasını içeren klasör. Otomatik algılama için boş bırakın.
+linux-claude-folder-hint = claude dosyasını içeren klasör. Otomatik algılama için boş bırakın.
+linux-cursor-folder-hint = cursor dosyasını içeren klasör. Otomatik algılama için boş bırakın.
+linux-kiro-folder-hint = kiro dosyasını içeren klasör. Otomatik algılama için boş bırakın.
+linux-kiro-cli-folder-hint = kiro-cli dosyasını içeren klasör. Otomatik algılama için boş bırakın.

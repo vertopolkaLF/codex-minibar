@@ -3,7 +3,6 @@
 use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, Utc};
 use codex_minibar::{
     app::AppState,
     app::event::AppEvent,
@@ -11,7 +10,6 @@ use codex_minibar::{
     app::troubleshoot,
     platform::logger,
     platform::paths,
-    providers::scheduler::ActivationState,
     providers::start_enabled_workers,
     providers::status,
     quota::reset_feed,
@@ -63,7 +61,9 @@ fn run() -> Result<()> {
                 .lock()
                 .map_err(|_| anyhow!("provider store lock poisoned"))?;
             // Drop rows of removed instances; disabled instances keep their data.
-            if let Err(error) = store.prune_unknown_providers(&settings.provider_ids()) {
+            if settings.can_prune_providers()
+                && let Err(error) = store.prune_unknown_providers(&settings.provider_ids())
+            {
                 logger::info(format!("failed to prune unknown providers: {error:#}"));
             }
             store.hydrate_provider_limits(&settings.provider_ids(), settings.history_retention_days)
@@ -92,15 +92,6 @@ fn run() -> Result<()> {
         }
     });
     let activation_path = paths::activation_state()?;
-    let last_activation_at: Option<DateTime<Utc>> =
-        match ActivationState::load_or_default(&activation_path) {
-            Ok(state) => state.last_attempt_at,
-            Err(error) => {
-                logger::info(format!("failed to load activation state: {error:#}"));
-                None
-            }
-        };
-
     let (worker_events_tx, worker_events_rx) = mpsc::channel::<AppEvent>();
     let reset_feed_worker =
         reset_feed::start_worker(&settings, paths::reset_feed_cache()?, duplicates, {
@@ -142,7 +133,6 @@ fn run() -> Result<()> {
         provider_status_worker: Mutex::new(Some(provider_status_worker)),
         activation_path,
         startup_provider_errors,
-        last_activation_at,
         settings_rx: Mutex::new(Some(settings_rx)),
         usage_actions_tx,
         usage_actions_rx: Mutex::new(Some(usage_actions_rx)),
@@ -153,7 +143,10 @@ fn run() -> Result<()> {
         move || state.shutdown_worker()
     });
 
-    codex_minibar::app::start(Arc::clone(&state));
+    anyhow::ensure!(
+        codex_minibar::app::start(Arc::clone(&state)),
+        "Failed to start the popup host"
+    );
     codex_minibar::update::whats_new::start(&state.settings);
     #[cfg(windows)]
     if onboarding_needed {

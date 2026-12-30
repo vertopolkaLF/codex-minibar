@@ -166,8 +166,6 @@ usage = 用量：
 
 remove-key = 移除金鑰
 
-msg-1-banked-reset = 1 次已儲備重置
-
 count-banked-resets = { $count } 次重置
 
 available-to-use = 可用
@@ -422,7 +420,7 @@ until = 至
 
 scheduled-activations = 排程啟用
 
-start-a-5-hour-session-at-a-set-time = 在指排程間開始 5 小時工作階段。
+start-a-5-hour-session-at-a-set-time = 在指定時間開始 5 小時工作階段。
 
 time = 時間
 
@@ -614,8 +612,6 @@ start-editing = 開始編輯
 use-two-columns = 使用雙欄
 
 several-accounts-of-one-provider = 同一服務供應商的多個帳號
-follow-t3-code-accounts = 自動新增 T3 Code 帳戶
-follow-t3-code-accounts-description = 你在 T3 Code 中登入的每個 Antigravity 帳戶都會在這裡取得一個與 T3 Code 中同名的執行個體。
 
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = 獨立分頁為每個執行個體提供一個分頁。分組模式為每個服務供應商顯示一個分頁，可切換帳號或堆疊顯示所有帳號。
 
@@ -716,10 +712,8 @@ msg-1-hour = 1 小時
 
 msg-3-hours = 3 小時
 
-# src/ui/settings_window/general.rs
 msg-2-hours = 2 小時
 
-# src/ui/settings_window/general.rs
 msg-5-hours = 5 小時
 
 msg-6-hours = 6 小時
@@ -1276,7 +1270,6 @@ grok-build-app-folder = Grok Build 應用程式資料夾
 
 grok-cli-folder = Grok CLI 資料夾
 
-# src/ui/settings_window/providers.rs
 command-code-cli-folder = Command Code CLI 資料夾
 
 kiro-ide-folder = Kiro IDE 資料夾
@@ -1302,7 +1295,6 @@ reads-subscription-quota-from-your-existing-official-agy-windows = 透過現有�
 
 reads-supergrok-subscription-credits-from-your-existing-official = 透過現有的官方 Grok CLI 登入讀取 SuperGrok 訂閱點數。
 
-# src/ui/settings_window/providers.rs
 reads-command-code-5h-weekly-and-monthly-credits-from-your-existin = 透過現有的官方 CLI 登入讀取 Command Code 的 5 小時、每週和每月點數。
 
 fetches-kiro-s-live-monthly-credits-with-its-shared-sign-in-recog = 透過 Kiro 共用登入取得即時每月點數；可識別 IDE、Crew 和 CLI 安裝。
@@ -1326,7 +1318,6 @@ antigravity-renewal-failed = Antigravity 設定檔工作階段已過期，agy �
 
 grok-cli = Grok CLI
 
-# src/ui/settings_window/providers.rs
 command-code-cli = Command Code CLI
 
 kiro-ide = Kiro IDE
@@ -1455,10 +1446,6 @@ applies-immediately-to-every-app-window-and-notification-auto-fol = 立即套用
 
 auto-windows = 自動（Windows）
 
-english = English
-
-msg-russian = Русский
-
 codex-minibar-settings = Codex Minibar 設定
 
 welcome-to-codex-minibar = 歡迎使用 Codex Minibar
@@ -1479,7 +1466,7 @@ credits-338f52 = 點數
 
 cloud-session-credits = 雲端工作階段點數
 
-name-login-expires-in-days-left = { $name } 登入將在 { $days_left } 天后到期
+name-login-expires-in-days-left = { $name } 登入將在 { $days_left } 天後到期
 
 name-error = { $name } 錯誤
 
@@ -1493,13 +1480,10 @@ to = { $v0 } 至 { $v1 }
 
 share-1-of-other = 佔 { $v0 } 的 { $share }% · { $other }
 
-# application
 excluded-other = 已排除 · { $other }
 
-# application
 exclude-from-usage-stats = 點選以從用量統計中排除
 
-# application
 include-in-usage-stats = 點選以計入用量統計
 
 cost-885dc4 = 費用
@@ -1532,7 +1516,6 @@ folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = 包含 agy.e
 
 folder-with-grok-exe-grok-cmd-or-grok-ps1-leave-empty-to-find-it = 包含 grok.exe、grok.cmd 或 grok.ps1 的資料夾。留空以自動查詢。
 
-# src/ui/settings_window/providers.rs
 folder-with-cmdc-cmd-or-cmdc-ps1-leave-empty-to-find-it-automati = 包含 cmdc.cmd 或 cmdc.ps1 的資料夾。留空以自動查詢。
 
 folder-containing-kiro-exe-or-the-executable-itself-leave-empty-t = 包含 Kiro.exe 的資料夾或可執行檔案本身。留空以自動查詢。
@@ -1978,7 +1961,6 @@ game-mode-off-body = 已恢復正常檢查和通知
 # src/ui/settings_window/command_palette.rs
 command-palette = Command Palette
 
-# src/ui/settings_window/command_palette.rs
 stream-deck = Stream Deck
 
 # src/ui/settings_window/command_palette.rs
@@ -2053,13 +2035,10 @@ before-when = { $when } 之前
 # src/ui/popup_window/ui/cards.rs
 time-ago = { $time }前
 
-# src/ui/popup_window/ui/cards.rs
 new-codex-banked-reset-info = 新的 Codex 儲存重置資訊
 
-# src/ui/popup_window/ui/cards.rs
 a-possible-codex-reset-is-expected-before-when-within-countdown = Codex 可能在 { $when } 之前重置（{ $countdown } 內）
 
-# src/ui/popup_window/ui/cards.rs
 label-possible-reset-before-when-within-countdown = { $label }：可能在 { $when } 之前重置（{ $countdown } 內）
 
 # src/ui/popup_window/ui/cards.rs
@@ -2087,7 +2066,6 @@ popup-placement-bottom-center = 底部置中
 popup-placement-bottom-right = 右下
 linux-popup-placement-description = 彈出視窗在螢幕上開啟的位置。
 linux-popup-placement-wayland = 在 Wayland 上，視窗的開啟位置由桌面決定，因此此設定僅在 X11 工作階段中生效。
-popup-drag-header = 拖曳以移動
 popup-close = 關閉面板
 
 show-popup-action-bar = 顯示彈出面板操作列
@@ -2198,7 +2176,6 @@ linux-popup-shortcut-choose = 設定快捷鍵
 linux-popup-shortcut-dialog-hint = 按下要使用的組合鍵。它會作為自訂快捷鍵儲存到桌面的鍵盤設定中。
 linux-popup-shortcut-needs-modifier = 請包含 Ctrl、Alt 或 Super，或使用 F13–F24。
 linux-popup-shortcut-save-failed = 桌面未接受該快捷鍵。請重試，或在其鍵盤設定中新增命令。
-# src/ui/settings_window/providers.rs
 linux-reads-subscription-quota-from-your-existing-official-agy-windows = 透過現有的官方 agy 登入讀取訂閱額度。
 linux-folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = 包含 agy 可執行檔的資料夾。留空以自動查詢。
 
@@ -2322,7 +2299,7 @@ add-the-api-key-of-the-account-to-track-or-set-env = 新增要追蹤帳號的 AP
 found-a-copilot-sign-in-on-this-pc = 在此電腦上找到了 Copilot 登入。
 not-found-sign-in-to-copilot-in-your-editor-or-add-a-token-later = 未找到。請在編輯器中登入 Copilot，或稍後新增 GitHub 權杖。
 found-an-api-key = 找到了 API 金鑰。
-add-its-api-key-in-providers-after-setup = 設定完成後，請在「提供者」中新增其 API 金鑰。
+add-its-api-key-in-providers-after-setup = 設定完成後，請在「服務供應商」中新增其 API 金鑰。
 found-a-zed-sign-in-on-this-pc = 在此電腦上找到了 Zed 登入。
 not-found-sign-in-to-zed-before-enabling-it = 未找到。啟用前請先登入 Zed。
 daily-requests = 每日請求
@@ -2335,3 +2312,11 @@ using-github-cli-sign-in = 正在使用 GitHub CLI 登入
 kimi-code-cli-sign-in = Kimi Code CLI 登入
 using-kimi-code-cli-sign-in = 正在使用 Kimi Code CLI 登入
 optional-only-needed-without-kimi-cli-or-env = 選用。僅在沒有 Kimi Code CLI 登入或 KIMI_CODE_API_KEY 時需要。
+
+linux-game-mode-description = 降低額度和用量的檢查頻率，以低優先順序執行並暫停通知。「自動」模式會在偵測到遊戲執行時開啟，直到遊戲關閉。
+linux-kiro-crew-folder-hint = 請選擇 Kiro Crew 執行檔。Linux 不支援自動偵測。
+linux-codex-folder-hint = 包含 codex 的資料夾。留空即可自動偵測。
+linux-claude-folder-hint = 包含 claude 的資料夾。留空即可自動偵測。
+linux-cursor-folder-hint = 包含 cursor 的資料夾。留空即可自動偵測。
+linux-kiro-folder-hint = 包含 kiro 的資料夾。留空即可自動偵測。
+linux-kiro-cli-folder-hint = 包含 kiro-cli 的資料夾。留空即可自動偵測。

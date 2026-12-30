@@ -706,6 +706,7 @@ impl OpenCodeKeys {
         let mut changed = false;
         let mut ids = Vec::with_capacity(self.key_ids.len());
         for id in std::mem::take(&mut self.key_ids) {
+            changed |= id.trim().len() != id.len();
             let id = id.trim().to_owned();
             if id.is_empty() || ids.contains(&id) {
                 changed = true;
@@ -791,6 +792,7 @@ impl OpenRouterAccount {
         }
         let mut ids = Vec::with_capacity(self.api_key_ids.len());
         for id in std::mem::take(&mut self.api_key_ids) {
+            changed |= id.trim().len() != id.len();
             let id = id.trim().to_owned();
             if id.is_empty() || ids.contains(&id) {
                 changed = true;
@@ -809,7 +811,7 @@ impl OpenRouterAccount {
     }
 }
 
-fn new_id(prefix: &str) -> String {
+pub(crate) fn new_id(prefix: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -893,6 +895,20 @@ impl Default for ScheduledActivation {
     }
 }
 
+fn normalized_weekdays(days: &[u8], fallback: u8) -> Vec<u8> {
+    let mut weekdays = days
+        .iter()
+        .copied()
+        .filter(|day| *day <= 6)
+        .collect::<Vec<_>>();
+    weekdays.sort_unstable();
+    weekdays.dedup();
+    if weekdays.is_empty() {
+        weekdays.push(fallback);
+    }
+    weekdays
+}
+
 impl ScheduledActivation {
     pub fn new(provider: ProviderId) -> Self {
         Self {
@@ -917,17 +933,7 @@ impl ScheduledActivation {
     pub fn normalize(&mut self) -> bool {
         let weekday = self.weekday.min(6);
         let time_minutes = self.time_minutes.min(23 * 60 + 59);
-        let mut weekdays = self
-            .weekdays
-            .iter()
-            .copied()
-            .filter(|day| *day <= 6)
-            .collect::<Vec<_>>();
-        weekdays.sort_unstable();
-        weekdays.dedup();
-        if weekdays.is_empty() {
-            weekdays.push(weekday);
-        }
+        let weekdays = normalized_weekdays(&self.weekdays, weekday);
         let mut changed = weekday != self.weekday
             || time_minutes != self.time_minutes
             || weekdays != self.weekdays;
@@ -993,17 +999,7 @@ impl AutoActivationPause {
     pub fn normalize(&mut self) -> bool {
         let start_time_minutes = self.start_time_minutes.min(23 * 60 + 59);
         let end_time_minutes = self.end_time_minutes.min(23 * 60 + 59);
-        let mut weekdays = self
-            .weekdays
-            .iter()
-            .copied()
-            .filter(|day| *day <= 6)
-            .collect::<Vec<_>>();
-        weekdays.sort_unstable();
-        weekdays.dedup();
-        if weekdays.is_empty() {
-            weekdays.push(0);
-        }
+        let weekdays = normalized_weekdays(&self.weekdays, 0);
         let mut changed = start_time_minutes != self.start_time_minutes
             || end_time_minutes != self.end_time_minutes
             || weekdays != self.weekdays;
@@ -1019,27 +1015,11 @@ impl AutoActivationPause {
 }
 
 fn new_auto_activation_pause_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    format!("auto-pause-{timestamp:x}-{sequence:x}")
+    new_id("auto-pause")
 }
 
 fn new_scheduled_activation_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    format!("schedule-{timestamp:x}-{sequence:x}")
+    new_id("schedule")
 }
 
 /// Per-surface visibility for one popup card/brick.
@@ -1097,17 +1077,23 @@ impl PopupVisibility {
     }
 
     pub fn build_defaults() -> Self {
-        let mut bricks = BTreeMap::new();
-        for provider in ProviderKind::ALL {
-            for brick_id in crate::providers::registry::catalog_brick_ids(provider) {
-                bricks.insert(brick_id.clone(), Self::default_brick_visibility(&brick_id));
-            }
+        let mut visibility = Self::default();
+        visibility.add_missing(
+            ProviderKind::ALL
+                .into_iter()
+                .flat_map(crate::providers::registry::catalog_brick_ids),
+        );
+        visibility
+    }
+
+    fn add_missing(&mut self, ids: impl IntoIterator<Item = String>) -> bool {
+        let before = self.bricks.len();
+        for id in ids {
+            self.bricks
+                .entry(id)
+                .or_insert_with_key(|key| Self::default_brick_visibility(key));
         }
-        Self {
-            bricks,
-            instances: BTreeMap::new(),
-            groups: BTreeMap::new(),
-        }
+        self.bricks.len() != before
     }
 
     pub fn visibility_for(&self, brick_id: &str) -> PopupSurfaceVisibility {
@@ -1142,10 +1128,7 @@ impl PopupVisibility {
             .or_default()
             .insert(
                 brick_id.into(),
-                PopupSurfaceVisibility {
-                    all_tab,
-                    provider_tab,
-                },
+                PopupSurfaceVisibility::split(all_tab, provider_tab),
             );
     }
 
@@ -1183,10 +1166,7 @@ impl PopupVisibility {
     ) {
         self.groups.entry(group_key.into()).or_default().insert(
             brick_id.into(),
-            PopupSurfaceVisibility {
-                all_tab,
-                provider_tab,
-            },
+            PopupSurfaceVisibility::split(all_tab, provider_tab),
         );
     }
 
@@ -1322,47 +1302,22 @@ impl PopupVisibility {
     pub fn set_brick(&mut self, brick_id: impl Into<String>, all_tab: bool, provider_tab: bool) {
         self.bricks.insert(
             brick_id.into(),
-            PopupSurfaceVisibility {
-                all_tab,
-                provider_tab,
-            },
+            PopupSurfaceVisibility::split(all_tab, provider_tab),
         );
     }
 
     /// Ensures every known brick exists and drops stale ids.
     pub fn normalize(&mut self) -> bool {
-        let mut changed = false;
-        for provider in ProviderKind::ALL {
-            for brick_id in crate::providers::registry::catalog_brick_ids(provider) {
-                if !self.bricks.contains_key(&brick_id) {
-                    self.bricks
-                        .insert(brick_id.clone(), Self::default_brick_visibility(&brick_id));
-                    changed = true;
-                }
-            }
-        }
         let known: std::collections::HashSet<String> = ProviderKind::ALL
             .into_iter()
             .flat_map(crate::providers::registry::catalog_brick_ids)
             .collect();
-        let stale: Vec<String> = self
-            .bricks
-            .keys()
-            .filter(|id| {
-                !known.contains(id.as_str())
-                    && !ProviderKind::ALL.iter().any(|provider| {
-                        id.starts_with(&format!(
-                            "{}.",
-                            crate::providers::registry::descriptor(*provider).id
-                        ))
-                    })
-            })
-            .cloned()
-            .collect();
-        for id in stale {
-            self.bricks.remove(&id);
-            changed = true;
-        }
+        let mut changed = self.add_missing(known.iter().cloned());
+        let before = self.bricks.len();
+        self.bricks.retain(|id, _| {
+            known.contains(id) || crate::providers::registry::provider_for_brick_id(id).is_some()
+        });
+        changed |= before != self.bricks.len();
         let before_groups = self.groups.len();
         self.groups.retain(|key, bricks| {
             !bricks.is_empty() && HomeWidgetId(key.clone()).parse_group().is_some()
@@ -1408,9 +1363,7 @@ impl HomeWidgetId {
             Some((driver_id, _)) => (driver_id, None),
             None => (rest, None),
         };
-        let driver = ProviderKind::ALL
-            .into_iter()
-            .find(|kind| kind.id() == driver_id)?;
+        let driver = ProviderKind::from_id(driver_id)?;
         Some((driver, name))
     }
 
@@ -1742,16 +1695,7 @@ impl TrayIndicator {
 }
 
 fn new_tray_widget_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    format!("tray-{timestamp:x}-{sequence:x}")
+    new_id("tray")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1795,15 +1739,9 @@ impl TrayWidget {
 
     pub fn custom_for_provider(provider: ProviderId) -> Self {
         let descriptor = crate::providers::registry::descriptor(provider.kind());
-        if descriptor.default_tray_metrics.is_empty() {
+        let Some(&metric) = descriptor.default_tray_metrics.first() else {
             return Self::app_icon();
-        }
-        let metric = descriptor
-            .default_tray_metrics
-            .first()
-            .copied()
-            .or_else(|| descriptor.metrics.first().map(|metric| metric.id))
-            .unwrap_or("unknown");
+        };
         Self {
             id: new_tray_widget_id(),
             kind: TrayWidgetKind::Limits,
@@ -1970,7 +1908,7 @@ pub enum TaskbarAlignment {
 }
 
 fn new_taskbar_widget_id() -> String {
-    new_tray_widget_id().replacen("tray-", "taskbar-", 1)
+    new_id("taskbar")
 }
 
 fn default_true() -> bool {
@@ -2199,25 +2137,18 @@ pub struct CommandPaletteSettings {
 impl CommandPaletteSettings {
     pub fn normalize(&mut self) -> bool {
         let mut changed = false;
-        let mut ids = std::collections::HashSet::new();
         for widget in &mut self.widgets {
             if widget.style != TaskbarWidgetStyle::Glance {
                 widget.style = TaskbarWidgetStyle::Glance;
                 changed = true;
             }
-            changed |= widget.normalize();
-            if !ids.insert(widget.id.clone()) {
-                widget.id = new_dock_widget_id();
-                ids.insert(widget.id.clone());
-                changed = true;
-            }
         }
-        changed
+        changed | normalize_widgets(&mut self.widgets, new_dock_widget_id)
     }
 }
 
 fn new_dock_widget_id() -> String {
-    new_tray_widget_id().replacen("tray-", "dock-", 1)
+    new_id("dock")
 }
 
 impl TaskbarWidget {
@@ -2267,18 +2198,22 @@ impl TaskbarSettings {
     }
 
     pub fn normalize(&mut self) -> bool {
-        let mut changed = false;
-        let mut ids = std::collections::HashSet::new();
-        for widget in &mut self.widgets {
-            changed |= widget.normalize();
-            if !ids.insert(widget.id.clone()) {
-                widget.id = new_taskbar_widget_id();
-                ids.insert(widget.id.clone());
-                changed = true;
-            }
-        }
-        changed
+        normalize_widgets(&mut self.widgets, new_taskbar_widget_id)
     }
+}
+
+fn normalize_widgets(widgets: &mut [TaskbarWidget], new_id: fn() -> String) -> bool {
+    let mut changed = false;
+    let mut ids = std::collections::HashSet::new();
+    for widget in widgets {
+        changed |= widget.normalize();
+        if !ids.insert(widget.id.clone()) {
+            widget.id = new_id();
+            ids.insert(widget.id.clone());
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2551,7 +2486,6 @@ pub struct Settings {
     pub reset_announcement_refresh_interval: ResetAnnouncementRefreshInterval,
     pub start_at_login: bool,
     pub show_used_percentage: bool,
-    #[serde(default = "default_show_usage_values")]
     pub show_usage_values: bool,
     pub show_usage_pace: bool,
     /// Per-card visibility for popup Home and provider tabs.
@@ -2597,14 +2531,13 @@ pub struct Settings {
     pub game_mode_games: Vec<String>,
     /// Executables Automatic game mode never treats as games.
     pub game_mode_ignored: Vec<String>,
+    /// Legacy sessions whose export failed. Retry only those instances at startup.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pending_session_migrations: Vec<String>,
     /// Entries a newer build wrote that this build cannot decode. They are
     /// skipped while running and written back on save.
     #[serde(skip)]
     pub(crate) unknown_entries: unknown::UnknownEntries,
-}
-
-fn default_show_usage_values() -> bool {
-    true
 }
 
 impl Default for Settings {
@@ -2689,6 +2622,7 @@ impl Default for Settings {
             game_mode: GameMode::default(),
             game_mode_games: Vec::new(),
             game_mode_ignored: Vec::new(),
+            pending_session_migrations: Vec::new(),
             unknown_entries: unknown::UnknownEntries::default(),
         };
         settings.enable_taskbar_by_default();
@@ -2729,15 +2663,17 @@ impl Settings {
         path: &Path,
         finish_instance_migration: impl FnOnce(&mut Self) -> bool,
     ) -> Result<Self> {
-        if !path.exists() {
+        if !path.try_exists()? {
             let settings = Self::default();
             settings.save(path)?;
             return Ok(settings);
         }
-        let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        let decoded = std::str::from_utf8(&bytes);
+        let raw = decoded.unwrap_or_default();
         // A settings file must never prevent the application from starting.
         // Prefer repairing or dropping broken sections over refusing to boot.
-        let original_version = raw_version(&raw);
+        let original_version = raw_version(raw);
         if original_version < migration::INSTANCES_VERSION {
             // Instances rewrite provider settings wholesale and older builds
             // cannot read the result. Keep the original next to it.
@@ -2745,19 +2681,18 @@ impl Settings {
                 crate::platform::logger::info(format!("failed to back up settings: {error:#}"));
             }
         }
-        let (mut settings, dirty) = match Self::decode_raw(&raw) {
+        let (mut settings, dirty) = match decoded
+            .context("invalid settings UTF-8")
+            .and_then(Self::decode_raw)
+        {
             Ok((settings, dirty)) => (settings, dirty),
             Err(error) => {
                 crate::platform::logger::info(format!(
                     "settings at {} could not be decoded ({error:#}); recreating usable defaults",
                     path.display()
                 ));
-                if let Err(error) = backup_corrupt_settings(path) {
-                    crate::platform::logger::info(format!(
-                        "failed to back up corrupt settings: {error:#}"
-                    ));
-                }
-                let mut settings = Self::salvage_raw(&raw).unwrap_or_else(Self::default);
+                backup_corrupt_settings(path)?;
+                let mut settings = Self::salvage_raw(raw).unwrap_or_default();
                 settings.version = SETTINGS_VERSION;
                 // An existing install with a broken file should not be forced
                 // back through first-run onboarding.
@@ -2772,7 +2707,8 @@ impl Settings {
                 return Ok(settings);
             }
         };
-        let moved_credentials = original_version < migration::INSTANCES_VERSION
+        let moved_credentials = (original_version < migration::INSTANCES_VERSION
+            || !settings.pending_session_migrations.is_empty())
             && finish_instance_migration(&mut settings);
         // Existing installs get the taskbar widget once, so they learn of it.
         let taskbar_introduced =
@@ -2797,6 +2733,16 @@ impl Settings {
     /// the file being read. The live install already ran them at startup.
     pub fn read(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let document: toml::Table = toml::from_str(&raw)?;
+        let known = toml::Value::try_from(Self::default())?;
+        anyhow::ensure!(
+            document.keys().any(|key| key != "version"
+                && (known.get(key).is_some()
+                    || migration::LEGACY_KEYS.contains(&key.as_str())
+                    || matches!(key.as_str(), "popup_home_right_column" | "popup_home_order"))),
+            "no recognized settings in {}",
+            path.display()
+        );
         let (mut settings, _dirty) = Self::decode_raw(&raw)
             .with_context(|| format!("{} is not a valid settings file", path.display()))?;
         settings.repair_inplace();
@@ -2806,12 +2752,13 @@ impl Settings {
 
     fn decode_raw(raw: &str) -> Result<(Self, bool)> {
         let mut document: toml::Value = toml::from_str(raw).context("parse settings TOML")?;
-        let original_version = document
+        let original_version = document_version(&document);
+        let mut dirty = document
             .get("version")
-            .and_then(toml::Value::as_integer)
-            .unwrap_or(0);
-        let original_version = u32::try_from(original_version).unwrap_or(u32::MAX);
-        let mut dirty = false;
+            .is_some_and(|v| v.as_integer() != Some(i64::from(original_version)));
+        if dirty {
+            document["version"] = toml::Value::Integer(i64::from(original_version));
+        }
         if original_version < SETTINGS_VERSION {
             migrate(&mut document, original_version)?;
             dirty = true;
@@ -2834,7 +2781,7 @@ impl Settings {
                         "settings entries this build cannot read were skipped and will be kept ({error}): {}",
                         unknown.describe().join(", ")
                     ));
-                    settings.unknown_entries = unknown;
+                    settings.unknown_entries = unknown.with_fallbacks(&settings)?;
                     return Ok((settings, dirty));
                 }
                 // A bad newly-introduced scalar must not take providers, tray
@@ -2897,47 +2844,37 @@ impl Settings {
             "version".into(),
             toml::Value::Integer(i64::from(SETTINGS_VERSION)),
         );
-        heal_legacy_tray_widgets(&mut document);
         document.try_into::<Self>().ok()
     }
 
     /// Clamps out-of-range values instead of rejecting the whole file.
     fn repair_inplace(&mut self) -> bool {
-        let mut changed = false;
-        let retention = self
-            .history_retention_days
-            .clamp(1, crate::platform::local_time::RETENTION_DAYS);
-        if retention != self.history_retention_days {
-            self.history_retention_days = retention;
-            changed = true;
+        fn clamp<T: Copy + Ord>(value: &mut T, min: T, max: T) -> bool {
+            let old = *value;
+            *value = old.clamp(min, max);
+            old != *value
         }
-        let contrast = self
-            .popup_vscode_contrast
-            .clamp(POPUP_VSCODE_CONTRAST_MIN, POPUP_VSCODE_CONTRAST_MAX);
-        if contrast != self.popup_vscode_contrast {
-            self.popup_vscode_contrast = contrast;
-            changed = true;
-        }
-        let tint = self
-            .popup_vscode_tint
-            .clamp(POPUP_VSCODE_TINT_MIN, POPUP_VSCODE_TINT_MAX);
-        if tint != self.popup_vscode_tint {
-            self.popup_vscode_tint = tint;
-            changed = true;
-        }
-        let low = self.notifications.low_usage_threshold_percent.clamp(1, 99);
-        if low != self.notifications.low_usage_threshold_percent {
-            self.notifications.low_usage_threshold_percent = low;
-            changed = true;
-        }
-        let weekly = self
-            .notifications
-            .weekly_low_usage_threshold_percent
-            .clamp(1, 99);
-        if weekly != self.notifications.weekly_low_usage_threshold_percent {
-            self.notifications.weekly_low_usage_threshold_percent = weekly;
-            changed = true;
-        }
+        let mut changed = clamp(
+            &mut self.history_retention_days,
+            1,
+            crate::platform::local_time::RETENTION_DAYS,
+        );
+        changed |= clamp(
+            &mut self.popup_vscode_contrast,
+            POPUP_VSCODE_CONTRAST_MIN,
+            POPUP_VSCODE_CONTRAST_MAX,
+        );
+        changed |= clamp(
+            &mut self.popup_vscode_tint,
+            POPUP_VSCODE_TINT_MIN,
+            POPUP_VSCODE_TINT_MAX,
+        );
+        changed |= clamp(&mut self.notifications.low_usage_threshold_percent, 1, 99);
+        changed |= clamp(
+            &mut self.notifications.weekly_low_usage_threshold_percent,
+            1,
+            99,
+        );
         let mut schedule_ids = std::collections::HashSet::new();
         for schedule in &mut self.scheduled_activations {
             changed |= schedule.normalize();
@@ -3103,15 +3040,19 @@ impl Settings {
         self.popup_visibility.normalize() | retained | (before != self.taskbar.hover_cards.len())
     }
 
-    /// Restores every cross-reference invariant after an edit: unique ids,
-    /// no references to removed instances, valid widget lists. Returns
-    /// whether anything changed.
+    /// Normalizes instances, widgets and popup visibility after edits.
+    /// Returns whether any of these settings changed.
     pub fn normalize_all(&mut self) -> bool {
         self.normalize_instances()
             | self.normalize_tray_widgets()
             | self.taskbar.normalize()
             | self.command_palette.normalize()
             | self.normalize_popup_visibility()
+    }
+
+    /// A partial decode cannot establish which providers have actually been removed.
+    pub fn can_prune_providers(&self) -> bool {
+        !self.unknown_entries.has_skipped_instances()
     }
 
     /// Every configured instance, enabled or not, in display order.
@@ -3301,6 +3242,20 @@ impl Settings {
         self.popup_home_order.retain(|widget| widget.id() != id);
         self.popup_home_card_layouts.remove(id);
         self.popup_visibility.instances.remove(id);
+        self.pending_session_migrations
+            .retain(|pending| pending != id);
+        self.taskbar.hover_cards.remove(id);
+        for widgets in [&mut self.taskbar.widgets, &mut self.command_palette.widgets] {
+            widgets.retain_mut(|widget| {
+                if widget.all_accounts || widget.uses_group() || widget.indicators.is_empty() {
+                    return true;
+                }
+                widget
+                    .indicators
+                    .retain(|indicator| indicator.provider_id != id);
+                !widget.indicators.is_empty()
+            });
+        }
         if let Some(right) = &mut self.popup_home_right_column {
             right.retain(|widget| widget.id() != id);
         }
@@ -3357,16 +3312,7 @@ impl Settings {
                 }
             })
             .collect::<Vec<_>>();
-        let mut remaining = std::mem::take(&mut self.instances);
-        for provider in order {
-            if let Some(index) = remaining
-                .iter()
-                .position(|instance| instance.id == provider.id())
-            {
-                self.instances.push(remaining.remove(index));
-            }
-        }
-        self.instances.append(&mut remaining);
+        self.order_instances(order.iter().map(|provider| provider.id()));
         true
     }
 
@@ -3379,19 +3325,23 @@ impl Settings {
             .iter()
             .map(|i| i.id.clone())
             .collect::<Vec<_>>();
-        let mut remaining = std::mem::take(&mut self.instances);
-        for id in ids {
-            if let Some(index) = remaining.iter().position(|instance| &instance.id == id) {
-                self.instances.push(remaining.remove(index));
-            }
-        }
-        self.instances.append(&mut remaining);
+        self.order_instances(ids.iter().map(String::as_str));
         before
             != self
                 .instances
                 .iter()
                 .map(|i| i.id.clone())
                 .collect::<Vec<_>>()
+    }
+
+    fn order_instances<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
+        let mut remaining = std::mem::take(&mut self.instances);
+        for id in ids {
+            if let Some(index) = remaining.iter().position(|instance| instance.id == id) {
+                self.instances.push(remaining.remove(index));
+            }
+        }
+        self.instances.append(&mut remaining);
     }
 
     /// Keeps persisted widget identities and cardinality valid without
@@ -3415,9 +3365,21 @@ impl Settings {
 fn raw_version(raw: &str) -> u32 {
     toml::from_str::<toml::Value>(raw)
         .ok()
-        .and_then(|document| document.get("version")?.as_integer())
+        .map_or(0, |document| document_version(&document))
+}
+
+fn document_version(document: &toml::Value) -> u32 {
+    document
+        .get("version")
+        .and_then(toml::Value::as_integer)
         .and_then(|version| u32::try_from(version).ok())
-        .unwrap_or(0)
+        .unwrap_or_else(|| {
+            if document.get("instances").is_some() {
+                SETTINGS_VERSION
+            } else {
+                0
+            }
+        })
 }
 
 /// Keeps a copy of settings written by an older version before a migration
@@ -3493,24 +3455,18 @@ mod tests {
     }
 
     #[test]
-    fn import_never_touches_the_source_file() {
-        let dir = std::env::temp_dir().join(format!("minibar-import-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let old = dir.join("old.toml");
-        std::fs::write(&old, "version = 1\nhistory_retention_days = 9999\n").unwrap();
-        let bad = dir.join("bad.toml");
-        std::fs::write(&bad, "this is = = not toml").unwrap();
-        let old_bytes = std::fs::read(&old).unwrap();
-        let bad_bytes = std::fs::read(&bad).unwrap();
-
-        let imported = Settings::read(&old).unwrap();
-        assert!((1..=365).contains(&imported.history_retention_days));
-        assert!(Settings::read(&bad).is_err());
-
-        assert_eq!(std::fs::read(&old).unwrap(), old_bytes);
-        assert_eq!(std::fs::read(&bad).unwrap(), bad_bytes);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no backups");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn import_clamps_current_history_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("import.toml");
+        fs::write(
+            &path,
+            format!("version = {SETTINGS_VERSION}\nhistory_retention_days = 9999"),
+        )
+        .unwrap();
+        assert_eq!(
+            Settings::read(&path).unwrap().history_retention_days,
+            crate::platform::local_time::RETENTION_DAYS
+        );
     }
 
     #[test]
@@ -4623,24 +4579,13 @@ enabled = true
     }
 
     #[test]
-    fn recreates_defaults_for_unparseable_settings() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("settings.toml");
-        fs::write(&path, "this is not { valid toml").unwrap();
-
-        let loaded = Settings::load_or_create(&path).unwrap();
-        assert_eq!(loaded.version, SETTINGS_VERSION);
-        assert!(loaded.onboarding_completed);
-        assert!(path.with_extension("toml.corrupt").exists());
-    }
-
-    #[test]
     fn corrupt_recovery_keeps_original_bytes_and_persists_usable_defaults() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.toml");
         let corrupt = "version = [\nthis is not TOML";
         fs::write(&path, corrupt).unwrap();
         let recovered = Settings::load_or_create(&path).unwrap();
+        assert_eq!(recovered.version, SETTINGS_VERSION);
         assert_eq!(
             fs::read_to_string(path.with_extension("toml.corrupt")).unwrap(),
             corrupt

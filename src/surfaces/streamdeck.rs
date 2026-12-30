@@ -299,11 +299,11 @@ fn publish_endpoint(staged: tempfile::NamedTempFile, path: &std::path::Path) -> 
 /// tempfile::persist). Close our staging handle before Windows opens it again.
 #[cfg(windows)]
 fn publish_endpoint(staged: tempfile::NamedTempFile, path: &std::path::Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
+    use crate::platform::win32::wide;
     use windows_sys::Win32::{Foundation::ERROR_FILE_NOT_FOUND, Storage::FileSystem::ReplaceFileW};
     let staged = staged.into_temp_path();
-    let destination: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let source: Vec<u16> = staged.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination = wide(path);
+    let source = wide(staged.as_os_str());
     // SAFETY: paths are NUL-terminated and live for the call; optional pointers
     // are null. The staging guard removes the temporary file on failure.
     if unsafe {
@@ -382,10 +382,7 @@ fn serve_connection(
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let mut line = String::new();
-    let read_result = match stream.try_clone() {
-        Ok(reader) => BufReader::new(reader.take(MAX_REQUEST_BYTES)).read_line(&mut line),
-        Err(error) => Err(error),
-    };
+    let read_result = BufReader::new((&stream).take(MAX_REQUEST_BYTES)).read_line(&mut line);
     if read_result.is_ok() && !line.ends_with('\n') && line.len() as u64 >= MAX_REQUEST_BYTES {
         let _ = write_response(
             &mut stream,
@@ -1125,7 +1122,6 @@ mod tests {
         assert_eq!(work.primary.capacity, Some(100));
         assert_eq!(work.badge.as_deref(), Some("WO"));
 
-        // Standalone account was excluded from Shared.
         assert!(!snapshots.iter().any(|item| item.id == "group:codex"));
     }
 

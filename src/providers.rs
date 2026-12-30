@@ -105,11 +105,14 @@ pub fn start_provider_worker(
             {
                 continue;
             }
-            let event = AppEvent::Provider(ProviderEvent {
-                provider,
-                revision: worker_revision,
-                event,
-            });
+            let event = AppEvent::Worker(
+                ProviderEvent {
+                    provider,
+                    revision: worker_revision,
+                    event,
+                },
+                std::sync::Arc::clone(&retired),
+            );
             if events.send(event).is_err() {
                 break;
             }
@@ -202,17 +205,7 @@ pub(crate) fn auto_activation_pauses_for(
 /// the files they used before instances existed.
 fn provider_activation_path(provider: ProviderId, base_path: PathBuf) -> PathBuf {
     if !provider.is_primary() {
-        let id = provider
-            .id()
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() || ch == '-' {
-                    ch
-                } else {
-                    '_'
-                }
-            })
-            .collect::<String>();
+        let id = instances::sanitize_id(provider.id());
         return base_path.with_file_name(format!("activation-{id}.toml"));
     }
     base_path.with_file_name(

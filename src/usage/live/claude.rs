@@ -102,6 +102,7 @@ struct Event {
 
 #[derive(Deserialize)]
 struct Message {
+    content: Option<serde_json::Value>,
     model: Option<String>,
     stop_reason: Option<String>,
 }
@@ -125,7 +126,29 @@ impl Transcript {
         let Some(at) = event.timestamp else { return };
         match event.kind.as_str() {
             "user" => {
-                if line.contains("[Request interrupted by user") && event.tool_parent.is_none() {
+                if event.tool_parent.is_none()
+                    && event
+                        .message
+                        .as_ref()
+                        .and_then(|message| message.content.as_ref())
+                        .is_some_and(|content| {
+                            let text = match content {
+                                serde_json::Value::Array(blocks)
+                                    if blocks.len() == 1 && blocks[0]["type"] == "text" =>
+                                {
+                                    blocks[0]["text"].as_str()
+                                }
+                                _ => content.as_str(),
+                            };
+                            matches!(
+                                text,
+                                Some(
+                                    "[Request interrupted by user]"
+                                        | "[Request interrupted by user for tool use]"
+                                )
+                            )
+                        })
+                {
                     self.started = None;
                     return;
                 }
@@ -220,6 +243,16 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn quoting_an_interruption_is_a_user_request() {
+        let mut transcript = Transcript::default();
+        let now = Utc::now();
+        transcript.ingest(&json!({"type":"user","timestamp":now,"message":{"content":"What does [Request interrupted by user] mean?"}}).to_string());
+        assert_eq!(transcript.started, Some(now));
+        transcript.ingest(&json!({"type":"user","timestamp":now,"message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}).to_string());
+        assert_eq!(transcript.started, None);
+    }
 
     pub(super) fn source(home: &Path) -> Source {
         Source {

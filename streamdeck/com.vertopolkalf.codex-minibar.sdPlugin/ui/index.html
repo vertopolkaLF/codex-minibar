@@ -307,7 +307,12 @@
         checkbox.type = "checkbox";
         checkbox.checked = settings.cycleProviders.includes(choice.id);
         checkbox.addEventListener("change", () => {
-          settings.cycleProviders = [...cycleProviders.querySelectorAll("input:checked")].map(input => input.dataset.provider);
+          const checked = cycleProviders.querySelectorAll("input:checked");
+          if (!checked.length) {
+            checkbox.checked = true;
+            return;
+          }
+          settings.cycleProviders = [...checked].map(input => input.dataset.provider);
           settings.cycleIndex = 0;
           sendSettings();
         });
@@ -320,7 +325,6 @@
       fillOptions(providerSelect, providerChoices([settings.provider]));
       providerSelect.value = settings.provider;
       widget.value = settings.widget;
-      singleMetric.value = settings.singleMetricId;
       presentation.value = settings.presentation;
       resetDisplay.value = settings.resetDisplay;
       valueMode.value = settings.valueMode;
@@ -395,10 +399,8 @@
       websocket.addEventListener("message", event => {
         const message = JSON.parse(event.data);
         if (message.event === "sendToPropertyInspector" && message.payload?.type === "catalog") {
-          if (message.payload.ok) {
-            catalog = message.payload.providers;
-            render();
-          }
+          catalog = message.payload.ok ? message.payload.providers : null;
+          render();
           return;
         }
         if (message.event !== "didReceiveSettings" || !message.payload?.settings) return;

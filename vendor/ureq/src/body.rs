@@ -110,23 +110,19 @@ fn copy_chunked<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
     let mut chunk = Vec::with_capacity(CHUNK_MAX_SIZE);
     let mut written = 0;
     loop {
-        // We first read the payload
         chunk.resize(CHUNK_HEADER_MAX_SIZE, 0);
         let payload_size = reader
             .take(CHUNK_MAX_PAYLOAD_SIZE as u64)
             .read_to_end(&mut chunk)?;
 
-        // Then write the header
         let header_str = format!("{:x}\r\n", payload_size);
         let header = header_str.as_bytes();
         assert!(header.len() <= CHUNK_HEADER_MAX_SIZE);
         let start_index = CHUNK_HEADER_MAX_SIZE - header.len();
         (&mut chunk[start_index..]).write_all(header).unwrap();
 
-        // And add the footer
         chunk.extend_from_slice(b"\r\n");
 
-        // Finally Write the chunk
         writer.write_all(&chunk[start_index..])?;
         written += payload_size as u64;
 

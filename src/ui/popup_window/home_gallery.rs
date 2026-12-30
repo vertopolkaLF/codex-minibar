@@ -145,15 +145,13 @@ fn brick_surface_visible_on_home(
 
 /// Whether `brick_id` of `provider` is currently enabled for display on Home.
 pub(crate) fn is_brick_on_home(ui: &UiState, provider: ProviderId, brick_id: &str) -> bool {
-    if model::home_widget_provider_for_settings(&ui.settings, &HomeWidgetId::provider(provider))
-        .is_none()
-    {
+    if model::home_widget_provider(&ui.settings, &HomeWidgetId::provider(provider)).is_none() {
         return false;
     }
     if brick_id == usage_brick_id(provider.kind()) && !ui.usage_stats_provider_enabled(provider) {
         return false;
     }
-    let show_tabs = model::show_provider_tabs_for_settings(&ui.settings);
+    let show_tabs = model::show_provider_tabs(&ui.settings);
     brick_surface_visible_on_home(&ui.settings, provider, brick_id, show_tabs)
 }
 
@@ -253,7 +251,7 @@ pub(crate) fn is_group_brick_on_home(
     brick_id: &str,
 ) -> bool {
     let widget = HomeWidgetId::group(driver, group_name);
-    if model::home_widget_group_anchor(ui, &widget).is_none() {
+    if model::home_widget_group_anchor(&ui.settings, &widget).is_none() {
         return false;
     }
     if brick_id == usage_brick_id(driver)
@@ -275,7 +273,9 @@ pub(crate) fn is_group_brick_on_home(
 /// Whether a gallery item is currently shown on Home.
 pub(crate) fn is_catalog_item_on_home(ui: &UiState, item: &HomeCatalogItem) -> bool {
     match item {
-        HomeCatalogItem::TotalSpend => model::show_total_spend(ui) && model::show_provider_tabs(ui),
+        HomeCatalogItem::TotalSpend => {
+            model::show_total_spend(ui) && model::show_provider_tabs(&ui.settings)
+        }
         HomeCatalogItem::GroupBrick {
             driver,
             group_name,
@@ -285,7 +285,7 @@ pub(crate) fn is_catalog_item_on_home(ui: &UiState, item: &HomeCatalogItem) -> b
     }
 }
 
-fn provider_row_subtitle(provider: ProviderId, limits: &RateLimits, title: &str) -> Option<String> {
+fn provider_row_subtitle(limits: &RateLimits, title: &str) -> Option<String> {
     let plan = limits
         .plan_type
         .as_deref()
@@ -303,13 +303,12 @@ fn provider_row_subtitle(provider: ProviderId, limits: &RateLimits, title: &str)
         (None, Some(account)) => Some(account.to_owned()),
         (None, None) => None,
     }
-    .filter(|_| !provider.id().is_empty())
 }
 
 /// Builds the full Home widget gallery rows in display order.
 pub(crate) fn build_home_catalog(ui: &UiState, limits: &ProviderLimits) -> Vec<HomeCatalogRow> {
     let mut rows = Vec::new();
-    if model::show_provider_tabs(ui) && model::spend_providers(ui).len() > 1 {
+    if model::show_provider_tabs(&ui.settings) && model::spend_providers(ui).len() > 1 {
         let item = HomeCatalogItem::TotalSpend;
         let added = is_catalog_item_on_home(ui, &item);
         rows.push(HomeCatalogRow {
@@ -375,7 +374,7 @@ pub(crate) fn build_home_catalog(ui: &UiState, limits: &ProviderLimits) -> Vec<H
                 .into_iter()
                 .collect();
         let title = provider.qualified_name();
-        let subtitle = provider_row_subtitle(provider, snapshot, &title);
+        let subtitle = provider_row_subtitle(snapshot, &title);
         let allow_usage =
             Capabilities::of(instance).usage_stats && instance.has_usage_stats_credential();
         let usage_id = usage_brick_id(provider.kind());
@@ -405,7 +404,7 @@ pub(crate) fn build_home_catalog(ui: &UiState, limits: &ProviderLimits) -> Vec<H
 fn show_total_spend_for_settings(settings: &Settings) -> bool {
     if !settings.usage_stats_enabled
         || !settings.show_total_spend_on_all_tab
-        || !model::show_provider_tabs_for_settings(settings)
+        || !model::show_provider_tabs(settings)
     {
         return false;
     }
@@ -435,9 +434,9 @@ pub(crate) fn place_home_widget(
     let show_spend = show_total_spend_for_settings(settings);
     let current_right = target_column
         .filter(|column| *column <= 1)
-        .map(|_| model::home_widget_right_column_for_settings(settings, show_spend));
+        .map(|_| model::home_widget_right_column(settings, show_spend));
 
-    let mut order = model::home_widget_order_for_settings(settings);
+    let mut order = model::home_widget_order(settings);
     if let Some(over) = target_widget {
         if over != widget {
             if let Some(from) = order.iter().position(|item| item == widget) {
@@ -503,8 +502,7 @@ pub(crate) fn add_catalog_item_to_home(
                 .collect::<Vec<_>>();
             let known_bricks =
                 all_known_group_brick_ids(settings, *driver, &member_refs, limits, widget.id());
-            let was_visible_on_home =
-                model::home_widget_group_anchor_for_settings(settings, &widget).is_some();
+            let was_visible_on_home = model::home_widget_group_anchor(settings, &widget).is_some();
 
             // When re-introducing a hidden group via a single brick, isolate
             // Home visibility to that brick instead of dumping every default brick.
@@ -556,9 +554,8 @@ pub(crate) fn add_catalog_item_to_home(
                 return;
             };
             let provider_limits = limits.map(|all| all.get(*provider));
-            let show_tabs = model::show_provider_tabs_for_settings(settings);
-            let was_visible_on_home =
-                model::home_widget_provider_for_settings(settings, &widget).is_some();
+            let show_tabs = model::show_provider_tabs(settings);
+            let was_visible_on_home = model::home_widget_provider(settings, &widget).is_some();
             let history_id = history_brick_id(provider.kind());
 
             // When re-introducing a hidden provider via a single brick, isolate
@@ -623,7 +620,7 @@ pub(crate) fn remove_brick_from_home(
     provider: ProviderId,
     brick_id: &str,
 ) {
-    let show_tabs = model::show_provider_tabs_for_settings(settings);
+    let show_tabs = model::show_provider_tabs(settings);
     let history_id = history_brick_id(provider.kind());
     let prev = settings
         .popup_visibility
@@ -673,15 +670,19 @@ pub(crate) fn remove_brick_from_home(
     });
 
     if !any_brick_visible || (limits.is_some() && !has_rendered_body) {
-        let in_group = settings
-            .instance(provider)
-            .is_some_and(|instance| model::in_multi_account_group(&settings.instances, instance));
-        if let Some(instance) = settings.instance_mut(provider) {
-            if in_group {
-                instance.show_individually_on_home = false;
-            } else {
-                instance.show_on_home = false;
-            }
+        hide_home_provider(settings, provider);
+    }
+}
+
+fn hide_home_provider(settings: &mut Settings, provider: ProviderId) {
+    let in_group = settings
+        .instance(provider)
+        .is_some_and(|instance| model::in_multi_account_group(&settings.instances, instance));
+    if let Some(instance) = settings.instance_mut(provider) {
+        if in_group {
+            instance.show_individually_on_home = false;
+        } else {
+            instance.show_on_home = false;
         }
     }
 }
@@ -820,16 +821,7 @@ pub(crate) fn remove_section_from_home(settings: &mut Settings, widget: &HomeWid
         return;
     }
     if let Some(provider) = settings.resolve_provider(widget.id()) {
-        let in_group = settings
-            .instance(provider)
-            .is_some_and(|instance| model::in_multi_account_group(&settings.instances, instance));
-        if let Some(instance) = settings.instance_mut(provider) {
-            if in_group {
-                instance.show_individually_on_home = false;
-            } else {
-                instance.show_on_home = false;
-            }
-        }
+        hide_home_provider(settings, provider);
     }
 }
 
@@ -846,9 +838,7 @@ mod tests {
         settings
     }
 
-    fn ui_from(settings: &Settings) -> UiState {
-        UiState::new(settings.clone())
-    }
+    use super::super::tests::ui_from;
 
     #[test]
     fn zero_enabled_providers_yields_empty_catalog() {
@@ -1095,27 +1085,14 @@ mod tests {
         let group_widget = HomeWidgetId::group(ProviderKind::Antigravity, None);
         let ui = ui_from(&settings);
         let rows = build_home_catalog(&ui, &ProviderLimits::default());
-        let group_row = rows
-            .iter()
-            .find(|row| {
-                matches!(
-                    row.kind,
-                    HomeCatalogRowKind::Group {
-                        driver: ProviderKind::Antigravity,
-                        group_name: None,
-                        ..
-                    }
-                )
-            })
-            .unwrap();
-        let group_brick_ids: Vec<&str> = group_row
-            .entries
-            .iter()
-            .filter_map(|entry| match &entry.item {
-                HomeCatalogItem::GroupBrick { brick_id, .. } => Some(brick_id.as_str()),
-                _ => None,
-            })
-            .collect();
+        fn group_ids(rows: &[HomeCatalogRow], kind: ProviderKind) -> Vec<&str> {
+            rows.iter().find(|row| matches!(row.kind, HomeCatalogRowKind::Group { driver, group_name: None, .. } if driver == kind)).unwrap()
+                .entries.iter().filter_map(|entry| match &entry.item {
+                    HomeCatalogItem::GroupBrick { brick_id, .. } => Some(brick_id.as_str()),
+                    _ => None,
+                }).collect()
+        }
+        let group_brick_ids = group_ids(&rows, ProviderKind::Antigravity);
         assert_eq!(
             group_brick_ids,
             vec![
@@ -1132,26 +1109,10 @@ mod tests {
         let mut codex_settings = bare_settings(&[ProviderKind::Codex]);
         codex_settings.add_instance(ProviderInstance::new(ProviderKind::Codex, "Work"));
         let codex_rows = build_home_catalog(&ui_from(&codex_settings), &ProviderLimits::default());
-        let codex_group = codex_rows
-            .iter()
-            .find(|row| {
-                matches!(
-                    row.kind,
-                    HomeCatalogRowKind::Group {
-                        driver: ProviderKind::Codex,
-                        ..
-                    }
-                )
-            })
-            .unwrap();
-        let codex_ids: Vec<&str> = codex_group
-            .entries
-            .iter()
-            .filter_map(|entry| match &entry.item {
-                HomeCatalogItem::GroupBrick { brick_id, .. } => Some(brick_id.as_str()),
-                _ => None,
-            })
-            .collect();
+        let codex_ids = group_ids(&codex_rows, ProviderKind::Codex);
+        let visible = |ui: &UiState, brick: &str| {
+            is_group_brick_on_home(ui, ProviderKind::Antigravity, None, brick)
+        };
         assert!(
             !codex_ids.contains(
                 &crate::providers::registry::resets_brick_id(ProviderKind::Codex).as_str()
@@ -1164,46 +1125,15 @@ mod tests {
         );
 
         // Removing Claude + GPT keeps Gemini in the shared group and never touches instance visibility.
-        remove_group_brick_from_home(
-            &mut settings,
-            None,
-            ProviderKind::Antigravity,
-            None,
-            "antigravity.thirdParty",
-        );
-        remove_group_brick_from_home(
-            &mut settings,
-            None,
-            ProviderKind::Antigravity,
-            None,
-            "antigravity.thirdPartyWeekly",
-        );
+        for id in ["antigravity.thirdParty", "antigravity.thirdPartyWeekly"] {
+            remove_group_brick_from_home(&mut settings, None, ProviderKind::Antigravity, None, id);
+        }
         assert!(settings.shows_group_on_home(ProviderKind::Antigravity, None));
         let ui = ui_from(&settings);
-        assert!(is_group_brick_on_home(
-            &ui,
-            ProviderKind::Antigravity,
-            None,
-            "antigravity.gemini",
-        ));
-        assert!(is_group_brick_on_home(
-            &ui,
-            ProviderKind::Antigravity,
-            None,
-            "antigravity.geminiWeekly",
-        ));
-        assert!(!is_group_brick_on_home(
-            &ui,
-            ProviderKind::Antigravity,
-            None,
-            "antigravity.thirdParty",
-        ));
-        assert!(!is_group_brick_on_home(
-            &ui,
-            ProviderKind::Antigravity,
-            None,
-            "antigravity.thirdPartyWeekly",
-        ));
+        assert!(visible(&ui, "antigravity.gemini"));
+        assert!(visible(&ui, "antigravity.geminiWeekly"));
+        assert!(!visible(&ui, "antigravity.thirdParty"));
+        assert!(!visible(&ui, "antigravity.thirdPartyWeekly"));
         assert!(settings.popup_visibility.is_visible_for_instance(
             maria.id(),
             "antigravity.thirdParty",
@@ -1225,36 +1155,15 @@ mod tests {
         let stacy = ProviderInstance::new(ProviderKind::Antigravity, "Stacy");
         settings.add_instance(stacy);
         let ui = ui_from(&settings);
-        assert!(!is_group_brick_on_home(
-            &ui,
-            ProviderKind::Antigravity,
-            None,
-            "antigravity.thirdParty",
-        ));
-        assert!(is_group_brick_on_home(
-            &ui,
-            ProviderKind::Antigravity,
-            None,
-            "antigravity.gemini",
-        ));
+        assert!(!visible(&ui, "antigravity.thirdParty"));
+        assert!(visible(&ui, "antigravity.gemini"));
 
         // Removing the remaining bricks turns off group_show_on_home and hides the section.
-        remove_group_brick_from_home(
-            &mut settings,
-            None,
-            ProviderKind::Antigravity,
-            None,
-            "antigravity.gemini",
-        );
-        remove_group_brick_from_home(
-            &mut settings,
-            None,
-            ProviderKind::Antigravity,
-            None,
-            "antigravity.geminiWeekly",
-        );
+        for id in ["antigravity.gemini", "antigravity.geminiWeekly"] {
+            remove_group_brick_from_home(&mut settings, None, ProviderKind::Antigravity, None, id);
+        }
         assert!(!settings.shows_group_on_home(ProviderKind::Antigravity, None));
-        assert!(model::home_widget_group_anchor_for_settings(&settings, &group_widget).is_none());
+        assert!(model::home_widget_group_anchor(&settings, &group_widget).is_none());
 
         // Re-adding a single brick isolates the group to that brick and honors placement.
         let target_emilio = HomeWidgetId::provider(emilio_id);
@@ -1288,24 +1197,9 @@ mod tests {
                 .is_some_and(|right| right.contains(&group_widget))
         );
         let ui = ui_from(&settings);
-        assert!(is_group_brick_on_home(
-            &ui,
-            ProviderKind::Antigravity,
-            None,
-            "antigravity.gemini",
-        ));
-        assert!(!is_group_brick_on_home(
-            &ui,
-            ProviderKind::Antigravity,
-            None,
-            "antigravity.geminiWeekly",
-        ));
-        assert!(!is_group_brick_on_home(
-            &ui,
-            ProviderKind::Antigravity,
-            None,
-            "antigravity.thirdParty",
-        ));
+        assert!(visible(&ui, "antigravity.gemini"));
+        assert!(!visible(&ui, "antigravity.geminiWeekly"));
+        assert!(!visible(&ui, "antigravity.thirdParty"));
 
         // Adding a second group brick keeps the first brick and the widget's slot/column.
         add_catalog_item_to_home(
@@ -1322,18 +1216,8 @@ mod tests {
         assert_eq!(settings.popup_home_order, order_after_first);
         assert_eq!(settings.popup_home_right_column, right_after_first);
         let ui = ui_from(&settings);
-        assert!(is_group_brick_on_home(
-            &ui,
-            ProviderKind::Antigravity,
-            None,
-            "antigravity.gemini",
-        ));
-        assert!(is_group_brick_on_home(
-            &ui,
-            ProviderKind::Antigravity,
-            None,
-            "antigravity.geminiWeekly",
-        ));
+        assert!(visible(&ui, "antigravity.gemini"));
+        assert!(visible(&ui, "antigravity.geminiWeekly"));
 
         // remove_section_from_home preserves per-brick group choices.
         remove_section_from_home(&mut settings, &group_widget);

@@ -62,6 +62,7 @@ export const DEFAULT_SETTINGS: ActionSettings = {
 
 function normalizePresentation(value: unknown): Presentation {
   switch (value) {
+    case "numbers":
     case "bars":
     case "rings":
     case "solid":
@@ -72,7 +73,7 @@ function normalizePresentation(value: unknown): Presentation {
     case "reset_countdown":
       return value;
     default:
-      return "numbers";
+      return DEFAULT_SETTINGS.presentation;
   }
 }
 
@@ -450,7 +451,7 @@ export function normalizeSettings(input: StoredSettings | undefined): ActionSett
     provider,
     widget,
     singleMetricId: settings?.singleMetricId ?? legacyMetricIds[0] ?? DEFAULT_SETTINGS.singleMetricId,
-    presentation: normalizePresentation(settings?.presentation),
+    presentation: normalizePresentation(settings?.presentation ?? DEFAULT_SETTINGS.presentation),
     resetDisplay,
     showPercentSymbol: settings?.showPercentSymbol !== false,
     showPace: settings?.showPace !== false,
@@ -575,14 +576,30 @@ function defaultMetricIds(provider: ProviderSnapshot): string[] {
 }
 
 export function watchedMetrics(provider: ProviderSnapshot, settings: ActionSettings): MetricSnapshot[] {
+  const limit = settings.widget === "single_limit" ? 1 : 2;
   const configuredIds = settings.widget === "single_limit"
     ? [settings.singleMetricId || settings.metricIds[0] || defaultMetricIds(provider)[0]]
     : (settings.metricIds.length ? settings.metricIds : defaultMetricIds(provider)).slice(0, 2);
-  return configuredIds
+  const matched = configuredIds
     .filter((id): id is string => Boolean(id))
     .map(id => provider.metrics.find(metric => metric.id === id))
-    .filter((metric): metric is MetricSnapshot => metric !== undefined)
-    .slice(0, 3);
+    .filter((metric): metric is MetricSnapshot => metric !== undefined);
+  if (matched.length || settings.clickAction !== "cycle_provider" || provider.id === settings.provider) {
+    return matched;
+  }
+  const bySuffix = configuredIds
+    .filter((id): id is string => Boolean(id))
+    .map(id => {
+      const dot = id.indexOf(".");
+      if (dot < 0) return undefined;
+      const suffix = id.slice(dot + 1);
+      return provider.metrics.find(metric => metric.id === `${provider.kind}.${suffix}`);
+    })
+    .filter((metric): metric is MetricSnapshot => metric !== undefined);
+  if (bySuffix.length) {
+    return bySuffix.slice(0, limit);
+  }
+  return provider.metrics.filter(metric => hasWindowData(metric.window)).slice(0, limit);
 }
 
 function displayedValue(row: MetricRow, settings: ActionSettings): number | null {
@@ -633,9 +650,17 @@ function fittedFontSize(text: string, base: number): number {
   return base;
 }
 
+function remainingResetMs(reset: string | null): number | null {
+  if (!reset) return null;
+  const parsed = Date.parse(reset);
+  if (Number.isNaN(parsed)) return null;
+  return parsed - Date.now();
+}
+
 function countdownParts(reset: string | null): { days: string; hours: string; minutes: string } | null {
-  const totalMinutes = remainingResetMinutes(reset);
-  if (totalMinutes === null || totalMinutes <= 0) return null;
+  const remainingMs = remainingResetMs(reset);
+  if (remainingMs === null || remainingMs <= 0) return null;
+  const totalMinutes = Math.ceil(remainingMs / 60_000);
   return {
     days: String(Math.floor(totalMinutes / 1_440)),
     hours: String(Math.floor((totalMinutes % 1_440) / 60)).padStart(2, "0"),
@@ -650,21 +675,10 @@ function formatCountdownClock(reset: string | null): string | null {
   return `${parts.days}:${parts.hours}:${parts.minutes}`;
 }
 
-function formatCountdown(reset: string | null): string | null {
-  return formatCountdownClock(reset);
-}
-
-function remainingResetMinutes(reset: string | null): number | null {
-  if (!reset) return null;
-  const parsed = Date.parse(reset);
-  if (Number.isNaN(parsed)) return null;
-  return Math.floor((parsed - Date.now()) / 60_000);
-}
-
 function hasActiveReset(window: WindowSnapshot): boolean {
   if (window.duration_minutes === 0) return false;
-  const remaining = remainingResetMinutes(window.resets_at);
-  return remaining !== null && remaining > 0;
+  const remainingMs = remainingResetMs(window.resets_at);
+  return remainingMs !== null && remainingMs > 0;
 }
 
 function resetCopy(window: WindowSnapshot, display: ResetDisplay): { label: string; value: string } | null {
@@ -686,11 +700,10 @@ function formatResetTime(reset: string | null): string {
   });
 }
 
-function nearestReset(rows: MetricRow[]): string | null {
-  return rows
-    .map(row => row.window.resets_at)
-    .filter((reset): reset is string => reset !== null)
-    .sort((left, right) => Date.parse(left) - Date.parse(right))[0] ?? null;
+function nearestReset(rows: MetricRow[], display: ResetDisplay): string | null {
+  const next = rows.map(row => row.window).filter(hasActiveReset)
+    .sort((a, b) => Date.parse(a.resets_at!) - Date.parse(b.resets_at!))[0];
+  return next ? resetCopy(next, display)?.value ?? null : null;
 }
 
 function svg(body: string): string {
@@ -719,10 +732,6 @@ function minibarLogoSvg(): string {
   return cachedMinibarLogo;
 }
 
-function renderOffline(_settings: ActionSettings): string {
-  return minibarLogoSvg();
-}
-
 function renderNoData(settings: ActionSettings): string {
   return svg(`<text x="72" y="88" text-anchor="middle" font-family="${fontFamily(settings)}" font-size="62" font-weight="700" fill="#8490a3">?</text>`);
 }
@@ -737,7 +746,7 @@ function renderNumbers(rows: MetricRow[], settings: ActionSettings): string {
     const rowFontSize = text.length >= 4 ? fillFittedSize(text, fontSize) : fontSize;
     return `<text x="72" y="${positions[index]}" text-anchor="middle" font-family="${font}" font-size="${rowFontSize}" font-weight="700" fill="${statusColor(row.window.remaining_percent)}">${text}</text>`;
   }).join("");
-  const reset = settings.showCountdown ? formatCountdown(nearestReset(rows)) : null;
+  const reset = nearestReset(rows, settings.resetDisplay);
   const footer = reset ? `<text x="72" y="140" text-anchor="middle" font-family="${font}" font-size="12" fill="#8490a3">${escapeXml(reset)}</text>` : "";
   return svg(`${numbers}${footer}`);
 }
@@ -754,7 +763,7 @@ function renderBars(rows: MetricRow[], settings: ActionSettings): string {
     const pace = rowPaceMarkup(row, settings, percent => horizontalFillPace(12, y, 120, barHeight, percent, "full"));
     return `<rect x="12" y="${y}" width="120" height="${barHeight}" rx="${barHeight / 2}" fill="#35404e"/><rect x="12" y="${y}" width="${1.2 * value}" height="${barHeight}" rx="${barHeight / 2}" fill="${color}"/>${pace}`;
   }).join("");
-  const reset = settings.showCountdown ? formatCountdown(nearestReset(rows)) : null;
+  const reset = nearestReset(rows, settings.resetDisplay);
   const footer = reset ? `<text x="72" y="137" text-anchor="middle" font-family="${fontFamily(settings)}" font-size="12" fill="#8490a3">${escapeXml(reset)}</text>` : "";
   return svg(`${bars}${footer}`);
 }
@@ -1010,7 +1019,6 @@ function fadedRingArc(cx: number, cy: number, radius: number, value: number, col
     const segLen = Math.max(0.75, fadeLen * (t1 - t0) + 0.6);
     // Dark at zero, ramping up toward the stop.
     const opacity = 0.12 + 0.88 * Math.pow(t0, 1.1);
-    if (opacity < 0.02) continue;
     parts.push(
       `<circle ${base} stroke-opacity="${opacity.toFixed(3)}" stroke-dasharray="${segLen.toFixed(2)} ${circumference.toFixed(2)}" stroke-dashoffset="${(-start).toFixed(2)}"/>`,
     );
@@ -1029,11 +1037,8 @@ function fadedRingArc(cx: number, cy: number, radius: number, value: number, col
 }
 
 function renderSingleRing(row: MetricRow, settings: ActionSettings, provider: ProviderSnapshot): string {
-  const fillVal = fillPercent(row, settings);
-  const value = fillVal === null ? -1 : fillVal;
-  const percent = formatPercent(displayedValue(row, settings), settings);
+  const {value, percent, color} = ringValue(row, settings);
   const fontSize = fittedFontSize(percent, 36);
-  const color = statusColor(row.window.remaining_percent);
   const reset = resetCopy(row.window, settings.resetDisplay);
   const mark = resolvedProviderMark(settings);
   // Stream Deck key canvas is 144x144. Stroke sits 4px in from the edge.
@@ -1055,14 +1060,13 @@ function renderSingleRing(row: MetricRow, settings: ActionSettings, provider: Pr
 function ringValue(row: MetricRow, settings: ActionSettings): { value: number; percent: string; color: string } {
   const fillVal = fillPercent(row, settings);
   return {
-    value: fillVal === null ? -1 : fillVal,
+    value: fillVal === null || (fillVal === 0 && settings.valueMode === "used") ? -1 : fillVal,
     percent: formatPercent(displayedValue(row, settings), settings),
     color: statusColor(row.window.remaining_percent),
   };
 }
 
 function renderDualRings(rows: MetricRow[], settings: ActionSettings, provider: ProviderSnapshot): string {
-  if (rows.length === 1) return renderSingleRing(rows[0], settings, provider);
   const outer = ringValue(rows[0], settings);
   const inner = ringValue(rows[1], settings);
   // Same edge inset and stroke as the single-limit key; inner ring sits one stroke + gap inside.
@@ -1106,8 +1110,7 @@ function renderResetCountdown(rows: MetricRow[], settings: ActionSettings): stri
   return svg(times);
 }
 
-function renderSvg(provider: ProviderSnapshot | null, settings: ActionSettings, connected: boolean): string {
-  if (!connected) return renderOffline(settings);
+function renderSvg(provider: ProviderSnapshot | null, settings: ActionSettings): string {
   if (!provider) return renderNoData(settings);
   const rows = watchedMetrics(provider, settings);
   if (rows.length === 0) return renderNoData(settings);
@@ -1137,5 +1140,5 @@ function renderSvg(provider: ProviderSnapshot | null, settings: ActionSettings, 
 export function renderIndicator(snapshot: SnapshotResponse | null, settings: ActionSettings, connected: boolean): string {
   if (!connected) return `data:image/svg+xml,${encodeURIComponent(minibarLogoSvg())}`;
   const provider = selectedProvider(snapshot, settings);
-  return `data:image/svg+xml,${encodeURIComponent(renderSvg(provider, settings, connected))}`;
+  return `data:image/svg+xml,${encodeURIComponent(renderSvg(provider, settings))}`;
 }

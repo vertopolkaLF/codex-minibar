@@ -23,12 +23,6 @@ $AppExeName = "codex-minibar.exe"
 $NsisVersion = "3.11"
 $NsisUrl = "https://github.com/tauri-apps/binary-releases/releases/download/nsis-$NsisVersion/nsis-$NsisVersion.zip"
 
-# GPUI renders every window, so the portable package is the app binary plus
-# its assets; no UI framework runtime is redistributed.
-$RuntimeFiles = @(
-    "codex-minibar.exe"
-)
-
 $TargetMap = [ordered]@{
     x86   = "i686-pc-windows-msvc"
     x64   = "x86_64-pc-windows-msvc"
@@ -43,33 +37,6 @@ function Get-CargoVersion {
         throw "Could not read package version from Cargo.toml"
     }
     return $match.Matches[0].Groups[1].Value
-}
-
-$RequiredRuntimeFiles = @(
-    "codex-minibar.exe"
-)
-
-function Copy-RuntimeItem {
-    param(
-        [Parameter(Mandatory = $true)][string]$Source,
-        [Parameter(Mandatory = $true)][string]$Destination,
-        [switch]$Optional
-    )
-
-    if (-not (Test-Path -LiteralPath $Source)) {
-        if ($Optional) {
-            Write-Warning "Skipping missing optional runtime item: $Source"
-            return
-        }
-        throw "Missing required runtime item: $Source"
-    }
-
-    $parent = Split-Path -Parent $Destination
-    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
-        New-Item -ItemType Directory -Path $parent -Force | Out-Null
-    }
-
-    Copy-Item -LiteralPath $Source -Destination $Destination -Recurse -Force
 }
 
 function Ensure-RustTarget {
@@ -172,17 +139,8 @@ function New-PortablePackage {
     }
     New-Item -ItemType Directory -Path $PackageDir -Force | Out-Null
 
-    foreach ($name in $RuntimeFiles) {
-        $optional = $name -notin $RequiredRuntimeFiles
-        Copy-RuntimeItem `
-            -Source (Join-Path $ReleaseDir $name) `
-            -Destination (Join-Path $PackageDir $name) `
-            -Optional:$optional
-    }
-
-    Copy-RuntimeItem `
-        -Source (Join-Path $Root "assets") `
-        -Destination (Join-Path $PackageDir "assets")
+    Copy-Item -LiteralPath (Join-Path $ReleaseDir $AppExeName) -Destination $PackageDir
+    Copy-Item -LiteralPath (Join-Path $Root "assets") -Destination $PackageDir -Recurse
 }
 
 function New-ZipFromDirectory {
@@ -229,8 +187,17 @@ function Test-ZipFile {
     if (-not (Test-Path -LiteralPath $Path)) {
         return $false
     }
-    $bytes = [System.IO.File]::ReadAllBytes($Path)
-    return ($bytes.Length -ge 4 -and $bytes[0] -eq 0x50 -and $bytes[1] -eq 0x4B)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    try {
+        $archive = [System.IO.Compression.ZipFile]::OpenRead($Path)
+        try {
+            return $null -ne $archive.GetEntry("nsis-$NsisVersion/makensis.exe")
+        } finally {
+            $archive.Dispose()
+        }
+    } catch [System.IO.InvalidDataException] {
+        return $false
+    }
 }
 
 function Ensure-MakeNsis {
@@ -291,8 +258,14 @@ function New-NsisInstaller {
     $iconFile = Join-Path $Root "assets\app-icon.ico"
     # Per-user install so in-place zip updates work without elevation.
     $installDir = "`$LOCALAPPDATA\$ProductName"
-    $regView = ""
-    $regViewOnInit = ""
+    # Embed exact package paths. Never recursively remove an install directory.
+    $base = (Get-Item -LiteralPath $PackageDir).FullName
+    $uninstall = Get-ChildItem -LiteralPath $base -Recurse -Force |
+        Sort-Object FullName -Descending | ForEach-Object {
+            $relative = $_.FullName.Substring($base.Length).Replace('$', '$$')
+            $verb = if ($_.PSIsContainer) { 'RMDir' } else { 'Delete' }
+            '  {0} "$INSTDIR{1}"' -f $verb, $relative
+        }
 
     $nsiPath = Join-Path $WorkDir "installer-$ArchName.nsi"
     $rendered = Get-Content -LiteralPath $templatePath -Raw -Encoding UTF8
@@ -305,8 +278,7 @@ function New-NsisInstaller {
         "{{SOURCE_DIR}}"    = ($PackageDir -replace '\\', '/')
         "{{ICON_FILE}}"     = ($iconFile -replace '\\', '/')
         "{{INSTALL_DIR}}"   = $installDir
-        "{{INIT_REG_VIEW}}" = $regViewOnInit
-        "{{SET_REG_VIEW}}"  = $regView
+        "{{UNINSTALL_FILES}}" = $uninstall -join "`r`n"
     }
     foreach ($key in $replacements.Keys) {
         $rendered = $rendered.Replace($key, [string]$replacements[$key])
@@ -375,12 +347,13 @@ try {
         Ensure-RustTarget -Triple $triple
 
         Write-Host "==> cargo build --release --target $triple"
-        & cargo build --release --target $triple --locked
+        $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "target" }
+        & cargo build --release --target $triple --target-dir $targetDir --locked
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed for $triple with exit code $LASTEXITCODE"
         }
 
-        $releaseDir = Join-Path $Root "target\$triple\release"
+        $releaseDir = Join-Path $targetDir "$triple\release"
         $packageName = "codex-minibar-$Version-$archName"
         $packageDir = Join-Path $StageRoot $packageName
 

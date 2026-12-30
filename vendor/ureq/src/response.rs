@@ -286,9 +286,9 @@ impl Response {
     }
 
     // Determine what to do with the connection after we've read the body.
-    fn connection_option(
+    fn connection_option<'a>(
         response_version: &str,
-        connection_header: Option<&str>,
+        connection_headers: impl IntoIterator<Item = &'a str>,
     ) -> ConnectionOption {
         // https://datatracker.ietf.org/doc/html/rfc9112#name-tear-down
         // "A client that receives a "close" connection option MUST cease sending requests on that
@@ -299,13 +299,23 @@ impl Response {
         // say "Connection: keep-alive" in response to a request with "Connection: keep-alive". We don't
         // send "Connection: keep-alive" in the request but are willing to accept in the response anyhow.
         use ConnectionOption::*;
-        let is_http10 = response_version.eq_ignore_ascii_case("HTTP/1.0");
-        match (is_http10, connection_header) {
-            (true, Some(c)) if c.eq_ignore_ascii_case("keep-alive") => KeepAlive,
-            (true, _) => Close,
-            (false, Some(c)) if c.eq_ignore_ascii_case("close") => Close,
-            (false, _) => KeepAlive,
+        let mut option = if response_version.eq_ignore_ascii_case("HTTP/1.0") {
+            Close
+        } else {
+            KeepAlive
+        };
+        for token in connection_headers
+            .into_iter()
+            .flat_map(|field| field.split(','))
+        {
+            if token.trim().eq_ignore_ascii_case("close") {
+                return Close;
+            }
+            if token.trim().eq_ignore_ascii_case("keep-alive") {
+                option = KeepAlive;
+            }
         }
+        option
     }
 
     /// Determine how the body should be read, based on
@@ -352,7 +362,6 @@ impl Response {
 
     fn stream_to_reader(
         mut stream: DeadlineStream,
-        unit: &Unit,
         body_type: BodyType,
         compression: Option<Compression>,
         connection_option: ConnectionOption,
@@ -360,12 +369,7 @@ impl Response {
         if connection_option == ConnectionOption::Close {
             stream.inner_mut().set_unpoolable();
         }
-        let inner = stream.inner_ref();
-        let result = inner.set_read_timeout(unit.agent.config.timeout_read);
-        if let Err(e) = result {
-            return Box::new(ErrorReader(e));
-        }
-        let buffer_len = inner.buffer().len();
+        let buffer_len = stream.inner_ref().buffer().len();
 
         let body_reader: Box<dyn Read + Send + Sync> = match body_type {
             // Chunked responses have an unknown length, but do have an end of body
@@ -383,10 +387,8 @@ impl Response {
                     None => {
                         debug!("zero-length body returning stream directly to pool");
                         let stream: Stream = stream.into();
-                        // TODO: This expect can actually panic if we get an error when
-                        // returning the stream to the pool. We reset the read timeouts
-                        // when we do that, and since that's a syscall it can fail.
-                        stream.return_to_pool().expect("returning stream to pool");
+                        // A socket reset failure should discard the socket, not the response.
+                        let _ = stream.return_to_pool();
                         Box::new(std::io::empty())
                     }
                     Some(len) => {
@@ -395,12 +397,9 @@ impl Response {
                         if len.get() <= buffer_len {
                             debug!("Body entirely buffered (length: {})", len);
                             let mut buf = vec![0; len.get()];
-                            // TODO: This expect can actually panic if we get an error when
-                            // returning the stream to the pool. We reset the read timeouts
-                            // when we do that, and since that's a syscall it can fail.
-                            limited_read
-                                .read_exact(&mut buf)
-                                .expect("failed to read exact buffer length from stream");
+                            if let Err(err) = limited_read.read_exact(&mut buf) {
+                                return Box::new(ErrorReader(err));
+                            }
                             Box::new(Cursor::new(buf))
                         } else {
                             debug!("Streaming body until content-length: {}", len);
@@ -548,19 +547,6 @@ impl Response {
         })
     }
 
-    /// Create a response from a Read trait impl.
-    ///
-    /// This is hopefully useful for unit tests.
-    ///
-    /// Example:
-    ///
-    /// use std::io::Cursor;
-    ///
-    /// let text = "HTTP/1.1 401 Authorization Required\r\n\r\nPlease log in\n";
-    /// let read = Cursor::new(text.to_string().into_bytes());
-    /// let resp = ureq::Response::do_from_read(read);
-    ///
-    /// assert_eq!(resp.status(), 401);
     pub(crate) fn do_from_stream(stream: Stream, unit: Unit) -> Result<Response, Error> {
         let remote_addr = stream.remote_addr;
 
@@ -573,33 +559,54 @@ impl Response {
         // HTTP/1.1 200 OK\r\n
         let mut stream = stream::DeadlineStream::new(stream, unit.deadline);
 
-        // The status line we can ignore non-utf8 chars and parse as_str_lossy().
-        let status_line = read_next_line(&mut stream, "the status line")?.into_string_lossy();
-        let (index, status) = parse_status_line(status_line.as_str())?;
-        let http_version = &status_line.as_str()[0..index.http_version];
-
-        let mut headers: Vec<Header> = Vec::new();
-        while headers.len() <= MAX_HEADER_COUNT {
-            let line = read_next_line(&mut stream, "a header")?;
-            if line.is_empty() {
-                break;
+        let mut headers = Vec::new();
+        let mut interim_count = 0;
+        let (status_line, index, status) = loop {
+            let line = read_next_line(&mut stream, "the status line")?.into_string_lossy();
+            let (index, status) = parse_status_line(&line)?;
+            headers.clear();
+            let mut count = 0;
+            loop {
+                let line = read_next_line(&mut stream, "a header")?;
+                if line.is_empty() {
+                    break;
+                }
+                count += 1;
+                if count > MAX_HEADER_COUNT {
+                    return Err(ErrorKind::BadHeader.msg(format!(
+                        "more than {} header fields in response",
+                        MAX_HEADER_COUNT
+                    )));
+                }
+                if let Ok(header) = line.into_header() {
+                    headers.push(header);
+                }
             }
-            if let Ok(header) = line.into_header() {
-                headers.push(header);
+            // Switching protocols is terminal. Other 1xx responses precede the final head.
+            if status == 101 || !(100..200).contains(&status) {
+                break (line, index, status);
             }
-        }
-
-        if headers.len() > MAX_HEADER_COUNT {
-            return Err(ErrorKind::BadHeader.msg(
-                format!("more than {} header fields in response", MAX_HEADER_COUNT).as_str(),
-            ));
-        }
+            interim_count += 1;
+            if interim_count > 16 {
+                return Err(BadStatus.msg("too many informational responses"));
+            }
+        };
+        let http_version = &status_line[..index.http_version];
 
         let compression =
             get_header(&headers, "content-encoding").and_then(Compression::from_header_value);
 
-        let connection_option =
-            Self::connection_option(http_version, get_header(&headers, "connection"));
+        let connection_option = if status == 101 {
+            ConnectionOption::Close
+        } else {
+            Self::connection_option(
+                http_version,
+                headers
+                    .iter()
+                    .filter(|h| h.is_name("connection"))
+                    .filter_map(Header::value),
+            )
+        };
 
         let body_type = Self::body_type(&unit.method, status, http_version, &headers);
 
@@ -608,8 +615,7 @@ impl Response {
             headers.retain(|h| !h.is_name("content-encoding") && !h.is_name("content-length"));
         }
 
-        let reader =
-            Self::stream_to_reader(stream, &unit, body_type, compression, connection_option);
+        let reader = Self::stream_to_reader(stream, body_type, compression, connection_option);
 
         let url = unit.url.clone();
 
@@ -630,12 +636,6 @@ impl Response {
     #[cfg(test)]
     pub fn set_url(&mut self, url: Url) {
         self.url = url;
-    }
-
-    #[cfg(test)]
-    pub fn history_from_previous(&mut self, previous: Response) {
-        self.history = previous.history;
-        self.history.push(previous.url);
     }
 }
 
@@ -676,47 +676,25 @@ impl Compression {
 
 /// parse a line like: HTTP/1.1 200 OK\r\n
 fn parse_status_line(line: &str) -> Result<(ResponseStatusIndex, u16), Error> {
-    //
-
-    if !line.is_ascii() {
-        return Err(BadStatus.msg("Status line not ASCII"));
+    // Only the version and status are ASCII. The reason phrase may contain obs-text.
+    let mut parts = line.splitn(3, ' ');
+    let http_version = parts.next().unwrap_or_default();
+    if !matches!(
+        http_version,
+        "HTTP/0.9" | "HTTP/1.0" | "HTTP/1.1" | "HTTP/2.0" | "HTTP/3.0"
+    ) {
+        return Err(BadStatus.msg("unsupported HTTP version"));
     }
-    // https://tools.ietf.org/html/rfc7230#section-3.1.2
-    //      status-line = HTTP-version SP status-code SP reason-phrase CRLF
-    let mut split: Vec<&str> = line.splitn(3, ' ').collect();
-    if split.len() == 2 {
-        // As a special case, we are lenient parsing lines without a space after the code.
-        // This is technically against spec. "HTTP/1.1 200\r\n"
-        split.push("");
+    let status_str = parts.next().unwrap_or_default();
+    if status_str.len() != 3 || !status_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BadStatus.msg("expected a three-digit status code"));
     }
-    if split.len() != 3 {
-        return Err(BadStatus.msg("Wrong number of tokens in status line"));
+    let status = status_str
+        .parse::<u16>()
+        .map_err(|_| BadStatus.msg("invalid status code"))?;
+    if status < 100 {
+        return Err(BadStatus.msg("invalid status code"));
     }
-
-    // https://tools.ietf.org/html/rfc7230#appendix-B
-    //    HTTP-name = %x48.54.54.50 ; HTTP
-    //    HTTP-version = HTTP-name "/" DIGIT "." DIGIT
-    let http_version = split[0];
-    if !http_version.starts_with("HTTP/") {
-        return Err(BadStatus.msg("HTTP version did not start with HTTP/"));
-    }
-    if http_version.len() != 8 {
-        return Err(BadStatus.msg("HTTP version was wrong length"));
-    }
-    if !http_version.as_bytes()[5].is_ascii_digit() || !http_version.as_bytes()[7].is_ascii_digit()
-    {
-        return Err(BadStatus.msg("HTTP version did not match format"));
-    }
-
-    let status_str: &str = split[1];
-    //      status-code    = 3DIGIT
-    if status_str.len() != 3 {
-        return Err(BadStatus.msg("Status code was wrong length"));
-    }
-
-    let status: u16 = status_str
-        .parse()
-        .map_err(|_| BadStatus.msg(format!("unable to parse status as u16 ({})", status_str)))?;
 
     Ok((
         ResponseStatusIndex {
@@ -849,7 +827,7 @@ impl<R: Read + Sized + Into<Stream>> LimitedRead<R> {
 
 impl<R: Read + Sized + Into<Stream>> Read for LimitedRead<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.remaining() == 0 {
+        if buf.is_empty() || self.remaining() == 0 {
             return Ok(0);
         }
         let from = if self.remaining() < buf.len() {
@@ -893,10 +871,10 @@ impl<R: Read + Sized + Into<Stream>> Read for LimitedRead<R> {
 pub(crate) fn charset_from_content_type(header: Option<&str>) -> &str {
     header
         .and_then(|header| {
-            header.find(';').and_then(|semi| {
-                header[semi + 1..]
-                    .find('=')
-                    .map(|equal| header[semi + equal + 2..].trim())
+            header.split(';').skip(1).find_map(|param| {
+                let (name, value) = param.split_once('=')?;
+                let value = value.trim().trim_matches('"');
+                (name.trim().eq_ignore_ascii_case("charset") && !value.is_empty()).then_some(value)
             })
         })
         .unwrap_or(DEFAULT_CHARACTER_SET)
@@ -932,6 +910,7 @@ mod tests {
         );
         let mut lr = LimitedRead::new(stream, std::num::NonZeroUsize::new(10).unwrap());
         let mut buf = vec![0; 1000];
+        assert_eq!(lr.read(&mut []).unwrap(), 0);
         let result = lr.read_to_end(&mut buf);
         assert!(result.err().unwrap().kind() == io::ErrorKind::UnexpectedEof);
     }
@@ -944,6 +923,7 @@ mod tests {
                  OK";
         let resp = s.parse::<Response>().unwrap();
         assert_eq!("application/json", resp.content_type());
+        assert_eq!("utf-8", resp.charset());
     }
 
     #[test]
@@ -964,6 +944,7 @@ mod tests {
                  OK";
         let resp = s.parse::<Response>().unwrap();
         assert_eq!("application/json", resp.content_type());
+        assert_eq!("iso-8859-4", resp.charset());
     }
 
     #[test]
@@ -971,26 +952,6 @@ mod tests {
         let s = "HTTP/1.1 200 OK\r\n\r\nOK";
         let resp = s.parse::<Response>().unwrap();
         assert_eq!("text/plain", resp.content_type());
-    }
-
-    #[test]
-    fn charset() {
-        let s = "HTTP/1.1 200 OK\r\n\
-                 Content-Type: application/json; charset=iso-8859-4\r\n\
-                 \r\n\
-                 OK";
-        let resp = s.parse::<Response>().unwrap();
-        assert_eq!("iso-8859-4", resp.charset());
-    }
-
-    #[test]
-    fn charset_default() {
-        let s = "HTTP/1.1 200 OK\r\n\
-                 Content-Type: application/json\r\n\
-                 \r\n\
-                 OK";
-        let resp = s.parse::<Response>().unwrap();
-        assert_eq!("utf-8", resp.charset());
     }
 
     #[test]
@@ -1156,24 +1117,6 @@ mod tests {
     }
 
     #[test]
-    fn history() {
-        let mut response0 = Response::new(302, "Found", "").unwrap();
-        response0.set_url("http://1.example.com/".parse().unwrap());
-        assert!(response0.history.is_empty());
-
-        let mut response1 = Response::new(302, "Found", "").unwrap();
-        response1.set_url("http://2.example.com/".parse().unwrap());
-        response1.history_from_previous(response0);
-
-        let mut response2 = Response::new(404, "NotFound", "").unwrap();
-        response2.set_url("http://2.example.com/".parse().unwrap());
-        response2.history_from_previous(response1);
-
-        let hist: Vec<String> = response2.history.iter().map(|r| r.to_string()).collect();
-        assert_eq!(hist, ["http://1.example.com/", "http://2.example.com/"])
-    }
-
-    #[test]
     fn response_implements_send_and_sync() {
         let _response: Box<dyn Send> = Box::new(Response::new(302, "Found", "").unwrap());
         let _response: Box<dyn Sync> = Box::new(Response::new(302, "Found", "").unwrap());
@@ -1255,6 +1198,10 @@ mod tests {
     #[test]
     fn connection_option() {
         use ConnectionOption::*;
+        assert_eq!(
+            Response::connection_option("HTTP/1.1", ["keep-alive", "upgrade, CLOSE"]),
+            Close
+        );
         assert_eq!(Response::connection_option("HTTP/1.0", None), Close);
         assert_eq!(Response::connection_option("HtTp/1.0", None), Close);
         assert_eq!(Response::connection_option("HTTP/1.0", Some("blah")), Close);

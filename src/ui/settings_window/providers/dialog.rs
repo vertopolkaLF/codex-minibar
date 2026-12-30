@@ -105,7 +105,7 @@ pub(crate) struct ProviderDialog {
     driver: Option<ProviderKind>,
     badge_color: BadgeColor,
     error: Option<String>,
-    checking: bool,
+    pub(in super::super) checking: bool,
     claude_method: ProfileCredentialMethod,
     login_control: crate::providers::support::LoginControl,
     focused: bool,
@@ -168,6 +168,13 @@ impl ProviderDialog {
     fn is_sign_in(&self) -> bool {
         matches!(self.kind, ProviderDialogKind::SignIn { .. })
     }
+}
+
+fn remove_key_error(error: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(crate::i18n::format(
+        "could-not-remove-the-key-error",
+        &[("error", format!("{error:#}"))],
+    ))
 }
 
 fn instruction(k: &Kit, text: &str) -> AnyElement {
@@ -366,6 +373,15 @@ fn save_account_group(
     if !original.is_empty() && name != original {
         let old_home = crate::settings::HomeWidgetId::group(driver, Some(original));
         let new_home = crate::settings::HomeWidgetId::group(driver, Some(name));
+        for id in settings
+            .popup_home_order
+            .iter_mut()
+            .chain(settings.popup_home_right_column.iter_mut().flatten())
+        {
+            if *id == old_home {
+                *id = new_home.clone();
+            }
+        }
         if let Some(show) = settings.group_show_on_home.remove(old_home.id()) {
             settings.group_show_on_home.insert(new_home.0.clone(), show);
         }
@@ -496,17 +512,10 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.instance(provider).is_none() {
+        if self.instance(provider).is_none() || !self.prepare_navigation(cx) {
             return;
         }
         self.select_provider(provider, cx);
-        if self
-            .provider_dialog
-            .as_ref()
-            .is_some_and(|dialog| dialog.checking)
-        {
-            return;
-        }
         self.open_provider_dialog(
             ProviderDialog::new(ProviderDialogKind::SignIn { provider }),
             window,
@@ -545,10 +554,12 @@ impl SettingsWindow {
             .provider_dialog
             .as_ref()
             .is_some_and(|dialog| dialog.checking);
-        let input = self.input(
-            id,
+        let input = crate::ui::gui::input::Inputs::input(
+            self,
+            id.into(),
             initial,
-            placeholder.to_owned(),
+            true,
+            placeholder.to_owned().into(),
             password,
             checking,
             window,
@@ -998,7 +1009,9 @@ impl SettingsWindow {
             }
             ProviderDialogKind::OpenRouterApiKey { account_id, key_id } => {
                 let replacing = key_id.as_ref().is_some_and(|key_id| {
-                    crate::providers::openrouter::api_key_is_configured(account_id, key_id)
+                    find_account_instance(&instances, account_id)
+                        .and_then(|instance| self.credentials.get(&instance.id))
+                        .is_some_and(|status| status.key(key_id).saved())
                 });
                 fields.push(kit::caption(
                     k,
@@ -1097,9 +1110,12 @@ impl SettingsWindow {
                 )
             }
             ProviderDialogKind::RemoveOpenRouterApiKey { account_id, key_id } => {
-                let hint = crate::providers::openrouter::api_key_hint(account_id, key_id)
-                    .ok()
-                    .flatten()
+                let hint = find_account_instance(&instances, account_id)
+                    .and_then(|instance| self.credentials.get(&instance.id))
+                    .and_then(|status| match status.key(key_id) {
+                        KeyStatus::Saved(hint) => Some(hint.clone()),
+                        _ => None,
+                    })
                     .unwrap_or_else(|| crate::i18n::tr("this-key").into());
                 fields.push(kit::caption(
                     k,
@@ -1168,7 +1184,7 @@ impl SettingsWindow {
             ProviderDialogKind::RenameOpenCodeKey {
                 provider, key_id, ..
             } => {
-                let current = crate::settings::store::read()
+                let current = self
                     .instance(*provider)
                     .and_then(|instance| instance.opencode.as_ref())
                     .and_then(|keys| keys.name_of(key_id))
@@ -1342,6 +1358,16 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    fn finish_key_change(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        self.reload_settings();
+        self.finish_dialog(
+            DialogOutcome {
+                notice: crate::i18n::tr(message).into(),
+            },
+            cx,
+        );
+    }
+
     fn finish_dialog(&mut self, outcome: DialogOutcome, cx: &mut Context<Self>) {
         self.provider_dialog = None;
         self.status_revision = self.status_revision.wrapping_add(1);
@@ -1412,8 +1438,19 @@ impl SettingsWindow {
         let key = self.input_text(FIELD_KEY, cx).trim().to_owned();
         let second = self.input_text(FIELD_SECOND, cx).trim().to_owned();
         let badge = crate::providers::instances::sanitize_badge(&self.input_text(FIELD_BADGE, cx));
-        let account_exists =
-            |account_id: &str| find_account_instance(&instances, account_id).is_some();
+        if let ProviderDialogKind::OpenRouterApiKey { account_id, .. }
+        | ProviderDialogKind::OpenRouterManagementKey { account_id, .. } = &dialog.kind
+        {
+            if key.is_empty() {
+                return self.fail_dialog(crate::i18n::tr("paste-a-key-first"), cx);
+            }
+            if !looks_like_openrouter_key(&key) {
+                return self.fail_dialog(not_openrouter_key(), cx);
+            }
+            if find_account_instance(&instances, account_id).is_none() {
+                return self.fail_dialog(crate::i18n::tr("this-account-no-longer-exists"), cx);
+            }
+        }
 
         match dialog.kind.clone() {
             ProviderDialogKind::AccountGroup {
@@ -1534,11 +1571,13 @@ impl SettingsWindow {
                                 &[("error", format!("{:#}", error))],
                             ))
                         })
+                        .map(|removed| {
+                            // Only after the settings commit, still on the worker.
+                            crate::providers::drivers::forget_secrets(&removed);
+                            removed.display_name()
+                        })
                     },
-                    move |this, removed, cx| {
-                        // The instance is gone either way; leftover secrets are unused.
-                        crate::providers::drivers::forget_secrets(&removed);
-                        let name = removed.display_name();
+                    move |this, name, cx| {
                         this.reload_settings();
                         this.finish_dialog(
                             DialogOutcome {
@@ -1579,15 +1618,6 @@ impl SettingsWindow {
                 });
             }
             ProviderDialogKind::OpenRouterApiKey { account_id, key_id } => {
-                if key.is_empty() {
-                    return self.fail_dialog(crate::i18n::tr("paste-a-key-first"), cx);
-                }
-                if !looks_like_openrouter_key(&key) {
-                    return self.fail_dialog(not_openrouter_key(), cx);
-                }
-                if !account_exists(&account_id) {
-                    return self.fail_dialog(crate::i18n::tr("this-account-no-longer-exists"), cx);
-                }
                 self.run_dialog_work(cx, move || {
                     crate::providers::openrouter::verify_api_key(&key)?;
                     crate::app::actions::track_openrouter_api_key(account_id, key_id, key, name)?;
@@ -1605,15 +1635,6 @@ impl SettingsWindow {
                 account_id,
                 replace,
             } => {
-                if key.is_empty() {
-                    return self.fail_dialog(crate::i18n::tr("paste-a-key-first"), cx);
-                }
-                if !looks_like_openrouter_key(&key) {
-                    return self.fail_dialog(not_openrouter_key(), cx);
-                }
-                if !account_exists(&account_id) {
-                    return self.fail_dialog(crate::i18n::tr("this-account-no-longer-exists"), cx);
-                }
                 self.run_dialog_work(cx, move || {
                     crate::providers::openrouter::verify_management_key(&key)?;
                     persist_openrouter_credentials(
@@ -1658,39 +1679,17 @@ impl SettingsWindow {
                             ))
                         })
                     },
-                    |this, (), cx| {
-                        this.reload_settings();
-                        this.finish_dialog(
-                            DialogOutcome {
-                                notice: crate::i18n::tr("api-key-renamed").into(),
-                            },
-                            cx,
-                        );
-                    },
+                    |this, (), cx| this.finish_key_change("api-key-renamed", cx),
                 );
             }
             ProviderDialogKind::RemoveOpenRouterApiKey { account_id, key_id } => {
                 self.run_dialog_then(
                     cx,
                     move || {
-                        crate::app::actions::untrack_openrouter_api_key(account_id, key_id).map_err(
-                            |error| {
-                                anyhow::anyhow!(crate::i18n::format(
-                                    "could-not-remove-the-key-error",
-                                    &[("error", format!("{:#}", error))],
-                                ))
-                            },
-                        )
+                        crate::app::actions::untrack_openrouter_api_key(account_id, key_id)
+                            .map_err(remove_key_error)
                     },
-                    |this, (), cx| {
-                        this.reload_settings();
-                        this.finish_dialog(
-                            DialogOutcome {
-                                notice: crate::i18n::tr("api-key-removed").into(),
-                            },
-                            cx,
-                        );
-                    },
+                    |this, (), cx| this.finish_key_change("api-key-removed", cx),
                 );
             }
             ProviderDialogKind::RemoveOpenRouterManagementKey { account_id } => {
@@ -1706,22 +1705,9 @@ impl SettingsWindow {
                             ],
                             |_| Ok(()),
                         )
-                        .map_err(|error| {
-                            anyhow::anyhow!(crate::i18n::format(
-                                "could-not-remove-the-key-error",
-                                &[("error", format!("{:#}", error))],
-                            ))
-                        })
+                        .map_err(remove_key_error)
                     },
-                    |this, (), cx| {
-                        this.reload_settings();
-                        this.finish_dialog(
-                            DialogOutcome {
-                                notice: crate::i18n::tr("management-key-removed").into(),
-                            },
-                            cx,
-                        );
-                    },
+                    |this, (), cx| this.finish_key_change("management-key-removed", cx),
                 );
             }
             ProviderDialogKind::OpenCodeKey {
@@ -1751,14 +1737,14 @@ impl SettingsWindow {
                                     &[("error", format!("{:#}", error))],
                                 ))
                             })?;
-                            let tracked = target.clone();
+                            let tracked = target;
                             rollback.commit_with(|| {
                                 persist_instance(provider, move |instance| {
                                     let keys = instance
                                         .opencode
                                         .get_or_insert_with(crate::settings::OpenCodeKeys::legacy);
-                                    if !keys.key_ids.iter().any(|id| id == &tracked) {
-                                        keys.key_ids.push(tracked.clone());
+                                    if !keys.key_ids.contains(&tracked) {
+                                        keys.key_ids.push(tracked);
                                     }
                                     instance.credentials_revision =
                                         instance.credentials_revision.wrapping_add(1);
@@ -1777,31 +1763,21 @@ impl SettingsWindow {
                             rollback.commit_with(|| bump_credentials(provider))
                         }
                     },
-                    |this, (), cx| {
-                        this.reload_settings();
-                        this.finish_dialog(
-                            DialogOutcome {
-                                notice: crate::i18n::tr("api-key-saved").into(),
-                            },
-                            cx,
-                        );
-                    },
+                    |this, (), cx| this.finish_key_change("api-key-saved", cx),
                 );
             }
             ProviderDialogKind::RenameOpenCodeKey { provider, key_id } => {
                 self.run_dialog_then(
                     cx,
                     move || {
-                        let tracked = key_id.clone();
-                        let chosen = name.clone();
                         persist_instance(provider, move |instance| {
                             let keys = instance
                                 .opencode
                                 .get_or_insert_with(crate::settings::OpenCodeKeys::legacy);
-                            if chosen.is_empty() {
-                                keys.key_names.remove(&tracked);
+                            if name.is_empty() {
+                                keys.key_names.remove(&key_id);
                             } else {
-                                keys.key_names.insert(tracked.clone(), chosen.clone());
+                                keys.key_names.insert(key_id, name);
                             }
                             Ok(())
                         })
@@ -1812,15 +1788,7 @@ impl SettingsWindow {
                             ))
                         })
                     },
-                    |this, (), cx| {
-                        this.reload_settings();
-                        this.finish_dialog(
-                            DialogOutcome {
-                                notice: crate::i18n::tr("api-key-renamed").into(),
-                            },
-                            cx,
-                        );
-                    },
+                    |this, (), cx| this.finish_key_change("api-key-renamed", cx),
                 );
             }
             ProviderDialogKind::RemoveOpenCodeKey { provider, key_id } => {
@@ -1838,13 +1806,8 @@ impl SettingsWindow {
                         if is_opencode {
                             let rollback =
                                 crate::providers::opencode::apply_key(provider, &target, None)
-                                    .map_err(|error| {
-                                        anyhow::anyhow!(crate::i18n::format(
-                                            "could-not-remove-the-key-error",
-                                            &[("error", format!("{:#}", error))],
-                                        ))
-                                    })?;
-                            let tracked = target.clone();
+                                    .map_err(remove_key_error)?;
+                            let tracked = target;
                             rollback
                                 .commit_with(|| {
                                     persist_instance(provider, move |instance| {
@@ -1862,40 +1825,17 @@ impl SettingsWindow {
                                         Ok(())
                                     })
                                 })
-                                .map_err(|error| {
-                                    anyhow::anyhow!(crate::i18n::format(
-                                        "could-not-remove-the-key-error",
-                                        &[("error", format!("{:#}", error))],
-                                    ))
-                                })?;
+                                .map_err(remove_key_error)?;
                         } else {
                             let rollback = crate::providers::keys::apply_manual_key(provider, None)
-                                .map_err(|error| {
-                                    anyhow::anyhow!(crate::i18n::format(
-                                        "could-not-remove-the-key-error",
-                                        &[("error", format!("{:#}", error))],
-                                    ))
-                                })?;
+                                .map_err(remove_key_error)?;
                             rollback
                                 .commit_with(|| bump_credentials(provider))
-                                .map_err(|error| {
-                                    anyhow::anyhow!(crate::i18n::format(
-                                        "could-not-remove-the-key-error",
-                                        &[("error", format!("{:#}", error))],
-                                    ))
-                                })?;
+                                .map_err(remove_key_error)?;
                         }
                         Ok(())
                     },
-                    |this, (), cx| {
-                        this.reload_settings();
-                        this.finish_dialog(
-                            DialogOutcome {
-                                notice: crate::i18n::tr("api-key-removed").into(),
-                            },
-                            cx,
-                        );
-                    },
+                    |this, (), cx| this.finish_key_change("api-key-removed", cx),
                 );
             }
         }
@@ -2015,7 +1955,14 @@ mod group_tests {
             ],
             ..TaskbarWidget::for_provider(other)
         });
+        let old = crate::settings::HomeWidgetId::group(driver, Some("Personal"));
+        let new = crate::settings::HomeWidgetId::group(driver, Some("Home"));
+        let team = crate::settings::HomeWidgetId::group(driver, Some("Team"));
+        settings.popup_home_order = vec![old.clone(), team.clone()];
+        settings.popup_home_right_column = Some(vec![old]);
         save_account_group(&mut settings, driver, "Personal", "Home", &[backup]).unwrap();
+        assert_eq!(settings.popup_home_order, [new.clone(), team]);
+        assert_eq!(settings.popup_home_right_column, Some(vec![new]));
         assert_eq!(settings.instance(main).unwrap().group_name(), None);
         assert_eq!(
             settings.instance(backup).unwrap().group_name(),
@@ -2100,8 +2047,6 @@ mod group_tests {
         assert_eq!(released, 2);
 
         // Accounts remain in settings with their membership cleared; other groups stay intact.
-        assert!(settings.instance(main).is_some());
-        assert!(settings.instance(backup).is_some());
         assert_eq!(settings.instance(main).unwrap().group_name(), None);
         assert_eq!(settings.instance(backup).unwrap().group_name(), None);
         assert_eq!(settings.instance(work).unwrap().group_name(), Some("Team"));

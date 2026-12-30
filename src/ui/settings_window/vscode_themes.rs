@@ -82,13 +82,13 @@ pub(super) struct ThemeBrowser {
     revision: u64,
     searching: bool,
     error: Option<SharedString>,
-    /// `Extension::key`s being downloaded.
+    /// `Extension::version_key`s being downloaded.
     installing: HashSet<String>,
     importing: bool,
     search_task: Option<Task<()>>,
     /// Keyed by icon URL; kept across searches.
     icons: HashMap<String, Icon>,
-    /// Keyed by `Extension::key`; kept across searches.
+    /// Keyed by `Extension::version_key`; kept across searches.
     previews: HashMap<String, Preview>,
     /// The result whose preview is open.
     previewing: Option<String>,
@@ -271,6 +271,7 @@ pub(super) trait ThemeBrowserUi: ThemeHost {
             self,
             SEARCH_INPUT.into(),
             &query,
+            true,
             crate::i18n::tr("search-color-themes").into(),
             false,
             false,
@@ -370,23 +371,39 @@ pub(super) trait ThemeBrowserUi: ThemeHost {
             .map(|results| {
                 let mut rows = Vec::with_capacity(results.len() * 2);
                 for (index, extension) in results.iter().enumerate() {
-                    let installed_version =
-                        installed.iter().find_map(|theme| match &theme.source {
-                            ThemeSource::OpenVsx {
-                                namespace,
-                                name,
-                                version,
-                            } if namespace.eq_ignore_ascii_case(&extension.namespace)
-                                && name.eq_ignore_ascii_case(&extension.name) =>
-                            {
-                                Some(version.clone())
+                    let mut current = 0;
+                    let mut previous = false;
+                    for theme in installed.iter() {
+                        if let ThemeSource::OpenVsx {
+                            namespace,
+                            name,
+                            version,
+                        } = &theme.source
+                            && namespace.eq_ignore_ascii_case(&extension.namespace)
+                            && name.eq_ignore_ascii_case(&extension.name)
+                        {
+                            if version == &extension.version {
+                                current += 1;
+                            } else {
+                                previous = true;
                             }
-                            _ => None,
-                        });
-                    let key = extension.key();
+                        }
+                    }
+                    let key = extension.version_key();
+                    let expected = match self.theme_browser().previews.get(&key) {
+                        Some(Preview::Ready(themes)) => Some(themes.len()),
+                        _ => extension.theme_count,
+                    };
+                    let complete = package_complete(current, expected);
                     let installing = self.theme_browser().installing.contains(&key);
-                    let row =
-                        self.open_vsx_row(k, index, extension, installed_version, installing, cx);
+                    let row = self.open_vsx_row(
+                        k,
+                        index,
+                        extension,
+                        (previous, complete),
+                        installing,
+                        cx,
+                    );
                     let open = self.theme_browser().previewing.as_deref() == Some(key.as_str());
                     let panel_key = fx::key(("open-vsx-preview", key.as_str()));
                     let panel = kit::collapsible(k, panel_key, open, |k| {
@@ -435,22 +452,24 @@ pub(super) trait ThemeBrowserUi: ThemeHost {
         k: &mut Kit,
         index: usize,
         extension: &open_vsx::Extension,
-        installed_version: Option<String>,
+        (previous, up_to_date): (bool, bool),
         installing: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = extension.key();
+        let key = extension.version_key();
         let open = self.theme_browser().previewing.as_deref() == Some(key.as_str());
         let turn =
             k.fx.toggle(fx::key(("open-vsx-caret", key.as_str())), open, fx::NORMAL);
         let theme = &k.theme;
         let id = format!("open-vsx-{key}");
-        let up_to_date = installed_version.as_deref() == Some(extension.version.as_str());
-        let (label, accent) = match (&installed_version, installing) {
-            (_, true) => (crate::i18n::tr("open-vsx-installing"), false),
-            (Some(_), false) if up_to_date => (crate::i18n::tr("open-vsx-installed"), false),
-            (Some(_), false) => (crate::i18n::tr("update"), true),
-            (None, false) => (crate::i18n::tr("open-vsx-install"), true),
+        let (label, accent) = if installing {
+            (crate::i18n::tr("open-vsx-installing"), false)
+        } else if up_to_date {
+            (crate::i18n::tr("open-vsx-installed"), false)
+        } else if previous {
+            (crate::i18n::tr("update"), true)
+        } else {
+            (crate::i18n::tr("open-vsx-install"), true)
         };
         let mut button = Button::new(format!("{id}-install"), label)
             .size(ButtonSize::Small)
@@ -467,12 +486,21 @@ pub(super) trait ThemeBrowserUi: ThemeHost {
                 this.install_from_open_vsx(target.clone(), cx)
             }))
             .render(k);
-        let meta = format!(
-            "{} · {} · v{}",
-            extension.namespace,
-            compact_count(extension.download_count),
-            extension.version
-        );
+        let meta = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(extension.namespace.clone())
+            .child(crate::ui::gui::mark::icon(
+                "download-simple-fill",
+                12.0,
+                theme.text_tertiary,
+            ))
+            .child(format!(
+                "{} · v{}",
+                compact_count(extension.download_count),
+                extension.version
+            ));
         let caret = div()
             .size(px(28.0))
             .flex_none()
@@ -636,7 +664,7 @@ pub(super) trait ThemeBrowserUi: ThemeHost {
         extension: &open_vsx::Extension,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let body = match self.theme_browser().previews.get(&extension.key()) {
+        let body = match self.theme_browser().previews.get(&extension.version_key()) {
             None | Some(Preview::Loading) => {
                 kit::caption(k, crate::i18n::tr("open-vsx-preview-loading"))
             }
@@ -681,7 +709,11 @@ pub(super) trait ThemeBrowserUi: ThemeHost {
                             .children(tiles),
                     )
                     .into_any_element();
-                kit::appear(k, format!("open-vsx-preview-{}", extension.key()), grid)
+                kit::appear(
+                    k,
+                    format!("open-vsx-preview-{}", extension.version_key()),
+                    grid,
+                )
             }
         };
         div().pb(px(14.0)).child(body).into_any_element()
@@ -729,7 +761,8 @@ pub(super) trait ThemeBrowserUi: ThemeHost {
         vscode: &Arc<VsCodeTheme>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let installed = vscode_themes::get(&vscode.id).is_some();
+        let installed =
+            vscode_themes::get(&vscode.id).is_some_and(|theme| theme.source == vscode.source);
         let installing = self
             .theme_browser()
             .installing
@@ -775,7 +808,7 @@ pub(super) trait ThemeBrowserUi: ThemeHost {
     }
 
     fn toggle_open_vsx_preview(&mut self, extension: open_vsx::Extension, cx: &mut Context<Self>) {
-        let key = extension.key();
+        let key = extension.version_key();
         let browser = self.theme_browser_mut();
         if browser.previewing.as_deref() == Some(key.as_str()) {
             browser.previewing = None;
@@ -804,9 +837,6 @@ pub(super) trait ThemeBrowserUi: ThemeHost {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let preview = match result {
-                    Ok(themes) if themes.is_empty() => {
-                        Preview::Failed(crate::i18n::tr("open-vsx-preview-empty").into())
-                    }
                     Ok(themes) => Preview::Ready(themes.into_iter().map(Arc::new).collect()),
                     Err(error) => {
                         eprintln!("Open VSX preview failed: {error:#}");
@@ -910,7 +940,7 @@ pub(super) trait ThemeBrowserUi: ThemeHost {
     }
 
     fn install_from_open_vsx(&mut self, extension: open_vsx::Extension, cx: &mut Context<Self>) {
-        let key = extension.key();
+        let key = extension.version_key();
         if !self.theme_browser_mut().installing.insert(key.clone()) {
             return;
         }
@@ -937,7 +967,19 @@ pub(super) trait ThemeBrowserUi: ThemeHost {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.theme_browser_mut().installing.remove(&key);
+                let browser = this.theme_browser_mut();
+                browser.installing.remove(&key);
+                // A search can succeed even if its manifest request failed.
+                // A completed install gives us the actual parsed theme count.
+                if let Ok(ids) = &result
+                    && let Some(hit) = browser
+                        .results
+                        .iter_mut()
+                        .flatten()
+                        .find(|hit| hit.version_key() == key)
+                {
+                    hit.theme_count = Some(ids.len());
+                }
                 this.finish_theme_install(result, cx);
             });
         })
@@ -1121,13 +1163,24 @@ fn rasterize_svg(bytes: &[u8]) -> Option<image::DynamicImage> {
     image::RgbaImage::from_raw(width, height, straight).map(image::DynamicImage::ImageRgba8)
 }
 
+/// Without a manifest or preview we cannot prove the full package is present.
+fn package_complete(installed: usize, expected: Option<usize>) -> bool {
+    installed > 0 && expected == Some(installed)
+}
+
+#[test]
+fn partial_packages_remain_installable() {
+    assert!(!package_complete(1, Some(2)));
+    assert!(!package_complete(1, None));
+    assert!(package_complete(2, Some(2)));
+}
+
 /// `1.2M`, `34K`, `512` downloads.
 fn compact_count(count: u64) -> String {
-    let arrow = "\u{2193}";
     match count {
-        0..=999 => format!("{arrow} {count}"),
-        1_000..=999_999 => format!("{arrow} {:.0}K", count as f64 / 1_000.0),
-        _ => format!("{arrow} {:.1}M", count as f64 / 1_000_000.0),
+        0..=999 => count.to_string(),
+        1_000..=999_999 => format!("{:.0}K", count as f64 / 1_000.0),
+        _ => format!("{:.1}M", count as f64 / 1_000_000.0),
     }
 }
 

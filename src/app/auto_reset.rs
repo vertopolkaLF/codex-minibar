@@ -68,6 +68,44 @@ fn dry_run_requested() -> bool {
     std::env::var_os("MINIBAR_AUTO_RESET_DRY_RUN").is_some_and(|value| value != "0")
 }
 
+// Persist only an opaque fingerprint, never account names or grant IDs.
+fn credit_key(instance: &ProviderInstance, limits: &RateLimits) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let expires_at = limits.next_reset_credit_expiration()?;
+    let identity = serde_json::to_vec(&(
+        instance.id.as_str(),
+        instance.credentials_revision,
+        limits
+            .quota_account
+            .as_ref()
+            .or(limits.account_name.as_ref()),
+        limits.next_expiring_credit_id(),
+        expires_at,
+    ))
+    .ok()?;
+    Some(format!("{:x}", Sha256::digest(identity)))
+}
+
+type SkippedCredits = HashMap<String, DateTime<Utc>>;
+
+fn load_skipped(path: &std::path::Path) -> anyhow::Result<SkippedCredits> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn save_skipped(path: &std::path::Path, skipped: &SkippedCredits) -> anyhow::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(
+        path.parent().unwrap_or_else(|| std::path::Path::new(".")),
+    )?;
+    serde_json::to_writer(&mut file, skipped)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
 pub(super) struct AutoReset {
     /// Snapshots sampled before this are cached from an earlier run. They may
     /// list a credit that is already spent, so they never trigger anything.
@@ -78,10 +116,9 @@ pub(super) struct AutoReset {
     dry_run: bool,
     /// Dry run only: the last logged planned time per provider.
     planned: HashMap<ProviderId, Option<DateTime<Utc>>>,
-    /// Credit expiry each provider was already warned about.
-    warned: HashMap<ProviderId, DateTime<Utc>>,
-    /// Credit expiry the user chose not to spend automatically.
-    skipped: HashMap<ProviderId, DateTime<Utc>>,
+    warned: HashMap<ProviderId, String>,
+    skipped: SkippedCredits,
+    skipped_path: Option<std::path::PathBuf>,
 }
 
 impl AutoReset {
@@ -90,6 +127,20 @@ impl AutoReset {
         if dry_run {
             crate::platform::logger::info("Automatic resets: dry run, no credit will be redeemed");
         }
+        let persisted = crate::platform::paths::config_dir().and_then(|dir| {
+            let path = dir.join("skipped-resets.json");
+            let skipped = load_skipped(&path)?;
+            Ok((path, skipped))
+        });
+        let (skipped_path, skipped) = match persisted {
+            Ok((path, skipped)) => (Some(path), skipped),
+            Err(error) => {
+                crate::platform::logger::info(format!(
+                    "Automatic resets disabled: cannot load skipped credits: {error:#}"
+                ));
+                (None, HashMap::new())
+            }
+        };
         Self {
             started_at: crate::quota::banked_reset::process_started_at(),
             next_check: Instant::now(),
@@ -98,7 +149,8 @@ impl AutoReset {
             dry_run,
             planned: HashMap::new(),
             warned: HashMap::new(),
-            skipped: HashMap::new(),
+            skipped,
+            skipped_path,
         }
     }
 
@@ -109,8 +161,11 @@ impl AutoReset {
         settings: &Settings,
         limits: &ProviderLimits,
         utc_now: DateTime<Utc>,
-    ) -> Vec<(ProviderId, i64)> {
+    ) -> Vec<(ProviderId, i64, String)> {
         let mut warnings = Vec::new();
+        if !settings.notifications.auto_reset_upcoming {
+            return warnings;
+        }
         for instance in settings.instances.iter().filter(|instance| {
             instance.enabled && instance.auto_reset && Capabilities::of(instance).auto_reset
         }) {
@@ -119,12 +174,16 @@ impl AutoReset {
             if limits.sampled_at < self.started_at {
                 continue;
             }
-            let Some((expires_at, at)) = upcoming(limits, settings.auto_reset_lead, utc_now) else {
+            let Some((_, at)) = upcoming(limits, settings.auto_reset_lead, utc_now) else {
                 continue;
             };
-            if self.warned.insert(provider, expires_at) != Some(expires_at) {
+            let Some(key) = credit_key(instance, limits) else {
+                continue;
+            };
+            if !self.skipped.contains_key(&key) && self.warned.get(&provider) != Some(&key) {
+                self.warned.insert(provider, key.clone());
                 let seconds = (at - utc_now).num_seconds().max(1);
-                warnings.push((provider, (seconds + 59) / 60));
+                warnings.push((provider, (seconds + 59) / 60, key));
             }
         }
         warnings
@@ -157,7 +216,7 @@ impl AutoReset {
             }
             if limits.sampled_at < self.started_at
                 || !due(limits, settings.auto_reset_lead, utc_now)
-                || self.skipped.get(&provider).copied() == limits.next_reset_credit_expiration()
+                || credit_key(instance, limits).is_none_or(|key| self.skipped.contains_key(&key))
                 || self
                     .last_attempt
                     .get(&provider)
@@ -192,37 +251,70 @@ impl AutoReset {
     }
 
     /// Applies the answers given on the warning notification.
-    fn apply_choices(&mut self, settings: &Settings, state: &Arc<AppState>) {
-        for choice in crate::quota::banked_reset::take_choices() {
+    fn apply_choices(
+        &mut self,
+        settings: &Settings,
+        state: &Arc<AppState>,
+        choices: impl IntoIterator<Item = (AutoResetChoice, Option<String>)>,
+    ) {
+        for (choice, announced) in choices {
+            let provider = match choice {
+                AutoResetChoice::Skip(provider) | AutoResetChoice::ApplyNow(provider) => provider,
+            };
+            let Some(instance) = settings.instance(provider).filter(|instance| {
+                instance.enabled && instance.auto_reset && Capabilities::of(instance).auto_reset
+            }) else {
+                continue;
+            };
+            let limits = state.current_provider_limits(provider);
+            let Some(key) = credit_key(instance, &limits) else {
+                continue;
+            };
+            if announced.is_some_and(|expected| expected != key)
+                || limits.sampled_at < self.started_at
+            {
+                continue;
+            }
+            let Some(expires_at) = limits
+                .next_reset_credit_expiration()
+                .filter(|expiry| *expiry > Utc::now())
+            else {
+                continue;
+            };
             match choice {
-                AutoResetChoice::Skip(provider) => {
-                    let limits = state.current_limits();
-                    if let Some(expires_at) = limits.get(provider).next_reset_credit_expiration() {
+                AutoResetChoice::Skip(_) => {
+                    self.skipped.retain(|_, expiry| *expiry > Utc::now());
+                    self.skipped.insert(key, expires_at);
+                    if let Some(path) = &self.skipped_path
+                        && let Err(error) = save_skipped(path, &self.skipped)
+                    {
                         crate::platform::logger::info(format!(
-                            "{} automatic reset skipped for the credit expiring at {expires_at}",
-                            provider.qualified_name()
+                            "Failed to save skipped credit: {error:#}"
                         ));
-                        self.skipped.insert(provider, expires_at);
+                        crate::surfaces::notifications::show_error(
+                            &provider.qualified_name(),
+                            &error.to_string(),
+                        );
                     }
                 }
-                AutoResetChoice::ApplyNow(provider) => {
-                    let Some(instance) = settings.instance(provider).filter(|instance| {
-                        instance.enabled && Capabilities::of(instance).auto_reset
-                    }) else {
-                        continue;
-                    };
-                    if !self.running.lock().unwrap().insert(provider) {
+                AutoResetChoice::ApplyNow(_) => {
+                    if self.skipped.contains_key(&key)
+                        || !self.running.lock().unwrap().insert(provider)
+                    {
                         continue;
                     }
                     self.last_attempt.insert(provider, Instant::now());
-                    self.spawn_attempt(instance.clone(), state, true);
+                    self.spawn_attempt(instance.clone(), &limits, state, true);
                 }
             }
         }
     }
 
     pub(super) fn poll(&mut self, settings: &Settings, state: &Arc<AppState>) {
-        self.apply_choices(settings, state);
+        if self.skipped_path.is_none() {
+            return;
+        }
+        self.apply_choices(settings, state, crate::quota::banked_reset::take_choices());
         let now = Instant::now();
         if now < self.next_check {
             return;
@@ -238,48 +330,57 @@ impl AutoReset {
         }
         let limits = state.current_limits();
         let utc_now = Utc::now();
-        let warnings = self.take_warnings(settings, &limits, utc_now);
-        if settings.notifications.auto_reset_upcoming {
-            for (provider, minutes) in warnings {
-                use crate::surfaces::notifications::{
-                    LimitFocus, Notification, NotificationAction, NotificationKind,
-                };
-                crate::platform::logger::info(format!(
-                    "{} automatic reset in {minutes} min",
-                    provider.qualified_name()
-                ));
-                // The quotas show what the reset is about to clear.
-                crate::surfaces::notifications::notify(
-                    Notification::limit(
-                        NotificationKind::Warning,
-                        &crate::i18n::format(
-                            "banked-reset-applies-in-minutes",
-                            &[("minutes", minutes.to_string())],
-                        ),
-                        &provider.qualified_name(),
-                        provider,
-                        limits.get(provider),
-                        LimitFocus::Primary,
-                    )
-                    .with_action(
-                        crate::i18n::tr("apply-reset-now"),
-                        NotificationAction::AutoReset(AutoResetChoice::ApplyNow(provider)),
-                    )
-                    .with_action(
-                        crate::i18n::tr("skip-automatic-reset"),
-                        NotificationAction::AutoReset(AutoResetChoice::Skip(provider)),
+        for (provider, minutes, key) in self.take_warnings(settings, &limits, utc_now) {
+            use crate::surfaces::notifications::{
+                LimitFocus, Notification, NotificationAction, NotificationKind,
+            };
+            crate::platform::logger::info(format!(
+                "{} automatic reset in {minutes} min",
+                provider.qualified_name()
+            ));
+            // The quotas show what the reset is about to clear.
+            crate::surfaces::notifications::notify(
+                Notification::limit(
+                    NotificationKind::Warning,
+                    &crate::i18n::format(
+                        "banked-reset-applies-in-minutes",
+                        &[("minutes", minutes.to_string())],
                     ),
-                );
-            }
+                    &provider.qualified_name(),
+                    provider,
+                    limits.get(provider),
+                    LimitFocus::Primary,
+                )
+                .with_action(
+                    crate::i18n::tr("apply-reset-now"),
+                    NotificationAction::AnnouncedReset(
+                        AutoResetChoice::ApplyNow(provider),
+                        key.clone(),
+                    ),
+                )
+                .with_action(
+                    crate::i18n::tr("skip-automatic-reset"),
+                    NotificationAction::AnnouncedReset(AutoResetChoice::Skip(provider), key),
+                ),
+            );
         }
         for instance in self.take_due(settings, &limits, now, utc_now) {
-            self.spawn_attempt(instance, state, false);
+            let sample = limits.get(instance.provider_id());
+            self.spawn_attempt(instance, sample, state, false);
         }
     }
 
     /// Redeems off-thread. `manual` attempts come from "Apply now" and report
     /// every outcome; scheduled ones stay quiet unless the reset applied.
-    fn spawn_attempt(&self, instance: ProviderInstance, state: &Arc<AppState>, manual: bool) {
+    fn spawn_attempt(
+        &self,
+        instance: ProviderInstance,
+        sample: &RateLimits,
+        state: &Arc<AppState>,
+        manual: bool,
+    ) {
+        let expected = credit_key(&instance, sample);
+        let grant = sample.next_expiring_credit_id().map(str::to_owned);
         use crate::surfaces::notifications::{NotificationKind, show_kind};
         let provider = instance.provider_id();
         let running = Arc::clone(&self.running);
@@ -302,18 +403,22 @@ impl AutoReset {
                 running.lock().unwrap().remove(&provider);
                 return;
             }
+            let current = state.current_provider_limits(provider);
+            if expected.is_none()
+                || credit_key(&instance, &current) != expected
+                || current
+                    .next_reset_credit_expiration()
+                    .is_none_or(|expiry| expiry <= Utc::now())
+                || current.available_reset_count() == 0
+            {
+                running.lock().unwrap().remove(&provider);
+                return;
+            }
             crate::platform::logger::info(if manual {
                 format!("{name} applying banked reset from the notification")
             } else {
                 format!("{name} banked reset expires soon; applying it automatically")
             });
-            // Spend the credit the schedule is about: the one expiring first,
-            // which need not be the provider's default pick.
-            let grant = state
-                .current_limits()
-                .get(provider)
-                .next_expiring_credit_id()
-                .map(str::to_owned);
             let result = crate::providers::drivers::consume_reset(&instance, grant.as_deref());
             match &result {
                 Ok((Outcome::Reset, _)) => {
@@ -405,6 +510,7 @@ mod tests {
             planned: HashMap::new(),
             warned: HashMap::new(),
             skipped: HashMap::new(),
+            skipped_path: None,
         }
     }
 
@@ -437,8 +543,40 @@ mod tests {
         let settings = settings_with(codex);
         let soon = limits(40, chrono::Duration::minutes(10), utc);
         let mut auto = scheduler();
-        auto.skipped
-            .insert(provider, soon.next_reset_credit_expiration().unwrap());
+        let key = credit_key(&settings.instances[0], &soon).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("skips.json");
+        auto.skipped_path = Some(path.clone());
+        let state = Arc::new(crate::app::state::idle_state());
+        *state.limits.lock().unwrap() = ProviderLimits::from_entries([(provider, soon.clone())]);
+        let stale = credit_key(
+            &settings.instances[0],
+            &limits(40, chrono::Duration::minutes(1), utc),
+        );
+        auto.apply_choices(
+            &settings,
+            &state,
+            [(AutoResetChoice::Skip(provider), stale)],
+        );
+        assert!(
+            auto.skipped.is_empty(),
+            "an old warning must not cancel a newer credit"
+        );
+        auto.apply_choices(
+            &settings,
+            &state,
+            [(AutoResetChoice::Skip(provider), Some(key.clone()))],
+        );
+        let mut auto = AutoReset {
+            skipped: load_skipped(&path).unwrap(),
+            ..scheduler()
+        };
+        let mut changed = soon.clone();
+        changed.quota_account = Some("other".into());
+        assert_ne!(credit_key(&settings.instances[0], &changed).unwrap(), key);
+        let mut relogin = settings.instances[0].clone();
+        relogin.credentials_revision += 1;
+        assert_ne!(credit_key(&relogin, &soon).unwrap(), key);
         let now = Instant::now();
         let skipped = ProviderLimits::from_entries([(provider, soon)]);
         assert!(auto.take_due(&settings, &skipped, now, utc).is_empty());
@@ -454,17 +592,24 @@ mod tests {
         let utc = Utc::now();
         let codex = instance(ProviderKind::Codex, true, true);
         let provider = codex.provider_id();
-        let settings = settings_with(codex);
-        // Lead is 30 minutes, so the reset is planned 11 minutes from now.
+        let mut settings = settings_with(codex);
+        settings.notifications.auto_reset_upcoming = true;
         let at =
             |expires_in| ProviderLimits::from_entries([(provider, limits(40, expires_in, utc))]);
         let mut auto = scheduler();
         let early = at(chrono::Duration::minutes(42));
         assert!(auto.take_warnings(&settings, &early, utc).is_empty());
         let soon = at(chrono::Duration::minutes(39));
+        settings.notifications.auto_reset_upcoming = false;
+        assert!(auto.take_warnings(&settings, &soon, utc).is_empty());
+        settings.notifications.auto_reset_upcoming = true;
         assert_eq!(
             auto.take_warnings(&settings, &soon, utc),
-            vec![(provider, 9)]
+            vec![(
+                provider,
+                9,
+                credit_key(&settings.instances[0], soon.get(provider)).unwrap()
+            )]
         );
         assert!(auto.take_warnings(&settings, &soon, utc).is_empty());
         // Already due: the reset itself is the notification.

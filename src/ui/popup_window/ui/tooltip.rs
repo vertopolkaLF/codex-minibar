@@ -50,6 +50,33 @@ pub(super) struct ChartTip {
     /// `(icon, label, amount, icon color)` for each visible provider.
     pub(super) rows: Vec<(&'static str, String, String, Hsla)>,
     pub(super) total: String,
+    pub(super) page: usize,
+}
+
+impl ChartTip {
+    fn page_size(height: f32) -> usize {
+        (((height - 2.0 * EDGE_INSET - 90.0) / 22.0).floor() as usize).max(1)
+    }
+
+    pub(super) fn scroll(&mut self, height: f32, delta: f32) -> bool {
+        let pages = self.rows.len().div_ceil(Self::page_size(height));
+        if pages <= 1 || delta == 0.0 {
+            return false;
+        }
+        self.page = super::activity::next_page(self.page, pages, delta);
+        true
+    }
+
+    fn show_page(&mut self, height: f32) {
+        let size = Self::page_size(height);
+        let pages = self.rows.len().div_ceil(size);
+        if pages > 1 {
+            let page = self.page.min(pages - 1);
+            self.title = format!("{} ? {}/{}", self.title, page + 1, pages);
+            self.rows.truncate((page + 1) * size);
+            self.rows.drain(..page * size);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -91,34 +118,28 @@ fn dot(color: Hsla) -> gpui::Div {
 impl PopupRoot {
     /// Estimated tooltip size (DIP), used to clamp the bubble in the capsule.
     fn tip_size(&self, content: &TipContent, window: &Window) -> (f32, f32) {
-        let measure = |text: &str, size: f32| -> f32 {
-            let run = gpui::TextRun {
-                len: text.len(),
-                font: gpui::font(self.palette.font_family.clone()),
-                color: self.palette.text_primary,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            f32::from(
-                window
-                    .text_system()
-                    .shape_line(SharedString::from(text.to_owned()), px(size), &[run], None)
-                    .width,
+        let measure = |text: &str, size: f32| {
+            crate::ui::gui::measure_text(
+                window.text_system(),
+                self.palette.font_family.clone(),
+                size,
+                FontWeight::NORMAL,
+                text,
             )
         };
         match content {
             TipContent::Text(text) | TipContent::AboveCard { text, .. } => {
-                let widest = text
-                    .lines()
-                    .map(|line| measure(line, 12.0))
-                    .fold(0.0_f32, f32::max);
-                let width = widest.min(TEXT_MAX_WIDTH);
-                let wrapped: usize = text
-                    .lines()
-                    .map(|line| (measure(line, 12.0) / TEXT_MAX_WIDTH).ceil().max(1.0) as usize)
-                    .sum();
-                (width + 18.0, wrapped.max(1) as f32 * 16.0 + 12.0)
+                let mut widest = 0.0_f32;
+                let mut wrapped = 0;
+                for line in text.lines() {
+                    let width = measure(line, 12.0);
+                    widest = widest.max(width);
+                    wrapped += (width / TEXT_MAX_WIDTH).ceil().max(1.0) as usize;
+                }
+                (
+                    widest.min(TEXT_MAX_WIDTH) + 18.0,
+                    wrapped.max(1) as f32 * 16.0 + 12.0,
+                )
             }
             TipContent::Activity(ActivityTip::Usage { title, series, .. }) => (
                 (measure(title, 14.0) + 32.0).max(230.0),
@@ -177,10 +198,14 @@ impl PopupRoot {
         if !ready || reveal <= 0.001 {
             return None;
         }
-        let content = tip.content.clone();
+        let mut content = tip.content.clone();
+        if let TipContent::Chart(chart) = &mut content {
+            chart.show_page(capsule_height);
+        }
         let anchor = tip.anchor;
         let follows_cursor = !tip.delayed;
         let (width, height) = self.tip_size(&content, window);
+        let width = width.min((capsule_width - 2.0 * EDGE_INSET).max(1.0));
         let above_card = matches!(content, TipContent::AboveCard { .. });
         let cursor = if let TipContent::AboveCard { top_center, .. } = &content {
             top_center.get()
@@ -247,6 +272,15 @@ impl PopupRoot {
         } else {
             bubble.top(self.capsule_origin.y + px(top) + slide)
         };
+        let chart_bubble = |bubble: gpui::Div| {
+            bubble
+                .w(px(width))
+                .px(px(14.0))
+                .py(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+        };
         let element = match content {
             TipContent::AboveCard { text, .. } => bubble
                 .max_w(px(TEXT_MAX_WIDTH + 18.0))
@@ -294,18 +328,12 @@ impl PopupRoot {
                             .items_center()
                             .gap(px(8.0))
                             .child(dot(color))
-                            .child(caption(label, palette.text_secondary)),
+                            .child(nowrap(caption(label, palette.text_secondary)).min_w_0()),
                         amount,
                         palette.accent_text,
                     ));
                 }
-                bubble
-                    .w(px(width))
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
+                chart_bubble(bubble)
                     .child(components::body_strong(title, palette.text_primary))
                     .child(
                         div()
@@ -399,13 +427,7 @@ impl PopupRoot {
                 if let Some(footer) = footer {
                     body = body.child(caption(footer, palette.text_secondary));
                 }
-                bubble
-                    .w(px(width))
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
+                chart_bubble(bubble)
                     .child(nowrap(components::body_strong(title, palette.text_primary)))
                     .child(body)
             }
@@ -419,7 +441,7 @@ impl PopupRoot {
                             .items_center()
                             .gap(px(8.0))
                             .child(crate::ui::gui::mark::icon(icon, 14.0, color))
-                            .child(caption(label, palette.text_secondary)),
+                            .child(nowrap(caption(label, palette.text_secondary)).min_w_0()),
                         amount,
                         palette.accent_text,
                     ));
@@ -429,17 +451,40 @@ impl PopupRoot {
                     chart.total,
                     palette.accent_text,
                 ));
-                bubble
-                    .w(px(width))
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(components::body_strong(chart.title, palette.text_primary))
+                chart_bubble(bubble)
+                    .child(nowrap(components::body_strong(
+                        chart.title,
+                        palette.text_primary,
+                    )))
                     .child(list)
             }
         };
         Some(element.into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chart_tip_preserves_total_and_reaches_last_provider() {
+        let mut chart = ChartTip {
+            title: "Today".into(),
+            total: "55".into(),
+            page: 0,
+            rows: (1..=10)
+                .map(|id| ("", id.to_string(), id.to_string(), gpui::black()))
+                .collect(),
+        };
+        let height = 180.0;
+        assert_eq!(ChartTip::page_size(height), 3);
+        for _ in 0..4 {
+            assert!(chart.scroll(height, -1.0));
+        }
+        chart.show_page(height);
+        assert_eq!(chart.rows.len(), 1);
+        assert_eq!(chart.rows[0].1, "10");
+        assert_eq!(chart.total, "55");
     }
 }

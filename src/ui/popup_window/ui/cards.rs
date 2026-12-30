@@ -71,7 +71,69 @@ enum AccountNameWidth {
     Fixed(f32),
 }
 
+struct LimitDisplay {
+    label: String,
+    progress: f32,
+    show_reset: bool,
+    exhausted: bool,
+    merged: Option<MergedLimit>,
+    overlay_segment: Option<(f32, Hsla)>,
+    pace: Option<crate::quota::limits::PaceTip>,
+}
+
+fn short_percentage(limit: &LimitWindow, disabled: bool, style: CardStyle) -> String {
+    let percent = if disabled {
+        None
+    } else if style.show_used_percentage {
+        limit.used_percent
+    } else {
+        limit.remaining_percent()
+    };
+    percent.map_or_else(|| "–".to_owned(), |value| format!("{value}%"))
+}
+
 impl PopupRoot {
+    fn limit_display(
+        &mut self,
+        key: &str,
+        limit: &LimitWindow,
+        disabled: bool,
+        overlay: Option<&LimitOverlay<'_>>,
+        style: CardStyle,
+    ) -> LimitDisplay {
+        let (label, progress, show_reset, exhausted) =
+            limit_card_presentation(limit, style.show_used_percentage, disabled);
+        let merged = self.limit_overlay(
+            key,
+            limit,
+            overlay,
+            progress,
+            disabled,
+            style.show_used_percentage,
+        );
+        let overlay_segment = merged
+            .as_ref()
+            .map(|merged| (merged.progress, merged.color));
+        let progress = self.fx.value(
+            fx::key(("limit-progress", key)),
+            progress as f32,
+            fx::NORMAL,
+        );
+        let pace = (style.show_usage_pace && !exhausted)
+            .then(|| limit.pace_tip(style.show_used_percentage, Utc::now()))
+            .flatten();
+
+        LimitDisplay {
+            label,
+            progress,
+            show_reset,
+            exhausted,
+            merged,
+            overlay_segment,
+            pace,
+        }
+    }
+
     /// Compare against the final laid-out label width, not a guessed number
     /// of characters. Only a genuinely clipped name gets a full-value tip.
     fn account_name_label(
@@ -166,17 +228,6 @@ impl PopupRoot {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let style = self.card_style();
-        self.render_cards_styled(cards, surface, style, window, cx)
-    }
-
-    fn render_cards_styled(
-        &mut self,
-        cards: &[Card<'_>],
-        surface: PopupSurface,
-        style: CardStyle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
         let inner_width = self.card_inner_width(surface);
         self.render_cards_styled_with_width(
             cards,
@@ -350,14 +401,9 @@ impl PopupRoot {
                 provider,
                 limits,
                 expansion_key,
-            } => self.render_banked_resets(
-                *provider,
-                limits,
-                expansion_key,
-                self.card_inner_width(surface),
-                window,
-                cx,
-            ),
+            } => {
+                self.render_banked_resets(*provider, limits, expansion_key, inner_width, window, cx)
+            }
             Card::QuotaHistory {
                 provider,
                 title,
@@ -714,30 +760,6 @@ impl PopupRoot {
                         cx,
                     ));
                 }
-                Card::BankedResets {
-                    provider: card_provider,
-                    limits,
-                    expansion_key,
-                } => {
-                    flush_rings(&mut out, &mut rings, paired);
-                    let card_el = self.render_banked_resets(
-                        *card_provider,
-                        limits,
-                        expansion_key,
-                        inner_width,
-                        window,
-                        cx,
-                    );
-                    out.push(self.wrap_editable_home_card(
-                        super::home::HomeBrickTarget::Provider(provider),
-                        crate::providers::registry::resets_brick_id(provider.kind()),
-                        expansion_key.clone(),
-                        card_el,
-                        false,
-                        window,
-                        cx,
-                    ));
-                }
                 _ => {
                     flush_rings(&mut out, &mut rings, paired);
                     out.push(self.render_card_with_width(
@@ -988,35 +1010,15 @@ impl PopupRoot {
         style: CardStyle,
     ) -> AnyElement {
         let palette = self.palette.clone();
-        let (_, progress, show_reset, exhausted) =
-            limit_card_presentation(limit, style.show_used_percentage, disabled);
-        let merged = self.limit_overlay(
-            key,
-            limit,
-            overlay,
+        let LimitDisplay {
             progress,
-            disabled,
-            style.show_used_percentage,
-        );
-        let overlay_segment = merged
-            .as_ref()
-            .map(|merged| (merged.progress, merged.color));
-        let progress = self.fx.value(
-            fx::key(("limit-progress", key)),
-            progress as f32,
-            fx::NORMAL,
-        );
-        let pace = (style.show_usage_pace && !exhausted)
-            .then(|| limit.pace_tip(style.show_used_percentage, Utc::now()))
-            .flatten();
-        let percent = if disabled {
-            None
-        } else if style.show_used_percentage {
-            limit.used_percent
-        } else {
-            limit.remaining_percent()
-        };
-        let value = percent.map_or_else(|| "–".to_owned(), |value| format!("{value}%"));
+            show_reset,
+            merged,
+            overlay_segment,
+            pace,
+            ..
+        } = self.limit_display(key, limit, disabled, overlay, style);
+        let value = short_percentage(limit, disabled, style);
         let accent = palette.accent;
         let marker = palette.pace_marker;
         let pace_percent = pace.map(|pace| pace.percent as f32);
@@ -1113,35 +1115,15 @@ impl PopupRoot {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = self.palette.clone();
-        let (_, progress, show_reset, exhausted) =
-            limit_card_presentation(limit, style.show_used_percentage, disabled);
-        let merged = self.limit_overlay(
-            key,
-            limit,
-            overlay,
+        let LimitDisplay {
             progress,
-            disabled,
-            style.show_used_percentage,
-        );
-        let overlay_segment = merged
-            .as_ref()
-            .map(|merged| (merged.progress, merged.color));
-        let progress = self.fx.value(
-            fx::key(("limit-progress", key)),
-            progress as f32,
-            fx::NORMAL,
-        );
-        let pace = (style.show_usage_pace && !exhausted)
-            .then(|| limit.pace_tip(style.show_used_percentage, Utc::now()))
-            .flatten();
-        let percent = if disabled {
-            None
-        } else if style.show_used_percentage {
-            limit.used_percent
-        } else {
-            limit.remaining_percent()
-        };
-        let value = percent.map_or_else(|| "–".to_owned(), |value| format!("{value}%"));
+            show_reset,
+            merged,
+            overlay_segment,
+            pace,
+            ..
+        } = self.limit_display(key, limit, disabled, overlay, style);
+        let value = short_percentage(limit, disabled, style);
         let header = div()
             .flex()
             .flex_row()
@@ -1471,28 +1453,15 @@ impl PopupRoot {
         window: &Window,
     ) -> AnyElement {
         let palette = self.palette.clone();
-        let (label, progress, show_reset, exhausted) =
-            limit_card_presentation(limit, style.show_used_percentage, disabled);
-        let merged = self.limit_overlay(
-            key,
-            limit,
-            overlay,
+        let LimitDisplay {
+            label,
             progress,
-            disabled,
-            style.show_used_percentage,
-        );
-        let overlay_segment = merged
-            .as_ref()
-            .map(|merged| (merged.progress, merged.color));
-        // Values glide when a poll moves them instead of jumping.
-        let progress = self.fx.value(
-            fx::key(("limit-progress", key)),
-            progress as f32,
-            fx::NORMAL,
-        );
-        let pace = (style.show_usage_pace && !exhausted)
-            .then(|| limit.pace_tip(style.show_used_percentage, Utc::now()))
-            .flatten();
+            show_reset,
+            exhausted,
+            merged,
+            overlay_segment,
+            pace,
+        } = self.limit_display(key, limit, disabled, overlay, style);
         let secondary = palette.text_secondary;
         let metrics = self.metrics(window);
         let title_width = metrics.caption(title);
@@ -1634,12 +1603,7 @@ impl PopupRoot {
         let mut metadata = div().flex().flex_col().items_end();
         let mut metadata_width: f32 = 0.0;
         if let Some(expires) = limit.resets_at {
-            let local = expires.with_timezone(&Local);
-            let date = format!(
-                "{}, {}",
-                crate::i18n::month_day(local),
-                TimeFormat::current().format_hm(local)
-            );
+            let date = format_date(expires);
             metadata_width = metrics.caption(&date);
             metadata = metadata.child(card_metadata(date, &palette));
             if available {
@@ -1685,36 +1649,13 @@ impl PopupRoot {
                 ))
         };
 
-        if style.compact {
-            let mut element = card(&palette).relative().overflow_hidden();
-            if available {
-                for layer in
-                    components::compact_progress_layers(progress, None, 0, palette.accent, &palette)
-                {
-                    element = element.child(layer);
-                }
-            }
-            return element
-                .child(div().relative().p(px(12.0)).child(content))
-                .into_any_element();
-        }
-        let mut element = card(&palette)
-            .overflow_hidden()
-            .p(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(content);
-        if available {
-            element = element.child(components::progress_track(
-                progress,
-                None,
-                0,
-                palette.accent,
-                &palette,
-            ));
-        }
-        element.into_any_element()
+        progress_card(
+            &palette,
+            content,
+            available.then_some(progress),
+            style.compact,
+            true,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1850,8 +1791,7 @@ impl PopupRoot {
                     .filter(|limit| *limit > 0)
                     .map(|limit| {
                         let used = if has_live_usage {
-                            (spending.used_microusd.min(limit) as f64 / limit as f64 * 100.0)
-                                .clamp(0.0, 100.0)
+                            spending.used_microusd.min(limit) as f64 / limit as f64 * 100.0
                         } else {
                             0.0
                         };
@@ -1867,35 +1807,7 @@ impl PopupRoot {
                 self.fx
                     .value(fx::key(("spend-progress", key)), value as f32, fx::NORMAL)
             });
-        if style.compact {
-            let mut element = card(&palette).relative().overflow_hidden();
-            if let Some(progress) = progress {
-                for layer in
-                    components::compact_progress_layers(progress, None, 0, palette.accent, &palette)
-                {
-                    element = element.child(layer);
-                }
-            }
-            return element
-                .child(div().relative().p(px(12.0)).child(header))
-                .into_any_element();
-        }
-        let mut element = card(&palette)
-            .p(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(header);
-        if let Some(progress) = progress {
-            element = element.child(components::progress_track(
-                progress,
-                None,
-                0,
-                palette.accent,
-                &palette,
-            ));
-        }
-        element.into_any_element()
+        progress_card(&palette, header, progress, style.compact, false)
     }
 
     fn render_delete_button(
@@ -1956,14 +1868,6 @@ impl PopupRoot {
         let count = limits.available_reset_count();
         let count_label =
             crate::i18n::format("count-banked-resets", &[("count", count.to_string())]);
-        let format_date = |at: DateTime<Utc>| {
-            let local = at.with_timezone(&Local);
-            format!(
-                "{}, {}",
-                crate::i18n::month_day(local),
-                TimeFormat::current().format_hm(local)
-            )
-        };
         // The nearest expiry sits inline after the count as a clock and
         // countdown; hovering it shows the full expiry date and time.
         let expiration_at = limits.next_reset_credit_expiration();
@@ -2062,6 +1966,19 @@ impl PopupRoot {
                 .filter(|credit| credit.description.is_some())
                 .count()
                 > 1;
+        let reset_button = |id: String, label: &'static str, selected: bool, hover: f32| {
+            div()
+                .id(eid(id))
+                .flex_none()
+                .px(px(12.0))
+                .py(px(5.0))
+                .rounded(px(palette.control_radius))
+                .bg(palette
+                    .accent
+                    .opacity(if selected { 0.26 } else { 0.14 + 0.1 * hover }))
+                .opacity(if busy { 0.6 } else { 1.0 })
+                .child(nowrap(components::body_strong(label, palette.accent_text)))
+        };
         let header_content = if can_use || busy {
             // The action sits on the trailing edge. When the full label does
             // not fit beside the title (long translations), it shortens to
@@ -2083,24 +2000,13 @@ impl PopupRoot {
                 can_use && !busy && self.hovered(button_id),
                 fx::FASTER,
             );
-            let mut button = div()
-                .id(eid(format!("use-reset-{expansion_key}")))
-                .flex_none()
-                .px(px(12.0))
-                .py(px(5.0))
-                .rounded(px(palette.control_radius))
-                .bg(palette.accent.opacity(if confirm_grant == Some(None) {
-                    0.26
-                } else {
-                    0.14 + 0.1 * button_hover
-                }))
-                .child(components::nowrap(components::body_strong(
-                    label,
-                    palette.accent_text,
-                )));
-            if busy {
-                button = button.opacity(0.6);
-            } else if choosable {
+            let mut button = reset_button(
+                format!("use-reset-{expansion_key}"),
+                label,
+                confirm_grant == Some(None),
+                button_hover,
+            );
+            if !busy && choosable {
                 let key = expansion_key.to_owned();
                 button = button
                     .cursor_pointer()
@@ -2110,7 +2016,7 @@ impl PopupRoot {
                         this.open_reset_card = Some(key.clone());
                         cx.notify();
                     }));
-            } else if can_use {
+            } else if !busy && can_use {
                 button = button
                     .cursor_pointer()
                     .on_hover(self.hover_listener(button_id, None, cx))
@@ -2288,22 +2194,13 @@ impl PopupRoot {
                             !busy && self.hovered(button_id),
                             fx::FASTER,
                         );
-                        let mut button = div()
-                            .id(eid(format!("use-reset-{expansion_key}-{grant}")))
-                            .flex_none()
-                            .px(px(12.0))
-                            .py(px(5.0))
-                            .rounded(px(palette.control_radius))
-                            .bg(palette.accent.opacity(if selected {
-                                0.26
-                            } else {
-                                0.14 + 0.1 * hover
-                            }))
-                            .child(components::nowrap(components::body_strong(
-                                row_button_label,
-                                palette.accent_text,
-                            )));
-                        if busy {
+                        let mut button = reset_button(
+                            format!("use-reset-{expansion_key}-{grant}"),
+                            row_button_label,
+                            selected,
+                            hover,
+                        );
+                        if !busy {
                             button = button.opacity(0.6);
                         } else {
                             button = button
@@ -3047,6 +2944,57 @@ fn overlay_legend(legend: String, color: Hsla, palette: &super::theme::Palette) 
 
 fn theme_gray() -> gpui::Hsla {
     crate::ui::gui::color::rgb8((138, 138, 138))
+}
+
+fn format_date(at: DateTime<Utc>) -> String {
+    let local = at.with_timezone(&Local);
+    format!(
+        "{}, {}",
+        crate::i18n::month_day(local),
+        TimeFormat::current().format_hm(local)
+    )
+}
+
+fn progress_card(
+    palette: &super::theme::Palette,
+    content: Div,
+    progress: Option<f32>,
+    compact: bool,
+    clip: bool,
+) -> AnyElement {
+    if compact {
+        let mut element = card(palette).relative().overflow_hidden();
+        if let Some(progress) = progress {
+            for layer in
+                components::compact_progress_layers(progress, None, 0, palette.accent, palette)
+            {
+                element = element.child(layer);
+            }
+        }
+        return element
+            .child(div().relative().p(px(12.0)).child(content))
+            .into_any_element();
+    }
+    let mut element = card(palette);
+    if clip {
+        element = element.overflow_hidden();
+    }
+    element = element
+        .p(px(12.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(content);
+    if let Some(progress) = progress {
+        element = element.child(components::progress_track(
+            progress,
+            None,
+            0,
+            palette.accent,
+            palette,
+        ));
+    }
+    element.into_any_element()
 }
 
 #[cfg(test)]

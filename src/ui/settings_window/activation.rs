@@ -40,18 +40,6 @@ fn weekday_labels() -> [&'static str; 7] {
     ]
 }
 
-/// Enabled instances that can start sessions with their own login.
-fn activation_providers(instances: &[ProviderInstance]) -> Vec<ProviderId> {
-    instances
-        .iter()
-        .filter(|instance| {
-            instance.enabled
-                && crate::providers::instances::Capabilities::of(instance).auto_activation
-        })
-        .map(ProviderInstance::provider_id)
-        .collect()
-}
-
 fn provider_choices(
     instances: &[ProviderInstance],
     current: Option<ProviderId>,
@@ -64,6 +52,10 @@ fn provider_choices(
         })
         .map(ProviderInstance::provider_id)
         .collect()
+}
+
+fn show_provider_selector(choices: &[ProviderId], current: Option<ProviderId>) -> bool {
+    !choices.is_empty() && (choices.len() > 1 || choices.first().copied() != current)
 }
 
 pub(super) fn weekdays_summary(weekdays: &[u8]) -> String {
@@ -258,26 +250,31 @@ impl SettingsWindow {
                 let reason = Capabilities::reason(instance, Capability::AutoActivation);
                 let description = (!instance.enabled)
                     .then(|| SharedString::from(crate::i18n::tr("off-in-providers")));
+                let title = if descriptor.supports_secondary_activation {
+                    crate::i18n::format(
+                        "provider-pool-label",
+                        &[
+                            ("provider", provider.qualified_name()),
+                            ("pool", crate::i18n::tr("gemini-5h").to_owned()),
+                        ],
+                    )
+                } else {
+                    provider.qualified_name()
+                };
+                automatic.push(kit::toggle_row_with(
+                    k,
+                    format!("activation-auto-{}", instance.id),
+                    title,
+                    description.clone(),
+                    instance.auto_activation,
+                    reason.map(SharedString::from),
+                    Self::h(cx, move |this, value: bool, _, cx| {
+                        this.edit_instance(cx, provider, move |instance| {
+                            instance.auto_activation = value
+                        })
+                    }),
+                ));
                 if descriptor.supports_secondary_activation {
-                    automatic.push(kit::toggle_row_with(
-                        k,
-                        format!("activation-auto-{}", instance.id),
-                        crate::i18n::format(
-                            "provider-pool-label",
-                            &[
-                                ("provider", provider.qualified_name()),
-                                ("pool", crate::i18n::tr("gemini-5h").to_owned()),
-                            ],
-                        ),
-                        description.clone(),
-                        instance.auto_activation,
-                        reason.map(SharedString::from),
-                        Self::h(cx, move |this, value: bool, _, cx| {
-                            this.edit_instance(cx, provider, move |instance| {
-                                instance.auto_activation = value
-                            })
-                        }),
-                    ));
                     let secondary_reason =
                         Capabilities::reason(instance, Capability::AutoActivationSecondary);
                     automatic.push(kit::toggle_row_with(
@@ -299,27 +296,13 @@ impl SettingsWindow {
                             })
                         }),
                     ));
-                } else {
-                    automatic.push(kit::toggle_row_with(
-                        k,
-                        format!("activation-auto-{}", instance.id),
-                        provider.qualified_name(),
-                        description,
-                        instance.auto_activation,
-                        reason.map(SharedString::from),
-                        Self::h(cx, move |this, value: bool, _, cx| {
-                            this.edit_instance(cx, provider, move |instance| {
-                                instance.auto_activation = value
-                            })
-                        }),
-                    ));
                 }
             }
             rows.push(kit::card(k, automatic));
         }
         rows.extend(self.auto_reset_section(k, cx, &instances));
 
-        let default_provider = activation_providers(&instances).into_iter().next();
+        let default_provider = provider_choices(&instances, None).into_iter().next();
         let add_pause = Self::h(cx, move |this, (), _, cx| {
             let Some(provider) = default_provider else {
                 return;
@@ -491,7 +474,7 @@ impl SettingsWindow {
         time_format: TimeFormat,
     ) -> Vec<AnyElement> {
         if rules.is_empty() {
-            let message = if activation_providers(instances).is_empty() {
+            let message = if provider_choices(instances, None).is_empty() {
                 crate::i18n::tr("turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l")
             } else if list == RuleList::Pause {
                 crate::i18n::tr("no-quiet-periods-yet")
@@ -572,10 +555,9 @@ impl SettingsWindow {
                     .on_click(remove)
                     .render(k),
             );
-            let body = self.rule_body(k, cx, list, &rule, instances, time_format);
             let on_toggle = Self::expand_handler(cx, card_id.clone());
-            let card = kit::expander(k, card_id.clone(), header, expanded, on_toggle, move |_| {
-                body
+            let card = kit::expander(k, card_id.clone(), header, expanded, on_toggle, |k| {
+                self.rule_body(k, cx, list, &rule, instances, time_format)
             });
             out.push(kit::appear(k, format!("{card_id}-appear"), card));
         }
@@ -600,7 +582,7 @@ impl SettingsWindow {
                     "turn-on-codex-or-claude-in-providers-first-with-a-config-folder-l",
                 ),
             ));
-        } else if choices.len() > 1 || rule.provider.is_none() {
+        } else if show_provider_selector(&choices, rule.provider) {
             let labels = choices
                 .iter()
                 .map(|provider| SharedString::from(provider.qualified_name()))
@@ -910,15 +892,26 @@ mod tests {
     }
 
     #[test]
+    fn a_single_alternative_can_replace_an_ineligible_manual_account() {
+        use crate::providers::registry::ProviderKind;
+        let mut claude = ProviderInstance::primary(ProviderKind::Claude);
+        claude.enabled = true;
+        claude.source = crate::settings::InstanceSource::Manual;
+        let mut codex = ProviderInstance::primary(ProviderKind::Codex);
+        codex.enabled = true;
+        let current = Some(claude.provider_id());
+        let alternative = codex.provider_id();
+        let choices = provider_choices(&[claude, codex], current);
+        assert_eq!(choices, [alternative]);
+        assert!(show_provider_selector(&choices, current));
+        assert!(!show_provider_selector(&choices, Some(alternative)));
+    }
+
+    #[test]
     fn switching_schedule_provider_to_single_pool_resets_target_to_primary() {
         use crate::providers::registry::ProviderKind;
 
         let mut settings = crate::settings::Settings::default();
-        settings.instances.iter_mut().for_each(|instance| {
-            instance.enabled = true;
-        });
-        crate::providers::instances::publish(&settings.instances);
-
         let mut schedule = ScheduledActivation::new(ProviderId::primary(ProviderKind::Antigravity));
         schedule.target = ActivationTarget::Both;
         let id = schedule.id.clone();

@@ -10,6 +10,8 @@ use crate::{
 #[derive(Clone, Debug)]
 pub enum AppEvent {
     Provider(ProviderEvent),
+    /// The owner can retire between forwarding and draining a worker event.
+    Worker(ProviderEvent, std::sync::Arc<std::sync::atomic::AtomicBool>),
     QuotaImported {
         provider: ProviderId,
         revision: u64,

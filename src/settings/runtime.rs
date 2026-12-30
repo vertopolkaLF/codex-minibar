@@ -16,7 +16,18 @@ use crate::settings::Settings;
 /// on its own: the credential moves of the instances migration and adopting
 /// an existing login registration.
 pub fn load_at_startup(path: &Path) -> Result<Settings> {
-    let mut settings = Settings::load_or_create_with(path, finish_instance_migration)?;
+    let mut migrated = Vec::new();
+    let mut settings = Settings::load_or_create_with(path, |settings| {
+        finish_instance_migration(settings, &mut migrated)
+    })?;
+    // Keep the only recoverable copy until the new sources are durable.
+    for name in migrated {
+        if let Err(error) = crate::platform::secrets::save(&name, None) {
+            crate::platform::logger::info(format!(
+                "failed to remove migrated secret {name}: {error:#}"
+            ));
+        }
+    }
     // If the installer (or another tool) registered us in HKCU Run while
     // settings still say off, adopt that before applying settings, which
     // would otherwise delete the Run value on launch.
@@ -147,21 +158,15 @@ fn apply_effects(settings: &Settings) {
 
 /// Moves saved sign-in sessions out of protected storage into the instances'
 /// config folders, and keeps a lone pre-accounts OpenRouter key.
-fn finish_instance_migration(settings: &mut Settings) -> bool {
+fn finish_instance_migration(settings: &mut Settings, migrated: &mut Vec<String>) -> bool {
     // This runs once, on the UI thread, before any window exists. Waiting here
     // cannot freeze a window; skipping a slow keyring would lose the move.
     #[cfg(not(windows))]
     crate::platform::linux::keyring::settle_before_migration();
     crate::settings::finish_instance_migration(
         settings,
-        |name| crate::platform::secrets::load(name).ok().flatten(),
-        |name| {
-            if let Err(error) = crate::platform::secrets::save(name, None) {
-                crate::platform::logger::info(format!(
-                    "failed to remove migrated secret {name}: {error:#}"
-                ));
-            }
-        },
+        crate::platform::secrets::load,
+        |name| migrated.push(name.to_owned()),
         crate::providers::openrouter::key_is_configured(),
         |instance| crate::providers::instances::managed_folder(&instance.id),
     )

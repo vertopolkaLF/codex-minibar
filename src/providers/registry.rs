@@ -161,21 +161,15 @@ impl LimitGroupDescriptor {
 
     const fn session_only() -> Self {
         Self {
-            id: "default",
-            family: None,
-            session: Some(MetricSource::Primary),
             weekly: None,
-            activation_pool: None,
+            ..Self::standard(None)
         }
     }
 
     const fn weekly_only() -> Self {
         Self {
-            id: "default",
-            family: None,
             session: None,
-            weekly: Some(MetricSource::Secondary),
-            activation_pool: None,
+            ..Self::standard(None)
         }
     }
 
@@ -654,14 +648,8 @@ const GROQ_METRICS: &[MetricDescriptor] = &[
     ),
 ];
 
-// Independent monthly lanes: exhausting chat must not suppress premium requests.
-const COPILOT_LIMIT_GROUPS: &[LimitGroupDescriptor] = &[
-    LimitGroupDescriptor::session_only(),
-    LimitGroupDescriptor::weekly_only(),
-];
-
-// Independent daily request and per-minute token lanes.
-const GROQ_LIMIT_GROUPS: &[LimitGroupDescriptor] = &[
+// Independent lanes: exhausting either quota must not suppress the other.
+const INDEPENDENT_LIMIT_GROUPS: &[LimitGroupDescriptor] = &[
     LimitGroupDescriptor::session_only(),
     LimitGroupDescriptor::weekly_only(),
 ];
@@ -1222,7 +1210,7 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         status_page: None,
         metrics: COPILOT_METRICS,
         default_tray_metrics: &["copilot.premium"],
-        limit_groups: COPILOT_LIMIT_GROUPS,
+        limit_groups: INDEPENDENT_LIMIT_GROUPS,
         beta: true,
     },
     ProviderDescriptor {
@@ -1396,7 +1384,7 @@ pub const PROVIDERS: &[ProviderDescriptor] = &[
         status_page: None,
         metrics: GROQ_METRICS,
         default_tray_metrics: &["groq.requests"],
-        limit_groups: GROQ_LIMIT_GROUPS,
+        limit_groups: INDEPENDENT_LIMIT_GROUPS,
         beta: true,
     },
 ];
@@ -1676,18 +1664,11 @@ pub fn discovered_additional_brick_labels(
 
 /// Resolve a popup limit card to its configured brick id.
 pub fn limit_section_brick_id(provider: ProviderKind, section: LimitSectionKind) -> Option<String> {
-    match section {
-        LimitSectionKind::FiveHour => descriptor(provider)
-            .metrics
-            .iter()
-            .find(|metric| matches!(metric.source, MetricSource::Primary))
-            .map(|metric| metric.id.to_string()),
-        LimitSectionKind::Weekly | LimitSectionKind::Monthly => descriptor(provider)
-            .metrics
-            .iter()
-            .find(|metric| matches!(metric.source, MetricSource::Secondary))
-            .map(|metric| metric.id.to_string()),
-    }
+    let source = match section {
+        LimitSectionKind::FiveHour => MetricSource::Primary,
+        LimitSectionKind::Weekly | LimitSectionKind::Monthly => MetricSource::Secondary,
+    };
+    metric_for_source(provider, source).map(|metric| metric.id.to_string())
 }
 
 /// Resolve an additional limit card to its popup brick id.
@@ -1749,15 +1730,7 @@ pub fn metric_window<'a>(
         return Some(&reserve.window);
     }
     if let Some(metric) = metric(provider, id) {
-        return match metric.source {
-            MetricSource::Primary => Some(&limits.primary),
-            MetricSource::Secondary => Some(&limits.secondary),
-            MetricSource::Additional(source_id) => limits
-                .additional_limits
-                .iter()
-                .find(|limit| limit.id == source_id)
-                .map(|limit| &limit.window),
-        };
+        return metric.source.window(limits);
     }
     limits
         .additional_limits

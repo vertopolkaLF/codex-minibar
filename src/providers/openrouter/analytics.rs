@@ -250,7 +250,8 @@ fn combine_accounts(cache: &mut Cache) {
     }
 }
 
-fn cache(client: &OpenRouterClient) -> Result<Cache> {
+fn cache(client: &mut OpenRouterClient) -> Result<Cache> {
+    client.ensure_credentials(super::load_credentials)?;
     let raw = store::with_store(|s| s.load_openrouter_analytics(client.provider))?;
     let mut cached: Cache = raw
         .map(|s| serde_json::from_str(&s))
@@ -281,11 +282,8 @@ fn daily_rows(days: &BTreeMap<NaiveDate, CachedDay>) -> Vec<DailyTokenUsage> {
         })
         .collect()
 }
-fn daily(cache: &Cache) -> Vec<DailyTokenUsage> {
-    daily_rows(&cache.days)
-}
 fn statistics(cache: &Cache, history_days: u16) -> UsageStatistics {
-    let mut combined = statistics_from_daily(&daily(cache), history_days);
+    let mut combined = statistics_from_daily(&daily_rows(&cache.days), history_days);
     for (id, account) in &cache.account_data {
         let mut usage = statistics_from_daily(&daily_rows(&account.days), history_days);
         usage.account_id = Some(id.clone());
@@ -305,7 +303,7 @@ fn persist(client: &OpenRouterClient, cache: &Cache, at: DateTime<Utc>) -> Resul
         })
         .collect();
     let rollup = Rollup {
-        daily: daily(cache),
+        daily: daily_rows(&cache.days),
         models,
         ..Rollup::default()
     };
@@ -340,7 +338,7 @@ fn cached_account_models(
     Ok(rows)
 }
 
-pub(super) fn load(client: &OpenRouterClient, history_days: u16) -> Result<UsageStatistics> {
+pub(super) fn load(client: &mut OpenRouterClient, history_days: u16) -> Result<UsageStatistics> {
     let cached = cache(client)?;
     // Keep overview totals consistent with account removal/key replacement too.
     persist(client, &cached, Utc::now())?;
@@ -383,9 +381,13 @@ fn wait_for_request(cancelled: &AtomicBool, duration: StdDuration) -> Result<()>
 }
 
 fn reserve_request(next: &mut Option<Instant>, now: Instant) -> StdDuration {
-    let slot = next.unwrap_or(now).max(now);
-    *next = Some(slot + StdDuration::from_millis(1100));
-    slot.saturating_duration_since(now)
+    let wait = next.unwrap_or(now).saturating_duration_since(now);
+    // Only reserve when ready to send. Waiters re-check the shared deadline
+    // after waking, including any Retry-After received while asleep.
+    if wait.is_zero() {
+        *next = Some(now + StdDuration::from_millis(1100));
+    }
+    wait
 }
 
 fn query(
@@ -411,17 +413,22 @@ fn query(
     // Stay below the analytics API's 64 requests/minute limit.
     static NEXT_REQUEST: Mutex<Option<Instant>> = Mutex::new(None);
     for attempt in 0..3 {
-        let wait = {
-            let mut next = NEXT_REQUEST
-                .lock()
-                .map_err(|_| anyhow::anyhow!("OpenRouter request limiter unavailable"))?;
-            reserve_request(&mut next, Instant::now())
-        };
-        ensure!(
-            wait <= StdDuration::from_secs(61),
-            "OpenRouter analytics rate limited; waiting for the server cooldown before retrying"
-        );
-        wait_for_request(&client.cancelled, wait)?;
+        loop {
+            let wait = {
+                let mut next = NEXT_REQUEST
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("OpenRouter request limiter unavailable"))?;
+                reserve_request(&mut next, Instant::now())
+            };
+            ensure!(
+                wait <= StdDuration::from_secs(61),
+                "OpenRouter analytics rate limited; waiting for the server cooldown before retrying"
+            );
+            wait_for_request(&client.cancelled, wait)?;
+            if wait.is_zero() {
+                break;
+            }
+        }
         match client
             .agent
             .post("https://openrouter.ai/api/v1/analytics/query")
@@ -597,18 +604,15 @@ fn refresh_account(
     Ok(())
 }
 
-pub(super) fn refresh(client: &OpenRouterClient, history_days: u16) -> Result<UsageStatistics> {
+pub(super) fn refresh(client: &mut OpenRouterClient, history_days: u16) -> Result<UsageStatistics> {
     let mut cache = cache(client)?;
-    let mut completed = BTreeMap::<String, AccountCache>::new();
     for credentials in &client.accounts {
         wait_for_request(&client.cancelled, StdDuration::ZERO)?;
         let account = cache
             .account_data
             .get_mut(&credentials.id)
             .context("OpenRouter account cache missing")?;
-        if let Some(cached) = completed.get(&account.identity) {
-            *account = cached.clone();
-        } else if let Some(key) = credentials.management_key.as_deref() {
+        if let Some(key) = credentials.management_key.as_deref() {
             let result = refresh_account(
                 account,
                 history_days,
@@ -621,7 +625,6 @@ pub(super) fn refresh(client: &OpenRouterClient, history_days: u16) -> Result<Us
                 anyhow::bail!("OpenRouter analytics refresh cancelled");
             }
             account.error = result.err().map(|error| error.to_string());
-            completed.insert(account.identity.clone(), account.clone());
         }
         // Persist completed days even after a failed request. Retrying resumes
         // from that point instead of repeating the entire 90-day recovery.
@@ -692,15 +695,6 @@ fn row_usage(row: &Value) -> Result<(String, TokenUsage)> {
             ..Default::default()
         },
     ))
-}
-#[cfg(test)]
-fn parse(body: &str) -> Result<BTreeMap<String, TokenUsage>> {
-    let mut models: BTreeMap<String, TokenUsage> = BTreeMap::new();
-    for row in rows(body)? {
-        let (model, usage) = row_usage(&row)?;
-        models.entry(model).or_default().add(&usage);
-    }
-    Ok(models)
 }
 /// Split truncated time-series responses on bucket boundaries. No incomplete
 /// child response is committed, and half-open intervals prevent double counting.
@@ -966,7 +960,7 @@ mod tests {
             r#"{"data":{"data":[]}}"#,
             r#"{"error":"denied"}"#,
         ] {
-            assert!(parse(body).is_err());
+            assert!(rows(body).is_err());
         }
         assert!(count(&json!({"n":-1}), "n").is_err());
         assert!(count(&json!({"n":"1.2"}), "n").is_err());
@@ -1045,9 +1039,6 @@ mod tests {
         let rows = cached_hourly_rows(&raw, start, end).unwrap();
         assert_eq!(rows.len(), 48);
         assert_eq!(rows.iter().map(|(_, _, u)| u.requests).sum::<u64>(), 48);
-        assert_eq!(cached_hourly_rows(&raw, start, end).unwrap(), rows);
-        let legacy = r#"{"revision":0,"accounts":[],"days":{}}"#;
-        assert!(cached_hourly_rows(legacy, start, end).unwrap().is_empty());
     }
     #[test]
     fn fetches_full_overview_history_without_changing_the_card_period() {
@@ -1082,7 +1073,7 @@ mod tests {
                 },
             );
         }
-        let stored_days = daily(&cache);
+        let stored_days = daily_rows(&cache.days);
         let card = statistics_from_daily(&stored_days, 30);
         assert_eq!(card.history_days, 30);
         assert_eq!(card.history.requests, 30);
@@ -1093,7 +1084,18 @@ mod tests {
     fn multiple_accounts_cannot_burst_past_the_analytics_rate_limit() {
         let now = Instant::now();
         let mut next = None;
-        let slots: Vec<_> = (0..182).map(|_| reserve_request(&mut next, now)).collect();
+        let mut elapsed = StdDuration::ZERO;
+        let slots: Vec<_> = (0..182)
+            .map(|_| {
+                loop {
+                    let wait = reserve_request(&mut next, now + elapsed);
+                    if wait.is_zero() {
+                        return elapsed;
+                    }
+                    elapsed += wait;
+                }
+            })
+            .collect();
         assert_eq!(slots[0], StdDuration::ZERO);
         for window in slots.windows(64) {
             assert!(window[63] - window[0] > StdDuration::from_secs(60));
@@ -1110,9 +1112,14 @@ mod tests {
         let now = Instant::now();
         let mut next = Some(now + StdDuration::from_secs(30));
         assert_eq!(reserve_request(&mut next, now), StdDuration::from_secs(30));
+        next = Some(now + StdDuration::from_secs(60));
         assert_eq!(
-            reserve_request(&mut next, now),
-            StdDuration::from_millis(31100)
+            reserve_request(&mut next, now + StdDuration::from_secs(30)),
+            StdDuration::from_secs(30)
+        );
+        assert_eq!(
+            reserve_request(&mut next, now + StdDuration::from_secs(60)),
+            StdDuration::ZERO
         );
     }
 

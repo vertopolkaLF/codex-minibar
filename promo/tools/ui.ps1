@@ -21,14 +21,16 @@ switch ($Action) {
   "click" { [W]::SetCursorPos($X, $Y); Start-Sleep -m 60; [W]::mouse_event(2,0,0,0,[IntPtr]::Zero); [W]::mouse_event(4,0,0,0,[IntPtr]::Zero) }
   "move" { [W]::SetCursorPos($X, $Y) }
   "windows" {
-    $procId = (Get-Process codex-minibar).Id
+    $procId = @(Get-Process codex-minibar | ForEach-Object Id)
+    $windows = [Collections.Generic.List[string]]::new()
     [W]::EnumWindows({ param($h, $l)
       $p = 0; [W]::GetWindowThreadProcessId($h, [ref]$p) | Out-Null
-      if ($p -eq $procId -and [W]::IsWindowVisible($h)) {
+      if ($procId -contains $p -and [W]::IsWindowVisible($h)) {
         $sb = New-Object Text.StringBuilder 256; [W]::GetWindowText($h, $sb, 256) | Out-Null
         $r = New-Object W+R; [W]::GetWindowRect($h, [ref]$r) | Out-Null
-        "{0} '{1}' {2},{3},{4},{5}" -f $h, $sb, $r.L, $r.T, $r.Rt, $r.B
+        $windows.Add(("{0} '{1}' {2},{3},{4},{5}" -f $h, $sb, $r.L, $r.T, $r.Rt, $r.B))
       }; $true }, [IntPtr]::Zero) | Out-Null
+    $windows
   }
   "shot" {
     $parts = $Title -split ','

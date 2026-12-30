@@ -9,7 +9,7 @@ import typescript from "@rollup/plugin-typescript";
 const directory = await mkdtemp(path.join(tmpdir(), "minibar-streamdeck-tests-"));
 try {
   const bundle = await rollup({
-    input: { render: "src/render.ts", "reset-burst": "src/reset-burst.ts" },
+    input: { bridge: "src/bridge.ts", render: "src/render.ts", "reset-burst": "src/reset-burst.ts" },
     external: id => id.startsWith("node:"),
     plugins: [typescript({ tsconfig: "./tsconfig.json" })],
   });
@@ -19,6 +19,7 @@ try {
     stdio: "inherit",
     env: {
       ...process.env,
+      MINIBAR_BRIDGE_TEST_MODULE: pathToFileURL(path.join(directory, "bridge.mjs")).href,
       MINIBAR_RENDER_TEST_MODULE: pathToFileURL(path.join(directory, "render.mjs")).href,
       MINIBAR_RESET_TEST_MODULE: pathToFileURL(path.join(directory, "reset-burst.mjs")).href,
     },

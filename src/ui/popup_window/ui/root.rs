@@ -316,6 +316,7 @@ const SLIDES_IN: bool = cfg!(windows);
 /// Last measured Home block and column bounds (window coordinates).
 #[derive(Default)]
 pub(super) struct WidgetLayout {
+    pub(super) reflow_from: HashMap<HomeWidgetId, Point<Pixels>>,
     pub(super) widgets: HashMap<HomeWidgetId, Bounds<Pixels>>,
     pub(super) columns: [Option<Bounds<Pixels>>; 2],
 }
@@ -406,7 +407,7 @@ pub(super) enum SnapshotSlot {
 /// Everything the palette is built from. Settings and the VS Code theme are
 /// compared by identity: a settings commit or edit replaces the snapshot, and
 /// reinstalling a theme replaces its entry.
-struct PaletteKey {
+pub(super) struct PaletteKey {
     settings: Arc<crate::settings::Settings>,
     vscode: Option<Arc<crate::ui::vscode_themes::VsCodeTheme>>,
     system_dark: bool,
@@ -502,7 +503,7 @@ pub(crate) struct PopupRoot {
     pub(super) profile_fade_started: Option<Instant>,
     profile_height: f32,
     profile_scroll: gpui::ScrollHandle,
-    pub(super) account_selection: HashMap<ProviderId, ProviderId>,
+    pub(super) account_selection: HashMap<ProviderId, Option<ProviderId>>,
     pub(super) expanded_quotas: HashSet<String>,
     profile_members: Vec<Option<ProviderId>>,
     profile_selected: Option<Option<ProviderId>>,
@@ -562,8 +563,10 @@ impl PopupRoot {
                     crate::ui::popup::dismiss_on_focus_loss();
                 }
             });
-            let escape = cx.observe_keystrokes(|_, event, _, _| {
-                if event.keystroke.key == "escape"
+            let popup_id = window.window_handle().window_id();
+            let escape = cx.observe_keystrokes(move |_, event, window, _| {
+                if window.window_handle().window_id() == popup_id
+                    && event.keystroke.key == "escape"
                     && crate::ui::popup::is_visible()
                     && !crate::ui::popup::is_pinned()
                 {
@@ -707,6 +710,7 @@ impl PopupRoot {
         self.reset_status
             .retain(|provider, _| same_account(*provider));
         self.history_zoom.retain(same_account);
+        self.keys.sync_credentials(&ui.settings);
         self.history_series
             .retain(|(provider, _), _| same_account(*provider));
         if self
@@ -750,21 +754,28 @@ impl PopupRoot {
         }
     }
 
-    pub(super) fn refresh_palette(&mut self, window: &Window) {
-        self.preview_generation = theme::preview_generation();
-        // Looked up on every refresh: reinstalling a theme replaces its entry.
-        let key = PaletteKey {
+    pub(super) fn palette_key(
+        &self,
+        system_dark: bool,
+        material: crate::settings::PopupBackgroundMaterial,
+    ) -> PaletteKey {
+        PaletteKey {
             settings: Arc::clone(&self.ui.settings),
             vscode: theme::popup_design(
                 self.ui.settings.popup_theme,
                 self.ui.settings.popup_vscode_theme.as_deref(),
             )
             .1,
-            system_dark: system_dark(window),
+            system_dark,
             accent: self.accent,
-            material: crate::ui::popup::background_material(),
-            preview_generation: self.preview_generation,
-        };
+            material,
+            preview_generation: theme::preview_generation(),
+        }
+    }
+
+    pub(super) fn refresh_palette(&mut self, window: &Window) {
+        let key = self.palette_key(system_dark(window), crate::ui::popup::background_material());
+        self.preview_generation = key.preview_generation;
         if self.palette_key.as_ref() == Some(&key) {
             return;
         }
@@ -823,7 +834,7 @@ impl PopupRoot {
     }
 
     fn accounts_view(&mut self, anchor: ProviderId) -> Option<PopupView> {
-        self.account_selection.remove(&anchor);
+        self.account_selection.insert(anchor, None);
         let view = PopupView::Accounts(anchor);
         if self.view_available(view) {
             Some(view)
@@ -843,15 +854,9 @@ impl PopupRoot {
                 resolved
             }
             PopupView::Provider(provider) => {
-                let Some(tab) = model::tab_for_provider(&self.ui, provider) else {
+                let Some(tab) = self.provider_view(provider, cx) else {
                     return;
                 };
-                if let PopupView::Accounts(anchor) = tab {
-                    self.account_selection.insert(anchor, provider);
-                }
-                if let PopupView::Group(driver) = tab {
-                    self.select_group_member(driver, provider, cx);
-                }
                 tab
             }
             other => other,
@@ -866,7 +871,7 @@ impl PopupRoot {
     fn provider_view(&mut self, provider: ProviderId, cx: &mut Context<Self>) -> Option<PopupView> {
         let tab = model::tab_for_provider(&self.ui, provider)?;
         if let PopupView::Accounts(anchor) = tab {
-            self.account_selection.insert(anchor, provider);
+            self.account_selection.insert(anchor, Some(provider));
         }
         if let PopupView::Group(driver) = tab {
             self.select_group_member(driver, provider, cx);
@@ -881,9 +886,9 @@ impl PopupRoot {
         provider: ProviderId,
         cx: &mut Context<Self>,
     ) -> Option<PopupView> {
-        let on_home = model::visible_home_widgets(&self.ui, false)
+        let on_home = model::visible_home_widgets(&self.ui.settings, false)
             .iter()
-            .any(|widget| model::home_widget_provider(&self.ui, widget) == Some(provider));
+            .any(|widget| model::home_widget_provider(&self.ui.settings, widget) == Some(provider));
         if on_home {
             return Some(PopupView::Home);
         }
@@ -943,14 +948,53 @@ impl PopupRoot {
             self.home_editing = true;
             super::gallery::open(cx.entity(), cx);
         } else {
-            self.home_editing = false;
-            self.widget_drag = None;
-            self.widget_drop = None;
-            self.gallery_drag_over = None;
-            self.brick_drag = None;
-            super::gallery::close(cx);
+            self.stop_home_editing(cx);
         }
         cx.notify();
+    }
+
+    fn finish_home_drag(
+        &mut self,
+        event: &gpui::MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != gpui::MouseButton::Left
+            || (self.widget_drag.is_none() && self.brick_drag.is_none())
+        {
+            return;
+        }
+        let over = super::drag_bridge::hit_test_gallery(window, event.position);
+        super::drag_bridge::set_over_gallery(false);
+        if super::gallery::is_open() {
+            super::gallery::set_remove_hover(None, cx);
+        }
+        if over {
+            if let Some(widget) = self.widget_drag.take() {
+                self.widget_drop = None;
+                self.remove_home_section(widget, cx);
+                cx.stop_active_drag(window);
+            } else if let Some((target, brick_id)) = self.brick_drag.take() {
+                self.remove_home_brick(target, brick_id, cx);
+                cx.stop_active_drag(window);
+            }
+        } else {
+            self.widget_drag = None;
+            self.widget_drop = None;
+            self.brick_drag = None;
+            cx.notify();
+        }
+    }
+
+    fn stop_home_editing(&mut self, cx: &mut Context<Self>) {
+        if self.home_editing || super::gallery::is_open() {
+            super::gallery::close(cx);
+        }
+        self.home_editing = false;
+        self.widget_drag = None;
+        self.widget_drop = None;
+        self.gallery_drag_over = None;
+        self.brick_drag = None;
     }
 
     fn open_context_menu(&mut self, position: Point<Pixels>, window: &mut Window) {
@@ -1061,9 +1105,8 @@ impl PopupRoot {
         metrics.scroll_target = 0.0;
         metrics.overflowing = false;
         metrics.reveal_until = None;
-        self.fx.snap(fx::key(("scroll", view_key(view))), 0.0);
-        self.fx
-            .snap(fx::key(("scroll-shade-top", view_key(view))), 0.0);
+        self.fx.snap(fx::key(("scroll", view.key())), 0.0);
+        self.fx.snap(fx::key(("scroll-shade-top", view.key())), 0.0);
         self.kit.menus.close_silently();
         self.chart_hover = None;
     }
@@ -1162,10 +1205,8 @@ impl PopupRoot {
         self.host.scale = monitor.scale() as f32;
         self.open_requested_view(cx);
         self.prepare_show_header();
-        let width = self.target_width(self.pager.current);
-        let height = self
-            .target_height(self.pager.current)
-            .min(self.host.max_height());
+        let width = self.page_width(self.pager.current);
+        let height = self.target_height(self.pager.current);
         (width, height)
     }
 
@@ -1221,7 +1262,7 @@ impl PopupRoot {
             };
             let target_height = self.target_height(self.pager.current);
             self.host.height.snap(f64::from(target_height));
-            let target_width = self.target_width(self.pager.current);
+            let target_width = self.page_width(self.pager.current);
             self.host.width.snap(f64::from(target_width));
             self.host.open_hold_frames = 0;
             self.host.phase = if crate::ui::theme::animations_enabled() && SLIDES_IN {
@@ -1287,7 +1328,7 @@ impl PopupRoot {
         self.provider_statuses = Rc::new(self.state.current_provider_statuses());
         let target_height = self.target_height(self.pager.current);
         self.host.height.snap(f64::from(target_height));
-        let target_width = self.target_width(self.pager.current);
+        let target_width = self.page_width(self.pager.current);
         self.host.width.snap(f64::from(target_width));
         self.host.phase = Phase::Prewarm;
         self.host.prewarm_frames = 0;
@@ -1325,14 +1366,7 @@ impl PopupRoot {
     }
 
     pub(crate) fn begin_hide(&mut self, cx: &mut Context<Self>) {
-        if self.home_editing || super::gallery::is_open() {
-            self.home_editing = false;
-            self.widget_drag = None;
-            self.widget_drop = None;
-            self.gallery_drag_over = None;
-            self.brick_drag = None;
-            super::gallery::close(cx);
-        }
+        self.stop_home_editing(cx);
         self.host.resizing_height = false;
         self.host.reopen_after_hide = false;
         #[cfg(windows)]
@@ -1356,7 +1390,6 @@ impl PopupRoot {
         }
     }
 
-    #[cfg_attr(not(windows), allow(unused_variables))]
     fn finish_hide(&mut self, cx: &mut Context<Self>) {
         let reopen = std::mem::take(&mut self.host.reopen_after_hide);
         self.host.phase = Phase::Hidden;
@@ -1374,14 +1407,7 @@ impl PopupRoot {
         self.kit.menus.close_silently();
         self.hover.clear();
         self.tip = None;
-        if self.home_editing || super::gallery::is_open() {
-            super::gallery::close(cx);
-        }
-        self.home_editing = false;
-        self.widget_drag = None;
-        self.widget_drop = None;
-        self.gallery_drag_over = None;
-        self.brick_drag = None;
+        self.stop_home_editing(cx);
         self.tab_drag = None;
         // Keep only interaction choices, tiny page measurements and the last
         // committed usage snapshots while hidden. The snapshots are small and
@@ -1562,7 +1588,7 @@ impl PopupRoot {
             (work.left, work.top, work.right, work.bottom),
             crate::ui::popup::EDGE_MARGIN_PX,
             (
-                pixels(self.target_width(self.pager.current)),
+                pixels(self.page_width(self.pager.current)),
                 pixels(self.target_height(self.pager.current)),
             ),
         )
@@ -1685,10 +1711,6 @@ impl PopupRoot {
         (self.column_width(surface) - 8.0).max(0.0)
     }
 
-    fn target_width(&self, view: PopupView) -> f32 {
-        self.page_width(view)
-    }
-
     pub(super) fn footer_height(&self) -> f32 {
         crate::ui::popup::bottom_bar_size().footer_height_dip() as f32
     }
@@ -1794,7 +1816,7 @@ impl PopupRoot {
             self.host.slide_frame = None;
         }
         let target_h = self.target_height(self.pager.current);
-        let target_w = self.target_width(self.pager.current);
+        let target_w = self.page_width(self.pager.current);
         let animate = crate::ui::theme::animations_enabled()
             && !self.host.resizing_height
             && self.host.visible()
@@ -1893,9 +1915,8 @@ impl PopupRoot {
                     (0, 0, 0, 0, 0)
                 };
                 if self.host.last_region != Some(region) {
-                    self.host.last_region = Some(region);
                     let (left, top, right, bottom, _) = region;
-                    super::win32::set_region(
+                    self.host.last_region = super::win32::set_region(
                         hwnd,
                         Some(super::win32::Rect {
                             left,
@@ -1904,7 +1925,8 @@ impl PopupRoot {
                             bottom,
                         }),
                         0,
-                    );
+                    )
+                    .then_some(region);
                 }
                 return;
             }
@@ -1954,8 +1976,7 @@ impl PopupRoot {
             let region = (left, top, right, bottom, radius);
             let region_changed = self.host.last_region != Some(region);
             if region_changed {
-                self.host.last_region = Some(region);
-                super::win32::set_region(
+                self.host.last_region = super::win32::set_region(
                     hwnd,
                     (right > left && bottom > top).then_some(super::win32::Rect {
                         left,
@@ -1964,7 +1985,8 @@ impl PopupRoot {
                         bottom,
                     }),
                     radius,
-                );
+                )
+                .then_some(region);
             }
             // The clip can stay put while the capsule resizes inside it;
             // outside clicks still go by the visible capsule.
@@ -2212,9 +2234,7 @@ impl PopupRoot {
 
     fn mark_refreshing(&mut self, requested: bool, cx: &mut Context<Self>) {
         if requested {
-            let mut ui = (*self.ui).clone();
-            ui.refreshing = true;
-            self.ui = Rc::new(ui);
+            Rc::make_mut(&mut self.ui).refreshing = true;
             if self.refresh_started.is_none() {
                 self.refresh_started = Some(Instant::now());
             }
@@ -2237,10 +2257,6 @@ impl PopupRoot {
         if enabled {
             send_command(PopupCommand::Reposition);
         }
-    }
-
-    pub(super) fn open_settings(&mut self) {
-        crate::ui::settings_window::open();
     }
 
     pub(super) fn install_update(&mut self) {
@@ -2275,15 +2291,10 @@ impl PopupRoot {
         cx: &mut Context<Self>,
     ) -> Arc<OverviewSnapshot> {
         let cache = self.snapshots.entry(slot).or_default();
-        if cache.key.as_deref() == Some(key.as_str()) {
-            return Arc::clone(&cache.value);
-        }
-        // First load also belongs on the background executor: aggregating
-        // local usage can read the database and must not stall the open slide.
-        if cache.pending.as_deref() != Some(key.as_str()) {
-            cache.pending = Some(key.clone());
+        let (snapshot, schedule) = cache.lookup_or_schedule(&key, OverviewMetric::Cost);
+        if schedule {
             let limits = (*self.limits).clone();
-            let task_key = key.clone();
+            let task_key = key;
             cache.task = Some(cx.spawn(async move |this, cx| {
                 let value = cx
                     .background_executor()
@@ -2295,12 +2306,13 @@ impl PopupRoot {
                         cache.value = Arc::new(value);
                         cache.key = Some(task_key);
                         cache.pending = None;
+                        cache.task = None;
                         cx.notify();
                     }
                 });
             }));
         }
-        Arc::clone(&cache.value)
+        snapshot
     }
 
     /// Stale-while-revalidate dual-metric usage aggregation on the background
@@ -2377,8 +2389,8 @@ impl PopupRoot {
     }
 }
 
-pub(super) fn view_key(view: PopupView) -> String {
-    view.key()
+fn scrollbar_thumb(track: f32, viewport: f32, content: f32) -> f32 {
+    (track * viewport / content).clamp(24.0_f32.min(track), track)
 }
 
 fn closing_offset(started: Instant, from: f32, width: f32, margin: f32) -> f32 {
@@ -2488,10 +2500,14 @@ impl Render for PopupRoot {
             }
             _ => String::new(),
         };
+        if !self.fx.enabled() {
+            self.profile_fade_started = None;
+        }
         if profile_layout != self.profile_layout {
-            if !self.profile_layout.is_empty() && !profile_layout.is_empty() {
-                self.profile_fade_started = Some(now);
-            }
+            self.profile_fade_started = (self.fx.enabled()
+                && !self.profile_layout.is_empty()
+                && !profile_layout.is_empty())
+            .then_some(now);
             self.profile_layout = profile_layout;
         }
 
@@ -2729,7 +2745,7 @@ impl Render for PopupRoot {
             )
             .child(shell)
             // A hairline keeps the capsule edge crisp against any wallpaper.
-            .children(palette.window_border().then(|| {
+            .children(palette.window_outline.then(|| {
                 div()
                     .absolute()
                     .inset_0()
@@ -2750,10 +2766,8 @@ impl Render for PopupRoot {
 
         let context_menu = self.render_context_menu(cx);
         let drag_pill = self.gallery_drag_over.as_ref().map(|hover| {
-            let max_x = (self.capsule_origin.x + px((capsule_w - 172.0).max(8.0)))
-                .max(self.capsule_origin.x + px(8.0));
-            let max_y = (self.capsule_origin.y + px((capsule_h - 38.0).max(8.0)))
-                .max(self.capsule_origin.y + px(8.0));
+            let max_x = self.capsule_origin.x + px((capsule_w - 172.0).max(8.0));
+            let max_y = self.capsule_origin.y + px((capsule_h - 38.0).max(8.0));
             let x = (hover.position.x + px(12.0))
                 .max(self.capsule_origin.x + px(8.0))
                 .min(max_x);
@@ -2828,61 +2842,8 @@ impl Render for PopupRoot {
                     super::gallery::set_remove_hover(label, cx);
                 },
             ))
-            .on_mouse_up_out(
-                gpui::MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
-                    if this.widget_drag.is_none() && this.brick_drag.is_none() {
-                        return;
-                    }
-                    let over = super::drag_bridge::hit_test_gallery(window, event.position);
-                    super::drag_bridge::set_over_gallery(false);
-                    if super::gallery::is_open() {
-                        super::gallery::set_remove_hover(None, cx);
-                    }
-                    if over {
-                        if let Some(widget) = this.widget_drag.take() {
-                            this.widget_drop = None;
-                            this.remove_home_section(widget, cx);
-                            cx.stop_active_drag(window);
-                        } else if let Some((target, brick_id)) = this.brick_drag.take() {
-                            this.remove_home_brick(target, brick_id, cx);
-                            cx.stop_active_drag(window);
-                        }
-                    } else {
-                        this.widget_drag = None;
-                        this.widget_drop = None;
-                        this.brick_drag = None;
-                        cx.notify();
-                    }
-                }),
-            )
-            .capture_any_mouse_up(cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
-                if event.button != gpui::MouseButton::Left
-                    || (this.widget_drag.is_none() && this.brick_drag.is_none())
-                {
-                    return;
-                }
-                let over = super::drag_bridge::hit_test_gallery(window, event.position);
-                super::drag_bridge::set_over_gallery(false);
-                if super::gallery::is_open() {
-                    super::gallery::set_remove_hover(None, cx);
-                }
-                if over {
-                    if let Some(widget) = this.widget_drag.take() {
-                        this.widget_drop = None;
-                        this.remove_home_section(widget, cx);
-                        cx.stop_active_drag(window);
-                    } else if let Some((target, brick_id)) = this.brick_drag.take() {
-                        this.remove_home_brick(target, brick_id, cx);
-                        cx.stop_active_drag(window);
-                    }
-                } else {
-                    this.widget_drag = None;
-                    this.widget_drop = None;
-                    this.brick_drag = None;
-                    cx.notify();
-                }
-            }))
+            .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::finish_home_drag))
+            .capture_any_mouse_up(cx.listener(Self::finish_home_drag))
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, _| {
@@ -2922,7 +2883,7 @@ impl PopupRoot {
         }
         let scroll = self
             .fx
-            .value(fx::key(("scroll", view_key(view))), target, SCROLL_GLIDE)
+            .value(fx::key(("scroll", view.key())), target, SCROLL_GLIDE)
             .clamp(0.0, max_scroll.max(0.0));
         let page_width = self.page_width(view) - CHROME_INSET * 2.0;
         let cell = Rc::clone(&metrics.content_height);
@@ -2968,9 +2929,7 @@ impl PopupRoot {
         )
         .size_full();
         let mut page = div()
-            .id(ElementId::Name(
-                format!("popup-page-{}", view_key(view)).into(),
-            ))
+            .id(ElementId::Name(format!("popup-page-{}", view.key()).into()))
             .absolute()
             .top_0()
             .bottom_0()
@@ -3018,18 +2977,17 @@ impl PopupRoot {
     ) -> Div {
         let content = viewport_height + max_scroll;
         let track = (viewport_height - 8.0).max(16.0);
-        let thumb = (track * viewport_height / content).clamp(24.0, track);
+        let thumb = scrollbar_thumb(track, viewport_height, content);
         let top = 4.0 + (track - thumb) * (scroll / max_scroll.max(1.0));
         let metrics = self.pages.get(&view);
         let scrolling = (scroll - metrics.map_or(0.0, |m| m.scroll_target)).abs() > 0.5;
         let revealed = metrics
             .and_then(|m| m.reveal_until)
             .is_some_and(|until| Instant::now() < until);
-        let shown =
-            scrolling || revealed || self.hovered(fx::key(("scrollbar-zone", view_key(view))));
+        let shown = scrolling || revealed || self.hovered(fx::key(("scrollbar-zone", view.key())));
         // Hidden at rest; appears quickly and fades out more gently.
         let visible = self.fx.value(
-            fx::key(("scrollbar", view_key(view))),
+            fx::key(("scrollbar", view.key())),
             if shown { 1.0 } else { 0.0 },
             if shown { fx::FAST } else { fx::NORMAL },
         );
@@ -3048,26 +3006,24 @@ impl PopupRoot {
     fn render_scrollbar_zone(&self, view: PopupView, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id(ElementId::Name(
-                format!("popup-scrollbar-zone-{}", view_key(view)).into(),
+                format!("popup-scrollbar-zone-{}", view.key()).into(),
             ))
             .absolute()
             .top_0()
             .bottom_0()
             .right_0()
             .w(px(SCROLLBAR_HOVER_ZONE))
-            .on_hover(self.hover_listener(fx::key(("scrollbar-zone", view_key(view))), None, cx))
+            .on_hover(self.hover_listener(fx::key(("scrollbar-zone", view.key())), None, cx))
     }
 
     /// Soft shadows at the viewport edges while content continues beyond
     /// them. Shadows blend with every backdrop material, unlike a tint fade.
     fn render_scroll_shades(&mut self, view: PopupView, above: bool, below: bool) -> Vec<Div> {
-        let top = self.fx.toggle(
-            fx::key(("scroll-shade-top", view_key(view))),
-            above,
-            fx::FAST,
-        );
+        let top = self
+            .fx
+            .toggle(fx::key(("scroll-shade-top", view.key())), above, fx::FAST);
         let bottom = self.fx.toggle(
-            fx::key(("scroll-shade-bottom", view_key(view))),
+            fx::key(("scroll-shade-bottom", view.key())),
             below,
             fx::FAST,
         );
@@ -3189,18 +3145,23 @@ impl PopupRoot {
     }
 
     pub(super) fn show_provider_tabs(&self) -> bool {
-        model::show_provider_tabs(&self.ui)
+        model::show_provider_tabs(&self.ui.settings)
     }
 
     /// The single instance a page is about: the instance tab itself, or the
     /// switcher's selection on a grouped tab. Stacked groups have none.
     pub(super) fn page_provider(&self, view: PopupView) -> Option<ProviderId> {
         match view {
-            PopupView::Accounts(anchor) => self
-                .account_selection
-                .get(&anchor)
-                .copied()
-                .filter(|id| tab_members(&self.ui.settings.instances, view).contains(id)),
+            PopupView::Accounts(anchor) => {
+                let members = tab_members(&self.ui.settings.instances, view);
+                self.account_selection
+                    .get(&anchor)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        model::saved_account_selection(&self.ui.settings, anchor, &members)
+                    })
+                    .filter(|id| members.contains(id))
+            }
             PopupView::Provider(provider) => Some(provider),
             PopupView::Group(driver)
                 if self.ui.settings.popup_tab_mode == PopupTabMode::GroupedSwitcher =>
@@ -3228,7 +3189,7 @@ impl PopupRoot {
         // Track every account every frame, so a bar that appears later
         // animates in instead of starting fully shown.
         let shown = self.fx.toggle(
-            fx::key(("account-bar", view_key(view), provider.id())),
+            fx::key(("account-bar", view.key(), provider.id())),
             current.is_some(),
             fx::NORMAL,
         );
@@ -3301,16 +3262,15 @@ impl PopupRoot {
                 crate::i18n::tr("sign-in-again-to-keep-limits-updating").to_owned(),
                 Severity::Caution,
             ),
-            (Some(LoginNotice::SignInNeeded), Some(error)) => (
-                crate::i18n::format("name-error", &[("name", name.to_string())]),
-                crate::i18n::localize_error(error),
-                Severity::Error,
-            ),
-            (None, Some(error)) if every_error => (
-                crate::i18n::format("name-error", &[("name", name.to_string())]),
-                crate::i18n::localize_error(error),
-                Severity::Error,
-            ),
+            (_, Some(error))
+                if every_error || matches!(notice, Some(LoginNotice::SignInNeeded)) =>
+            {
+                (
+                    crate::i18n::format("name-error", &[("name", name.to_string())]),
+                    crate::i18n::localize_error(error),
+                    Severity::Error,
+                )
+            }
             _ => return None,
         };
         Some(AccountBarSpec {
@@ -3474,10 +3434,20 @@ impl PopupRoot {
                         .collect(),
                     Some(self.page_provider(view)),
                     Rc::new(move |this: &mut Self, choice, cx| {
-                        if let Some(member) = choice {
-                            this.account_selection.insert(anchor, member);
-                        } else {
+                        if model::shared_switcher(&this.ui.settings, anchor) {
                             this.account_selection.remove(&anchor);
+                            this.persist(cx, move |settings| {
+                                let driver = anchor.kind().id();
+                                if let Some(member) = choice {
+                                    settings
+                                        .grouped_tab_selection
+                                        .insert(driver.to_owned(), member.id().to_owned());
+                                } else {
+                                    settings.grouped_tab_selection.remove(driver);
+                                }
+                            });
+                        } else {
+                            this.account_selection.insert(anchor, choice);
                         }
                         cx.notify();
                     }),
@@ -3541,7 +3511,6 @@ impl PopupRoot {
     }
 }
 
-/// Element id helper.
 pub(super) fn eid(value: impl Into<String>) -> ElementId {
     ElementId::Name(SharedString::from(value.into()))
 }
@@ -3571,6 +3540,13 @@ fn warp_start_first_slide_bounds_hidden_frames_and_preserves_reopens() {
 #[cfg(test)]
 mod geometry_tests {
     use super::*;
+
+    #[test]
+    fn scrollbar_thumb_fits_short_tracks() {
+        assert_eq!(scrollbar_thumb(17.0, 25.0, 600.0), 17.0);
+        assert_eq!(scrollbar_thumb(64.0, 72.0, 600.0), 24.0);
+        assert_eq!(scrollbar_thumb(64.0, 72.0, 144.0), 32.0);
+    }
 
     #[test]
     fn resize_height_is_limited_by_content_and_screen_without_forcing_empty_space() {

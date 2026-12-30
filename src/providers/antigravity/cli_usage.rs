@@ -60,17 +60,8 @@ pub(super) fn read_profile(program: &Path, profile: &Path) -> Result<RateLimits>
     for key in super::renew::CLEARED_ENVIRONMENT {
         command.env_remove(key);
     }
-    // In "SSH mode" agy reads and renews the token file under its home
-    // instead of the one keyring entry every profile shares.
-    command
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
-        .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
-        .current_dir(&home);
-    if let Some(bundle) = ca_bundle() {
-        command.env("SSL_CERT_FILE", bundle);
-    }
+    configure_home(&mut command, &home);
+    command.current_dir(&home);
     let limits = run(command)?;
     // T3 Code copies into a shared usage home without this lock, so a switch
     // of account during the read could leave agy reading the new account.
@@ -80,6 +71,18 @@ pub(super) fn read_profile(program: &Path, profile: &Path) -> Result<RateLimits>
         "the Antigravity profile changed accounts during the quota read"
     );
     Ok(super::signed_in_as(limits, account))
+}
+
+/// In SSH mode agy uses the token under this home, not the shared keyring.
+pub(super) fn configure_home(command: &mut Command, home: &Path) {
+    command
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
+        .env("AGY_ACP_FORCE_FILE_STORAGE", "1");
+    if let Some(bundle) = ca_bundle() {
+        command.env("SSL_CERT_FILE", bundle);
+    }
 }
 
 /// One lock per usage home, so Minibar's reads and activations of a profile take turns.
@@ -194,24 +197,11 @@ fn parse(output: &str) -> Result<RateLimits> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::parse_timestamp as at;
     use super::*;
     use crate::providers::registry::{
         ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
     };
-    use crate::quota::limits::LimitWindow;
-
-    fn weekly<'a>(limits: &'a RateLimits, id: &str) -> &'a LimitWindow {
-        &limits
-            .additional_limits
-            .iter()
-            .find(|limit| limit.id == id)
-            .unwrap()
-            .window
-    }
-
-    fn at(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-        super::super::parse_timestamp(value)
-    }
 
     #[test]
     fn reads_agy_usage_json() {
@@ -231,10 +221,14 @@ mod tests {
         // An unused 5h bucket resets at the Unix epoch, which means none.
         assert_eq!(limits.secondary.used_percent, Some(0));
         assert_eq!(limits.secondary.resets_at, None);
-        let gemini = weekly(&limits, ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID);
+        let gemini = limits
+            .additional_window(ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID)
+            .unwrap();
         assert_eq!(gemini.used_percent, Some(40));
         assert_eq!(gemini.duration_minutes, Some(super::super::WEEKLY_MINUTES));
-        let third_party = weekly(&limits, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID);
+        let third_party = limits
+            .additional_window(ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID)
+            .unwrap();
         assert_eq!(third_party.used_percent, Some(5));
         assert_eq!(third_party.resets_at, at("2026-12-03T22:49:46Z"));
     }

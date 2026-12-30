@@ -6,6 +6,20 @@ fn reader() -> Reader {
     Reader::new(ProviderId::primary(ProviderKind::Antigravity), None)
 }
 
+#[test]
+fn an_empty_database_list_is_settled_only_after_a_successful_scan() {
+    let mut reader = reader();
+    let paths = BTreeSet::new();
+    assert!(!reader.history_settled(&paths));
+    reader.settled = Some(BTreeMap::new());
+    assert!(reader.history_settled(&paths));
+}
+
+#[test]
+fn relative_t3_home_is_ignored() {
+    assert!(data_roots(None, None, Some("relative")).unwrap().is_empty());
+}
+
 fn varint(mut value: u64) -> Vec<u8> {
     let mut bytes = Vec::new();
     while value >= 128 {

@@ -81,6 +81,11 @@ impl Read for SentinelTlsStream {
 
 impl Write for SentinelTlsStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // Every request in this fixture has a deadline or explicit I/O timeouts.
+        // Check before the first write, before response reads can reset either timeout.
+        let socket = self.0.socket().unwrap();
+        assert!(socket.read_timeout()?.is_some());
+        assert!(socket.write_timeout()?.is_some());
         self.0.write(buf)
     }
 
@@ -114,11 +119,8 @@ impl RecordingTlsConnector {
     }
 
     fn failing_first() -> (Arc<Self>, Arc<AtomicUsize>) {
-        let handshakes = Arc::new(AtomicUsize::new(0));
-        let connector = Arc::new(Self {
-            handshakes: Arc::clone(&handshakes),
-            fail_first: Arc::new(AtomicBool::new(true)),
-        });
+        let (connector, handshakes) = Self::new();
+        connector.fail_first.store(true, Ordering::Relaxed);
         (connector, handshakes)
     }
 }
@@ -431,7 +433,8 @@ fn https_connect_proxy_reuses_tunnel_with_auth_and_default_port() {
         .proxy(fixture.proxy(Some("alice:secret-token")))
         .tls_connector(tls)
         .max_idle_connections_per_host(4)
-        .timeout(Duration::from_secs(3))
+        .timeout_read(Duration::from_secs(3))
+        .timeout_write(Duration::from_secs(3))
         .build();
 
     for i in 0..5 {
@@ -933,4 +936,61 @@ fn proxied_dropped_close_and_slow_connections_do_not_poison_pool() {
         .unwrap();
     assert_eq!(ok, "GET|trunc.test|/2");
     assert_eq!(pool_connections_count(&agent), 1);
+}
+
+#[test]
+fn chunked_reads_distinguish_empty_buffers_from_truncated_bodies() {
+    for size in [1, 16] {
+        let mut reader = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab"
+            .parse::<ureq::Response>()
+            .unwrap()
+            .into_reader();
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        let mut received = Vec::new();
+        let mut buf = vec![0; size];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => panic!("truncated chunk reported as complete"),
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+                    break;
+                }
+            }
+        }
+        assert_eq!(received, b"ab");
+    }
+}
+
+#[test]
+fn response_uses_final_headers_and_preserves_the_reason_phrase() {
+    let response = concat!(
+        "HTTP/1.1 103 Early Hints\r\nLink: placeholder\r\n\r\n",
+        "HTTP/1.1 200 Déplacé\r\nBroken\r\n",
+        "Content-Type: text/plain; format=flowed; CHARSET=\"windows-1251\"; x=y\r\n",
+        "Content-Length: 2\r\n\r\nOK",
+    )
+    .parse::<ureq::Response>()
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.status_text(), "Déplacé");
+    assert_eq!(response.header("Link"), None);
+    assert_eq!(response.header("Broken"), None);
+    assert_eq!(response.charset(), "windows-1251");
+    assert_eq!(response.into_string().unwrap(), "OK");
+
+    for status in ["HTTP/1x1 200", "HTTP/1.1 +12", "HTTP/1.1 000"] {
+        let err = format!("{status} OK\r\n\r\n")
+            .parse::<ureq::Response>()
+            .unwrap_err();
+        assert_eq!(err.kind(), ureq::ErrorKind::BadStatus);
+    }
+}
+
+#[test]
+fn ordinary_headers_replace_case_insensitively() {
+    let request = ureq::get("https://example.test")
+        .set("Content-Type", "application/json")
+        .set("content-type", "text/plain");
+    assert_eq!(request.all("Content-Type"), ["text/plain"]);
 }

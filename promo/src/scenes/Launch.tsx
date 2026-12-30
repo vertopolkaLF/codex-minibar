@@ -15,7 +15,7 @@ import {
 } from "remotion";
 import { FontGate } from "../ui/Desktop";
 import { Icon, PROVIDER_ICON, ProviderMark, Segmented, T, cardStyle } from "../ui/kit";
-import { DEFAULT_TABS, Footer, HomePage, POPUP_WIDTH, PopupFrame, Tab } from "../ui/Popup";
+import { DEFAULT_TABS, Footer, Heading, HomePage, POPUP_WIDTH, PopupFrame, Tab } from "../ui/Popup";
 import { QuotaGroup, ResetRow } from "../ui/cards";
 import { UsagePage } from "../ui/Usage";
 import { ToastStack, Timed } from "../ui/Toast";
@@ -193,7 +193,7 @@ const shake = (t: number, at: number, amount = 18) => {
 type Line = { text: string; beat: number; accent?: string[]; size?: number; dim?: boolean };
 
 /// Big kinetic headline: each line slams in on its beat, word by word.
-const Headline: React.FC<{ lines: Line[]; t: number; side: 1 | -1; exit?: number }> = ({ lines, t, side, exit = 0 }) => (
+const Headline: React.FC<{ lines: Line[]; t: number; side: 1 | -1 }> = ({ lines, t, side }) => (
   <div
     style={{
       position: "absolute",
@@ -204,9 +204,7 @@ const Headline: React.FC<{ lines: Line[]; t: number; side: 1 | -1; exit?: number
       display: "flex",
       flexDirection: "column",
       justifyContent: "center",
-      transform: `translateX(${-side * exit * 400}px)`,
-      opacity: 1 - exit,
-      filter: exit > 0.02 ? `blur(${exit * 16}px)` : undefined,
+      transform: "translateX(0)",
     }}
   >
     {lines.map((line, li) => {
@@ -309,7 +307,7 @@ const Phrase: React.FC<{
   side: 1 | -1;
   /// Appear in place (on a drop) instead of whipping in.
   slam?: boolean;
-  children: (t: number, exit: number) => React.ReactNode;
+  children: (t: number) => React.ReactNode;
 }> = ({ start, beats = 8, side, slam, children }) => {
   const { fps } = useVideoConfig();
   const pre = slam ? 0 : 0.12;
@@ -330,7 +328,7 @@ const PhraseBody: React.FC<{
   side: 1 | -1;
   pre: number;
   slam?: boolean;
-  children: (t: number, exit: number) => React.ReactNode;
+  children: (t: number) => React.ReactNode;
 }> = ({ beats, side, pre, slam, children }) => {
   const t = useSeconds() - pre;
   const enter = slam ? 1 : ease.outExpo((t + pre) / 0.34);
@@ -344,7 +342,7 @@ const PhraseBody: React.FC<{
         opacity: Math.min(1, enter * 3) * (1 - exit * 0.6),
       }}
     >
-      {children(t, exit)}
+      {children(t)}
     </AbsoluteFill>
   );
 };
@@ -406,7 +404,7 @@ const Hook: React.FC<{ t: number }> = ({ t }) => {
       })}
       {/* Name of the provider currently on screen. */}
       {current >= 0 && beat < WALL_AT && (
-        <ProviderName key={current} name={PROVIDERS[current].name} at={FLASH_BEATS[current] * B} t={t} />
+        <ProviderName key={current} name={PROVIDERS[current].name} at={FLASH_BEATS[current] * B} />
       )}
       {beat >= WALL_AT && (
         <div
@@ -432,7 +430,7 @@ const Hook: React.FC<{ t: number }> = ({ t }) => {
   );
 };
 
-const ProviderName: React.FC<{ name: string; at: number; t: number }> = ({ name, at, t }) => {
+const ProviderName: React.FC<{ name: string; at: number }> = ({ name, at }) => {
   const k = useSpringAt(at, { damping: 12, stiffness: 240, mass: 0.6 });
   return (
     <div
@@ -808,20 +806,7 @@ const AccountRow: React.FC<{ section: Section; p: Palette; at: number; t: number
         transform: `translateX(${(1 - k) * 260}px) scale(${lerp(0.9, 1, Math.min(1, k))})`,
       }}
     >
-      <div style={{ display: "flex", alignItems: "center", height: 28, marginTop: 6, padding: "0 4px" }}>
-        <ProviderMark provider={section.provider} size={16} p={p} badge={section.badge} />
-        <div style={{ width: 14 }} />
-        <T size={14} color={p.textPrimary} weight={600}>
-          {section.name}
-        </T>
-        <T size={14} color={p.textTertiary} style={{ marginLeft: 4 }}>
-          {section.plan}
-        </T>
-        <div style={{ flex: 1 }} />
-        <T size={12} color={p.textTertiary}>
-          {section.account}
-        </T>
-      </div>
+      <Heading section={section} p={p} marginTop={6} gap={14} />
       <QuotaGroup quotas={section.quotas} layout={section.layout} p={p} s={s} />
     </div>
   );
@@ -1632,29 +1617,12 @@ const ActivationScene: React.FC<{ t: number }> = ({ t }) => {
 
 const ActivationBlock: React.FC<{ section: Section; p: Palette; fills: Record<string, number> }> = ({ section, p, fills }) => (
   <div style={{ display: "flex", flexDirection: "column", gap: p.cardGap }}>
-    <div style={{ display: "flex", alignItems: "center", height: 28, marginTop: 8, padding: "0 4px" }}>
-      <ProviderMark provider={section.provider} size={16} p={p} badge={section.badge} />
-      <div style={{ width: section.badge ? 14 : 8 }} />
-      <T size={14} color={p.textPrimary} weight={600}>
-        {section.name}
-      </T>
-      <T size={14} color={p.textTertiary} style={{ marginLeft: 4 }}>
-        {section.plan}
-      </T>
-      <div style={{ flex: 1 }} />
-      <T size={12} color={p.textTertiary}>
-        {section.account}
-      </T>
-    </div>
+    <Heading section={section} p={p} />
     <QuotaGroup quotas={section.quotas} layout="cards" p={p} s={STRINGS.en.s} fills={fills} />
   </div>
 );
 
 /* ------------------------------------------------------------- the phrases */
-
-const Scene: React.FC<{ speed: number; children: React.ReactNode }> = ({ speed, children }) => (
-  <Speed.Provider value={speed}>{children}</Speed.Provider>
-);
 
 const UsageScene: React.FC<{ t: number }> = ({ t }) => (
   <AbsoluteFill>
@@ -1678,9 +1646,9 @@ const UsageScene: React.FC<{ t: number }> = ({ t }) => (
         { beat: 8, s: 1.45, x: 260, y: 470, r: -1 },
       ]}
     >
-      <Scene speed={1.25}>
+      <Speed.Provider value={1.25}>
         <Usage bare scrollTo={180} />
-      </Scene>
+      </Speed.Provider>
     </Camera>
   </AbsoluteFill>
 );
@@ -1723,7 +1691,7 @@ const ThemesScene: React.FC<{ t: number }> = ({ t }) => {
         ]}
       />
       <div style={{ position: "absolute", left: 130, top: 385, fontFamily: SEGOE, color: ORANGE }}>
-        <PopWord key={focused} word={theme(focused).name} at={step * THEME_BEATS * B} t={t} size={54} />
+        <PopWord key={focused} word={theme(focused).name} at={step * THEME_BEATS * B} size={54} />
       </div>
       <AbsoluteFill style={{ perspective: 1800 }}>
         {items
@@ -1790,7 +1758,7 @@ const LanguagesScene: React.FC<{ t: number }> = ({ t }) => {
           color: "#fff",
         }}
       >
-        <PopWord key={step} word={HELLO[step]} at={step * B} t={t} size={140} />
+        <PopWord key={step} word={HELLO[step]} at={step * B} size={140} />
         <div style={{ fontSize: 60, fontWeight: 800, letterSpacing: -2, marginTop: 10 }}>
           <span style={{ color: ORANGE }}>8</span> languages.
         </div>
@@ -1819,13 +1787,7 @@ const LanguagesScene: React.FC<{ t: number }> = ({ t }) => {
 };
 
 /// A word that pops in on its beat; the caller keys it per beat.
-const PopWord: React.FC<{ word: string; at: number; t: number; size: number; glow?: boolean }> = ({
-  word,
-  at,
-  t,
-  size,
-  glow,
-}) => {
+const PopWord: React.FC<{ word: string; at: number; size: number }> = ({ word, at, size }) => {
   const k = useSpringAt(at, { damping: 12, stiffness: 260, mass: 0.5 });
   return (
     <div
@@ -1838,7 +1800,6 @@ const PopWord: React.FC<{ word: string; at: number; t: number; size: number; glo
         transformOrigin: "0% 80%",
         opacity: Math.min(1, k * 2),
         filter: k < 0.8 ? `blur(${(1 - k) * 12}px)` : undefined,
-        textShadow: glow ? `0 0 ${40 * pulse(t)}px rgba(251,154,68,0.6)` : undefined,
       }}
     >
       {word}

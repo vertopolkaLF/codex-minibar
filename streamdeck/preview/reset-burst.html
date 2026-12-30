@@ -397,7 +397,6 @@
 
     let playing = true;
     let startedAt = performance.now();
-    let holdMs = 0;
 
     function paint(ms) {
       const svg = renderResetBurstSvg(ms);
@@ -436,8 +435,7 @@
     });
     scrub.addEventListener("input", () => {
       playing = false;
-      holdMs = Number(scrub.value);
-      paint(holdMs);
+      paint(Number(scrub.value));
     });
     window.addEventListener("keydown", event => {
       if (event.code !== "Space" || event.repeat) return;

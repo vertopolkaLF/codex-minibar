@@ -119,25 +119,16 @@ impl LimitProvider for AntigravityClient {
             None => {}
         }
         let user_agent = self.identity.user_agent();
-        if let Some(profile) = &mut self.profile {
-            let (session, project) = profile.session(&self.agent, self.cli_folder.as_deref())?;
-            return read_remote_limits_for_project(
-                &self.agent,
-                API_BASE,
-                QUOTA_API_BASE,
-                &session.access_token,
-                project,
-                &user_agent,
-            )
-            .map(|limits| signed_in_as(limits, session.email));
-        }
-        let session = self.fresh_session()?;
+        let (session, project) = match &mut self.profile {
+            Some(profile) => profile.session(&self.agent, self.cli_folder.as_deref())?,
+            None => (self.fresh_session()?, None),
+        };
         read_remote_limits_for_project(
             &self.agent,
             API_BASE,
             QUOTA_API_BASE,
             &session.access_token,
-            None,
+            project,
             &user_agent,
         )
         .map(|limits| signed_in_as(limits, session.email))
@@ -457,25 +448,22 @@ fn parse_credential_blob(blob: &[u8]) -> Result<AntigravitySession> {
 }
 
 fn decode_credential_text(blob: &[u8]) -> Result<String> {
-    let mut text = if blob.starts_with(&[0xff, 0xfe]) || (blob.len() >= 2 && blob[1] == 0) {
+    let text = if blob.starts_with(&[0xff, 0xfe]) || (blob.len() >= 2 && blob[1] == 0) {
         let utf16 = blob
             .as_chunks::<2>()
             .0
             .iter()
             .map(|&bytes| u16::from_le_bytes(bytes))
             .collect::<Vec<_>>();
-        String::from_utf16_lossy(&utf16)
-            .trim_start_matches('\u{feff}')
-            .trim_matches(char::from(0))
-            .trim()
-            .to_owned()
+        std::borrow::Cow::Owned(String::from_utf16_lossy(&utf16))
     } else {
         String::from_utf8_lossy(blob)
-            .trim_start_matches('\u{feff}')
-            .trim_matches(char::from(0))
-            .trim()
-            .to_owned()
     };
+    let mut text = text
+        .trim_start_matches('\u{feff}')
+        .trim_matches(char::from(0))
+        .trim()
+        .to_owned();
     if let Some(encoded) = text.strip_prefix("go-keyring-base64:") {
         let decoded = STANDARD
             .decode(encoded)
@@ -862,8 +850,7 @@ fn limit_window(item: QuotaObservation) -> LimitWindow {
     LimitWindow {
         used_percent: item
             .remaining_fraction
-            .filter(|value| value.is_finite())
-            .map(|remaining| ((1.0 - remaining.clamp(0.0, 1.0)) * 100.0).round() as u8),
+            .map(|remaining| ((1.0 - remaining) * 100.0).round() as u8),
         resets_at: item.reset_time,
         duration_minutes: item.duration_minutes,
     }
@@ -917,7 +904,7 @@ mod tests {
         ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
     };
 
-    type RecordedRequests = Vec<(String, Value)>;
+    use crate::providers::support::mock_api;
     const TEST_AGENT: &str = "antigravity/cli/9.9.9 test/arch";
 
     #[test]
@@ -1022,25 +1009,21 @@ mod tests {
             limits.secondary.resets_at,
             parse_timestamp("2026-10-21T06:00:00Z")
         );
-        let gemini = weekly(&limits, ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID).unwrap();
+        let gemini = limits
+            .additional_window(ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID)
+            .unwrap();
         assert_eq!(gemini.used_percent, Some(3));
         assert_eq!(gemini.duration_minutes, Some(WEEKLY_MINUTES));
         assert_eq!(gemini.resets_at, parse_timestamp("2026-10-27T14:58:17Z"));
-        let third_party = weekly(&limits, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID).unwrap();
+        let third_party = limits
+            .additional_window(ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID)
+            .unwrap();
         assert_eq!(third_party.used_percent, Some(20));
         assert_eq!(third_party.duration_minutes, Some(WEEKLY_MINUTES));
         assert_eq!(
             third_party.resets_at,
             parse_timestamp("2026-10-28T01:59:37Z")
         );
-    }
-
-    fn weekly<'a>(limits: &'a RateLimits, id: &str) -> Option<&'a LimitWindow> {
-        limits
-            .additional_limits
-            .iter()
-            .find(|limit| limit.id == id)
-            .map(|limit| &limit.window)
     }
 
     #[test]
@@ -1055,11 +1038,15 @@ mod tests {
         assert!(limits.primary.is_empty());
         assert!(limits.secondary.is_empty());
         assert_eq!(
-            weekly(&limits, ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID).and_then(|w| w.used_percent),
+            limits
+                .additional_window(ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID)
+                .and_then(|w| w.used_percent),
             Some(3)
         );
         assert_eq!(
-            weekly(&limits, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID).and_then(|w| w.used_percent),
+            limits
+                .additional_window(ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID)
+                .and_then(|w| w.used_percent),
             Some(20)
         );
     }
@@ -1078,11 +1065,15 @@ mod tests {
             assert_eq!(limits.primary.is_empty(), disabled_group == 0);
             assert_eq!(limits.secondary.is_empty(), disabled_group == 1);
             assert_eq!(
-                weekly(&limits, ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID).is_none(),
+                limits
+                    .additional_window(ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID)
+                    .is_none(),
                 disabled_group == 0
             );
             assert_eq!(
-                weekly(&limits, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID).is_none(),
+                limits
+                    .additional_window(ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID)
+                    .is_none(),
                 disabled_group == 1
             );
 
@@ -1178,7 +1169,9 @@ mod tests {
         assert!(limits.primary.is_empty());
         assert!(limits.secondary.is_empty());
         assert_eq!(
-            weekly(&limits, ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID).and_then(|w| w.used_percent),
+            limits
+                .additional_window(ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID)
+                .and_then(|w| w.used_percent),
             Some(30)
         );
     }
@@ -1196,8 +1189,14 @@ mod tests {
         let limits = limits_from_summary(&summary, None).unwrap();
         assert!(limits.primary.is_empty());
         assert!(limits.secondary.is_empty());
-        assert!(weekly(&limits, ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID).is_none());
-        let third_party = weekly(&limits, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID).unwrap();
+        assert!(
+            limits
+                .additional_window(ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID)
+                .is_none()
+        );
+        let third_party = limits
+            .additional_window(ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID)
+            .unwrap();
         assert_eq!(third_party.used_percent, Some(75));
         assert_eq!(third_party.duration_minutes, Some(WEEKLY_MINUTES));
         assert_eq!(
@@ -1305,63 +1304,6 @@ mod tests {
                 .unwrap_err();
         assert!(error.to_string().contains("run `agy` and sign in again"));
         assert_eq!(peer.join().unwrap().len(), 1);
-    }
-
-    fn mock_api(
-        responses: Vec<(u16, Value)>,
-    ) -> (String, std::thread::JoinHandle<RecordedRequests>) {
-        use std::io::{BufRead, BufReader, Read, Write};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        listener.set_nonblocking(true).unwrap();
-        let peer = std::thread::spawn(move || {
-            let mut requests = Vec::new();
-            for (status, response) in responses {
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(
-                                std::time::Instant::now() < deadline,
-                                "quota request timed out"
-                            );
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(error) => panic!("accept quota request: {error}"),
-                    }
-                };
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut headers = String::new();
-                loop {
-                    let mut line = String::new();
-                    assert!(reader.read_line(&mut line).unwrap() > 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                    headers.push_str(&line);
-                }
-                let length = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length: ")
-                            .map(|length| length.parse::<usize>().unwrap())
-                    })
-                    .unwrap();
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                requests.push((headers, serde_json::from_slice(&body).unwrap()));
-                let response = response.to_string();
-                write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
-            }
-            requests
-        });
-        (base, peer)
     }
 
     #[test]

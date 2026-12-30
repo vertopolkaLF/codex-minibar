@@ -28,13 +28,13 @@ def literals(source):
 
 def inventory(revision=None):
     rows = []
-    for path in sorted(Path('src').rglob('*.rs')):
+    paths = Path('src').rglob('*.rs')
+    if revision:
+        tree = subprocess.check_output(['git', 'ls-tree', '-rz', '--name-only', revision, '--', 'src'])
+        paths = (Path(p) for p in tree.decode('utf-8').split('\0') if p.endswith('.rs'))
+    for path in sorted(paths):
         if revision:
-            tracked = subprocess.run(['git', 'show', f'{revision}:{path.as_posix()}'],
-                                     capture_output=True)
-            if tracked.returncode:
-                continue
-            source = tracked.stdout.decode('utf-8')
+            source = subprocess.check_output(['git', 'show', f'{revision}:{path.as_posix()}']).decode('utf-8')
         else:
             source = path.read_text(encoding='utf-8')
         tests = re.search(r'#\[cfg\(test\)\]\s*mod\s+tests\s*\{', source)

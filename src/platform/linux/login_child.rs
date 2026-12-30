@@ -135,14 +135,16 @@ mod tests {
         time::Duration,
     };
 
-    fn process_tree() -> (LoginChild, BufReader<std::process::ChildStdout>) {
+    fn process_tree(
+        spawn: fn(Command) -> io::Result<LoginChild>,
+    ) -> (LoginChild, BufReader<std::process::ChildStdout>) {
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", "sh -c 'echo ready; exec sleep 30' & wait"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = LoginChild::spawn(command).unwrap();
+        let mut child = spawn(command).unwrap();
         let mut reader = BufReader::new(child.stdout.take().unwrap());
         let mut ready = String::new();
         reader.read_line(&mut ready).unwrap();
@@ -163,7 +165,7 @@ mod tests {
 
     #[test]
     fn cancellation_kills_the_login_and_its_descendant() {
-        let (mut child, reader) = process_tree();
+        let (mut child, reader) = process_tree(LoginChild::spawn);
         child.kill().unwrap();
         assert!(!child.wait().unwrap().success());
         assert_descendant_pipe_closed(reader);
@@ -171,7 +173,7 @@ mod tests {
 
     #[test]
     fn dropping_an_unfinished_login_cleans_up_its_process_group() {
-        let (child, reader) = process_tree();
+        let (child, reader) = process_tree(LoginChild::spawn);
         drop(child);
         assert_descendant_pipe_closed(reader);
     }
@@ -254,16 +256,7 @@ mod tests {
 
     #[test]
     fn cancelling_a_login_still_ends_its_process_group() {
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", "sh -c 'echo ready; exec sleep 30' & wait"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = LoginChild::spawn_login(command).unwrap();
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut ready = String::new();
-        reader.read_line(&mut ready).unwrap();
+        let (mut child, reader) = process_tree(LoginChild::spawn_login);
         child.kill().unwrap();
         child.wait().unwrap();
         assert_descendant_pipe_closed(reader);

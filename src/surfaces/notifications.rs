@@ -74,6 +74,8 @@ pub enum NotificationAction {
     IgnoreGame(String),
     /// Apply or skip an announced automatic reset.
     AutoReset(crate::quota::banked_reset::AutoResetChoice),
+    /// Bound to the particular account and credit displayed on the card.
+    AnnouncedReset(crate::quota::banked_reset::AutoResetChoice, String),
 }
 
 impl NotificationAction {
@@ -195,15 +197,9 @@ impl LimitAlert {
         };
 
         if let Some(family) = group.family {
-            if let Some(source) = group.session {
-                let title = crate::i18n::tr("msg-5h-session").to_owned();
-                let full_label = registry::metric_for_source(kind, source)
-                    .map(|metric| metric.localized_label().to_owned())
-                    .unwrap_or_else(|| title.clone());
-                push_row(source, title, full_label);
-            }
-            if let Some(source) = group.weekly {
-                let title = crate::i18n::tr("weekly").to_owned();
+            for (source, key) in [(group.session, "msg-5h-session"), (group.weekly, "weekly")] {
+                let Some(source) = source else { continue };
+                let title = crate::i18n::tr(key).to_owned();
                 let full_label = registry::metric_for_source(kind, source)
                     .map(|metric| metric.localized_label().to_owned())
                     .unwrap_or_else(|| title.clone());
@@ -349,10 +345,12 @@ impl Notification {
     /// Cards that wait for a decision or a read stay until closed by hand.
     pub fn stays_until_closed(&self) -> bool {
         self.summary.is_some()
-            || self
-                .actions
-                .iter()
-                .any(|(_, action)| matches!(action, NotificationAction::AutoReset(_)))
+            || self.actions.iter().any(|(_, action)| {
+                matches!(
+                    action,
+                    NotificationAction::AutoReset(_) | NotificationAction::AnnouncedReset(..)
+                )
+            })
     }
 
     /// How long the card stays before it leaves on its own. Cards with
@@ -394,11 +392,8 @@ pub fn set_follow_do_not_disturb(enabled: bool) {
     FOLLOW_DO_NOT_DISTURB.store(enabled, Ordering::Relaxed);
 }
 
-/// Why an unsolicited notification is held back right now, if it is. The
-/// card announcing game mode itself is exempt from the game-mode rule.
 /// Whether cards should arrive silently right now: sounds are off or quiet
 /// hours are on. Desktop notification servers play their own sound.
-#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn sounds_muted() -> bool {
     !SOUND_ENABLED.load(Ordering::Relaxed) || quiet_reason(false).is_some()
 }
@@ -680,18 +675,9 @@ fn show_activation(
 #[cfg(windows)]
 pub(crate) fn play_sound(notification: &Notification) {
     // Cards that still show during quiet hours do so silently.
-    if !SOUND_ENABLED.load(Ordering::Relaxed) || quiet_reason(false).is_some() {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        if !windows_impl::accepts_notifications() {
-            return;
-        }
+    if !sounds_muted() && windows_impl::accepts_notifications() {
         windows_impl::play(notification.kind.sound());
     }
-    #[cfg(not(windows))]
-    let _ = notification;
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -833,36 +819,65 @@ impl LimitNotificationTracker {
                 .and_then(|source| source.window(limits))
                 .is_some_and(|window| window.blocks_session(kind));
 
-            if let Some(source) = group.session {
+            for (source, weekly) in [(group.session, false), (group.weekly, true)] {
+                let Some(source) = source else { continue };
                 let window = source.window(limits).unwrap_or(&empty);
                 let state = self.windows.entry(source).or_default();
                 let did_reset = reset_has_occurred(state.resets_at, window.resets_at, now);
-                let can_notify = !group_weekly_exhausted;
-                let deferred = match group.activation_pool {
-                    Some(ActivationPool::Primary) => defer_primary_reset,
-                    Some(ActivationPool::Secondary) => defer_secondary_reset,
-                    None => match source {
-                        MetricSource::Primary => defer_primary_reset,
-                        MetricSource::Secondary => defer_secondary_reset,
-                        MetricSource::Additional(_) => false,
-                    },
+                let deferred = if weekly {
+                    matches!(source, MetricSource::Secondary) && defer_secondary_reset
+                } else {
+                    match group.activation_pool {
+                        Some(ActivationPool::Primary) => defer_primary_reset,
+                        Some(ActivationPool::Secondary) => defer_secondary_reset,
+                        None => match source {
+                            MetricSource::Primary => defer_primary_reset,
+                            MetricSource::Secondary => defer_secondary_reset,
+                            MetricSource::Additional(_) => false,
+                        },
+                    }
                 };
-                if did_reset {
+                let (low_enabled, threshold) = if weekly {
+                    (
+                        allow_weekly && settings.weekly_low_usage_enabled,
+                        settings.weekly_low_usage_threshold_percent,
+                    )
+                } else {
+                    (
+                        settings.low_usage_enabled,
+                        settings.low_usage_threshold_percent,
+                    )
+                };
+                let remaining = window.remaining_percent();
+                // A banked reset can restore usage and advance the deadline
+                // before the old one expires. Re-arm without posting a reset.
+                let early_recovery = remaining.is_some_and(|left| left > threshold)
+                    && state
+                        .resets_at
+                        .zip(window.resets_at)
+                        .is_some_and(|(old, new)| new - old >= NEW_WINDOW_MINIMUM_ADVANCE);
+                if (did_reset || early_recovery) && (!weekly || allow_weekly) {
                     state.startup_low_usage = None;
                 }
+                let metric = registry::metric_for_source(kind, source);
+                let can_notify = if weekly {
+                    allow_weekly
+                } else {
+                    !group_weekly_exhausted
+                };
                 if did_reset && can_notify {
                     match source {
                         MetricSource::Primary => result.primary_reset = true,
                         MetricSource::Secondary => result.secondary_reset = true,
                         MetricSource::Additional(_) => {}
                     }
-                    if let Some(metric) = registry::metric_for_source(kind, source)
+                    if let Some(metric) = metric
                         && settings.limits_changed
                         && !deferred
                     {
                         notify(Notification::limit(
                             NotificationKind::Reset,
-                            &reset_title(group, metric, limits, false),
+                            &reset_title(group, metric, limits, weekly),
                             &name,
                             provider,
                             limits,
@@ -870,73 +885,17 @@ impl LimitNotificationTracker {
                         ));
                     }
                 }
-                if let Some(metric) = registry::metric_for_source(kind, source)
-                    && settings.low_usage_enabled
+                if let Some(metric) = metric
+                    && low_enabled
                 {
-                    let threshold = settings.low_usage_threshold_percent;
                     maybe_notify_low_usage(
-                        &low_usage_label(group, metric, limits, &name, false),
+                        &low_usage_label(group, metric, limits, &name, weekly),
                         (&name, provider, limits, LimitFocus::from_source(source)),
-                        window.remaining_percent(),
+                        remaining,
                         window.resets_at,
                         threshold,
                         &mut state.low_usage_notified,
-                        suppress_startup_low_usage(
-                            state.startup_low_usage,
-                            window.remaining_percent(),
-                            threshold,
-                        ),
-                        now,
-                    );
-                }
-                state.resets_at = window.resets_at;
-            }
-
-            // Free plans have no weekly limit. Their single monthly quota may shift
-            // while the Codex API refreshes, which must not create a reset toast.
-            if let Some(source) = group.weekly {
-                let window = source.window(limits).unwrap_or(&empty);
-                let state = self.windows.entry(source).or_default();
-                let did_reset = reset_has_occurred(state.resets_at, window.resets_at, now);
-                let deferred = matches!(source, MetricSource::Secondary) && defer_secondary_reset;
-                if did_reset && allow_weekly {
-                    state.startup_low_usage = None;
-                    match source {
-                        MetricSource::Primary => result.primary_reset = true,
-                        MetricSource::Secondary => result.secondary_reset = true,
-                        MetricSource::Additional(_) => {}
-                    }
-                    if let Some(metric) = registry::metric_for_source(kind, source)
-                        && settings.limits_changed
-                        && !deferred
-                    {
-                        notify(Notification::limit(
-                            NotificationKind::Reset,
-                            &reset_title(group, metric, limits, true),
-                            &name,
-                            provider,
-                            limits,
-                            LimitFocus::from_source(source),
-                        ));
-                    }
-                }
-                if let Some(metric) = registry::metric_for_source(kind, source)
-                    && settings.weekly_low_usage_enabled
-                    && allow_weekly
-                {
-                    let threshold = settings.weekly_low_usage_threshold_percent;
-                    maybe_notify_low_usage(
-                        &low_usage_label(group, metric, limits, &name, true),
-                        (&name, provider, limits, LimitFocus::from_source(source)),
-                        window.remaining_percent(),
-                        window.resets_at,
-                        threshold,
-                        &mut state.low_usage_notified,
-                        suppress_startup_low_usage(
-                            state.startup_low_usage,
-                            window.remaining_percent(),
-                            threshold,
-                        ),
+                        suppress_startup_low_usage(state.startup_low_usage, remaining, threshold),
                         now,
                     );
                 }
@@ -1644,6 +1603,41 @@ mod tests {
     }
 
     #[test]
+    fn early_recovery_rearms_a_startup_suppressed_warning() {
+        let _host = test_host();
+        let now = Utc.with_ymd_and_hms(2026, 7, 14, 11, 0, 0).unwrap();
+        let settings = NotificationSettings {
+            low_usage_enabled: true,
+            low_usage_threshold_percent: 20,
+            ..Default::default()
+        };
+        let mut tracker = LimitNotificationTracker::default();
+        let name = "early-recovery-low";
+        tracker.named(name.into());
+        for (used, hours) in [(90, 1), (0, 5), (90, 5)] {
+            let snapshot = RateLimits {
+                primary: LimitWindow {
+                    used_percent: Some(used),
+                    resets_at: Some(now + chrono::Duration::hours(hours)),
+                    duration_minutes: Some(300),
+                },
+                ..Default::default()
+            };
+            tracker.observe_at(
+                &snapshot,
+                &settings,
+                ProviderId::primary(ProviderKind::Codex),
+                now,
+                false,
+                false,
+            );
+        }
+        let posted = delivered_for(name);
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].0, NotificationKind::Warning);
+    }
+
+    #[test]
     fn startup_low_usage_stays_suppressed_when_reset_metadata_arrives_later() {
         let reset = Utc.with_ymd_and_hms(2026, 7, 14, 12, 0, 0).unwrap();
         let settings = NotificationSettings {
@@ -1796,13 +1790,51 @@ mod tests {
         assert_eq!(result, LimitNotificationResult::default());
     }
 
-    #[test]
-    fn antigravity_pools_gate_five_hour_resets_on_their_own_weekly_limits() {
+    fn ag_sample(
+        g5: u8,
+        g5_reset: DateTime<Utc>,
+        c5: u8,
+        c5_reset: DateTime<Utc>,
+        g7: u8,
+        g7_reset: DateTime<Utc>,
+        c7: u8,
+        c7_reset: DateTime<Utc>,
+    ) -> RateLimits {
         use crate::providers::registry::{
             ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
         };
         use crate::quota::limits::AdditionalLimit;
+        RateLimits {
+            primary: LimitWindow {
+                used_percent: Some(g5),
+                resets_at: Some(g5_reset),
+                duration_minutes: Some(300),
+            },
+            secondary: LimitWindow {
+                used_percent: Some(c5),
+                resets_at: Some(c5_reset),
+                duration_minutes: Some(300),
+            },
+            limit_name: Some("Gemini".into()),
+            secondary_limit_name: Some("Claude + GPT".into()),
+            additional_limits: vec![
+                AdditionalLimit {
+                    id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+                    title: "Gemini weekly".into(),
+                    window: secondary(g7, g7_reset),
+                },
+                AdditionalLimit {
+                    id: ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID.into(),
+                    title: "Claude + GPT weekly".into(),
+                    window: secondary(c7, c7_reset),
+                },
+            ],
+            ..Default::default()
+        }
+    }
 
+    #[test]
+    fn antigravity_pools_gate_five_hour_resets_on_their_own_weekly_limits() {
         let _host = test_host();
         let previous_reset = Utc.with_ymd_and_hms(2026, 7, 14, 12, 0, 0).unwrap();
         let next_reset = Utc.with_ymd_and_hms(2026, 7, 14, 17, 0, 0).unwrap();
@@ -1815,35 +1847,11 @@ mod tests {
             ..Default::default()
         };
 
-        let sample = |primary_used,
-                      primary_reset,
-                      secondary_used,
-                      secondary_reset,
-                      gemini_weekly_used,
-                      third_party_weekly_used| RateLimits {
-            primary: LimitWindow {
-                used_percent: Some(primary_used),
-                resets_at: Some(primary_reset),
-                duration_minutes: Some(300),
-            },
-            secondary: LimitWindow {
-                used_percent: Some(secondary_used),
-                resets_at: Some(secondary_reset),
-                duration_minutes: Some(300),
-            },
-            additional_limits: vec![
-                AdditionalLimit {
-                    id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-                    title: "Gemini weekly".into(),
-                    window: secondary(gemini_weekly_used, weekly_reset),
-                },
-                AdditionalLimit {
-                    id: ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID.into(),
-                    title: "Claude + GPT weekly".into(),
-                    window: secondary(third_party_weekly_used, weekly_reset),
-                },
-            ],
-            ..Default::default()
+        let sample = |p, p_reset, s, s_reset, g7, c7| {
+            let mut limits = ag_sample(p, p_reset, s, s_reset, g7, weekly_reset, c7, weekly_reset);
+            limits.limit_name = None;
+            limits.secondary_limit_name = None;
+            limits
         };
 
         // 3p-5h (`secondary`) at 100% must NOT suppress Gemini 5h (`primary`) reset.
@@ -1936,37 +1944,19 @@ mod tests {
             ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
             LimitGroupKind,
         };
-        use crate::quota::limits::AdditionalLimit;
 
         let weekly_reset = Utc.with_ymd_and_hms(2026, 7, 21, 12, 0, 0).unwrap();
         let five_hour_reset = Utc.with_ymd_and_hms(2026, 7, 14, 17, 0, 0).unwrap();
-        let ag_limits = RateLimits {
-            primary: LimitWindow {
-                used_percent: Some(15),
-                resets_at: Some(five_hour_reset),
-                duration_minutes: Some(300),
-            },
-            secondary: LimitWindow {
-                used_percent: Some(45),
-                resets_at: Some(five_hour_reset),
-                duration_minutes: Some(300),
-            },
-            limit_name: Some("Gemini".into()),
-            secondary_limit_name: Some("Claude + GPT".into()),
-            additional_limits: vec![
-                AdditionalLimit {
-                    id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-                    title: "Gemini weekly".into(),
-                    window: secondary(25, weekly_reset),
-                },
-                AdditionalLimit {
-                    id: ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID.into(),
-                    title: "Claude + GPT weekly".into(),
-                    window: secondary(65, weekly_reset),
-                },
-            ],
-            ..Default::default()
-        };
+        let ag_limits = ag_sample(
+            15,
+            five_hour_reset,
+            45,
+            five_hour_reset,
+            25,
+            weekly_reset,
+            65,
+            weekly_reset,
+        );
         let ag_provider = ProviderId::primary(ProviderKind::Antigravity);
 
         for (focus, expected_kind, expected_header, expected_used) in [
@@ -2127,7 +2117,6 @@ mod tests {
             ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID,
             LimitGroupKind,
         };
-        use crate::quota::limits::AdditionalLimit;
 
         let _host = test_host();
         let initial_5h = Utc.with_ymd_and_hms(2026, 7, 21, 7, 0, 0).unwrap();
@@ -2144,33 +2133,7 @@ mod tests {
             ..Default::default()
         };
 
-        let sample = |g5, g5_reset, c5, c5_reset, g7, g7_reset, c7, c7_reset| RateLimits {
-            primary: LimitWindow {
-                used_percent: Some(g5),
-                resets_at: Some(g5_reset),
-                duration_minutes: Some(300),
-            },
-            secondary: LimitWindow {
-                used_percent: Some(c5),
-                resets_at: Some(c5_reset),
-                duration_minutes: Some(300),
-            },
-            limit_name: Some("Gemini".into()),
-            secondary_limit_name: Some("Claude + GPT".into()),
-            additional_limits: vec![
-                AdditionalLimit {
-                    id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-                    title: "Gemini weekly".into(),
-                    window: secondary(g7, g7_reset),
-                },
-                AdditionalLimit {
-                    id: ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID.into(),
-                    title: "Claude + GPT weekly".into(),
-                    window: secondary(c7, c7_reset),
-                },
-            ],
-            ..Default::default()
-        };
+        let sample = ag_sample;
 
         let name = "agy-threshold-and-group-test";
         let mut tracker = LimitNotificationTracker::default();
@@ -2238,59 +2201,27 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        assert_eq!(
-            summary[0],
+        for (index, (focus, key)) in [
+            (LimitFocus::Primary, "gemini-5h"),
+            (LimitFocus::Secondary, "claude-gpt-5h"),
             (
-                NotificationKind::Warning,
-                LimitFocus::Primary,
-                crate::i18n::format(
-                    "label-limit-is-low",
-                    &[("label", format!("{name} {}", crate::i18n::tr("gemini-5h")))],
-                ),
-            )
-        );
-        assert_eq!(
-            summary[1],
-            (
-                NotificationKind::Warning,
-                LimitFocus::Secondary,
-                crate::i18n::format(
-                    "label-limit-is-low",
-                    &[(
-                        "label",
-                        format!("{name} {}", crate::i18n::tr("claude-gpt-5h")),
-                    )],
-                ),
-            )
-        );
-        assert_eq!(
-            summary[2],
-            (
-                NotificationKind::Warning,
                 LimitFocus::Additional(ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID),
-                crate::i18n::format(
-                    "label-limit-is-low",
-                    &[(
-                        "label",
-                        format!("{name} {}", crate::i18n::tr("gemini-weekly")),
-                    )],
-                ),
-            )
-        );
-        assert_eq!(
-            summary[3],
+                "gemini-weekly",
+            ),
             (
-                NotificationKind::Warning,
                 LimitFocus::Additional(ANTIGRAVITY_THIRD_PARTY_WEEKLY_LIMIT_ID),
-                crate::i18n::format(
-                    "label-limit-is-low",
-                    &[(
-                        "label",
-                        format!("{name} {}", crate::i18n::tr("claude-gpt-weekly")),
-                    )],
-                ),
-            )
-        );
+                "claude-gpt-weekly",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let title = crate::i18n::format(
+                "label-limit-is-low",
+                &[("label", format!("{name} {}", crate::i18n::tr(key)))],
+            );
+            assert_eq!(summary[index], (NotificationKind::Warning, focus, title));
+        }
         assert_eq!(
             summary[4],
             (

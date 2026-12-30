@@ -441,15 +441,19 @@ fn normalize_model(name: &str) -> String {
     name
 }
 
-fn is_concrete_model(name: &str) -> bool {
-    if matches!(
+fn is_flash_alias(name: &str) -> bool {
+    matches!(
         name,
         "gemini-3-flash-agent"
             | "gemini-3-flash-agent-a"
             | "gemini-3-flash-agent-b"
             | "gemini-3-flash-a"
             | "gemini-3-flash-b"
-    ) {
+    )
+}
+
+fn is_concrete_model(name: &str) -> bool {
+    if is_flash_alias(name) {
         return false;
     }
     name.starts_with("gpt-")
@@ -504,11 +508,7 @@ fn model_by_id(id: u64) -> Option<&'static str> {
 
 pub(super) fn rate_model(model: &str) -> &str {
     match model {
-        "gemini-3-flash-agent"
-        | "gemini-3-flash-agent-a"
-        | "gemini-3-flash-agent-b"
-        | "gemini-3-flash-a"
-        | "gemini-3-flash-b" => return "gemini-3.5-flash",
+        model if is_flash_alias(model) => return "gemini-3.5-flash",
         "gemini-3.7-flash-safety-le" => return "gemini-3.7-flash",
         "gemini-pro-orchestrator-neon" => return "gemini-4-neon",
         "gemini-pro-orchestrator-g1-pro" => return "gemini-4-argon",

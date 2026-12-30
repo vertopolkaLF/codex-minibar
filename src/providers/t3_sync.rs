@@ -402,12 +402,7 @@ fn normalize_resolved_path(path: &Path, fold_windows: bool) -> String {
 /// T3 Code names each profile folder by the SHA-256 of the instance id, so
 /// ids differing only in case stay apart on case-insensitive disks.
 fn profile_key(id: &str) -> String {
-    use std::fmt::Write as _;
-    let mut key = String::with_capacity(64);
-    for byte in Sha256::digest(id.as_bytes()) {
-        let _ = write!(key, "{byte:02x}");
-    }
-    key
+    format!("{:x}", Sha256::digest(id.as_bytes()))
 }
 
 fn signed_in(folder: &Path) -> bool {
@@ -1159,14 +1154,11 @@ mod tests {
                 } else {
                     dir.clone()
                 };
-                list.push(Account {
-                    id: format!("codex_{idx}"),
-                    driver: ProviderKind::Codex,
-                    name: format!("Codex {idx}"),
-                    folder: Some(account_folder),
-                    accent: None,
-                    enabled: true,
-                });
+                list.push(codex_account(
+                    &format!("codex_{idx}"),
+                    &format!("Codex {idx}"),
+                    Some(account_folder),
+                ));
             }
             (settings, list)
         };

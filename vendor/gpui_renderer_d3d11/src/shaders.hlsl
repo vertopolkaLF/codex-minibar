@@ -104,11 +104,6 @@ float4 to_device_position_impl(float2 position) {
     return float4(device_position, 0., 1.);
 }
 
-float4 to_device_position(float2 unit_vertex, Bounds bounds) {
-    float2 position = unit_vertex * bounds.size + bounds.origin;
-    return to_device_position_impl(position);
-}
-
 float quad_depth(uint quad_id) {
     return saturate(float(quad_id + 1u) * depth_scale);
 }
@@ -278,8 +273,7 @@ float4 to_device_position_transformed(float2 unit_vertex, Bounds bounds,
                                       TransformationMatrix transformation) {
     float2 position = unit_vertex * bounds.size + bounds.origin;
     float2 transformed = mul(position, transformation.rotation_scale) + transformation.translation;
-    float2 device_position = transformed / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
-    return float4(device_position, 0.0, 1.0);
+    return to_device_position_impl(transformed);
 }
 
 // Implementation of quad signed distance field
@@ -397,7 +391,11 @@ float4 background_color(PreparedBackground prepared, Background background, Boun
         }
         case 2: {
             float pattern_height_encoded = background.gradient_angle_or_pattern_height;
-            float pattern_width = (pattern_height_encoded / 65535.0) / 255.0;
+            float pattern_width = floor(pattern_height_encoded / 65535.0) / 255.0;
+            if (pattern_width == 0.0) {
+                color.a = 0.0;
+                break;
+            }
             float pattern_interval = fmod(pattern_height_encoded, 65535.0) / 255.0;
             float pattern_height = pattern_width + pattern_interval;
             // Only the rotated x coordinate is used, and a row-vector multiply
@@ -602,9 +600,6 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
         corner_center_to_point.y >= 0.0;
 
     // Vector from straight border inner corner to point.
-    //
-    // 0-width borders are turned into width -1 so that inner_sdf is > 1.0 near
-    // the border. Without this, antialiasing pixels would be drawn.
     float2 straight_border_inner_corner_to_point = corner_to_point + reduced_border;
 
     // Whether the point is beyond the inner edge of the straight border
@@ -688,16 +683,12 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
                 // When corners aren't rounded, the dashes are separately laid
                 // out on each straight line, rather than around the whole
                 // perimeter. This way each line starts and ends with a dash.
-                bool is_horizontal = corner_center_to_point.x < corner_center_to_point.y;
-                // Choosing the right border width for dashed borders.
-                // TODO: A better solution exists taking a look at the whole file.
-                // this does not fix single dashed borders at the corners
-                float2 dashed_border = float2(
-                    max(quad.border_widths.bottom, quad.border_widths.top),
-                    max(quad.border_widths.right, quad.border_widths.left)
-                );
-                float border_width = is_horizontal ? dashed_border.x : dashed_border.y;
-                dash_velocity = dv_numerator / border_width;
+                // Pick the edge in this quadrant, including corners where only
+                // one edge has a border. Use distances relative to its thickness.
+                bool is_horizontal = border.x <= 0.0 ||
+                    (border.y > 0.0 && corner_to_point.y * border.x >= corner_to_point.x * border.y);
+                float border_width = is_horizontal ? border.y : border.x;
+                dash_velocity = border_width > 0.0 ? dv_numerator / border_width : 0.0;
                 t = is_horizontal ? the_point.x : the_point.y;
                 t *= dash_velocity;
                 max_t = is_horizontal ? size.x : size.y;
@@ -804,7 +795,6 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
                 }
             }
             float dash_length = dash_length_per_width / dash_period_per_width;
-            float desired_dash_gap = dash_gap_per_width / dash_period_per_width;
 
             // Straight borders should start and end with a dash, so max_t is
             // reduced to cause this.

@@ -74,12 +74,8 @@ impl SettingsWindow {
                     format!("dock-enabled-{}", widget.id),
                     widget.enabled,
                     false,
-                    Self::h(cx, move |this, enabled: bool, _, cx| {
-                        this.update_widgets::<Dock>(cx, |widgets| {
-                            if let Some(widget) = widgets.get_mut(index) {
-                                widget.enabled = enabled;
-                            }
-                        });
+                    Self::widget_option_handler::<Dock, _>(cx, index, |widget, enabled| {
+                        widget.enabled = enabled
                     }),
                 );
                 let mut row = Row::new(format!("dock-row-{}", widget.id), band_title(index))
@@ -315,13 +311,7 @@ impl SettingsWindow {
                         crate::i18n::tr(title),
                         Some(crate::i18n::tr(description).into()),
                         value,
-                        Self::h(cx, move |this, value: bool, _, cx| {
-                            this.update_widgets::<Dock>(cx, |widgets| {
-                                if let Some(widget) = widgets.get_mut(index) {
-                                    set(widget, value);
-                                }
-                            })
-                        }),
+                        Self::widget_option_handler::<Dock, _>(cx, index, set),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -336,12 +326,8 @@ impl SettingsWindow {
                         crate::i18n::tr("taskbar-show-account-count"),
                         Some(crate::i18n::tr("taskbar-show-account-count-description").into()),
                         show_account_count,
-                        Self::h(cx, move |this, value: bool, _, cx| {
-                            this.update_widgets::<Dock>(cx, |widgets| {
-                                if let Some(widget) = widgets.get_mut(index) {
-                                    widget.show_account_count = value;
-                                }
-                            })
+                        Self::widget_option_handler::<Dock, _>(cx, index, |widget, value| {
+                            widget.show_account_count = value
                         }),
                     )
                 },
@@ -358,16 +344,11 @@ impl SettingsWindow {
                 ]),
                 reset.index(),
                 false,
-                Self::h(cx, move |this, choice: usize, _, cx| {
-                    let reset = TaskbarResetDisplay::ALL
+                Self::widget_option_handler::<Dock, usize>(cx, index, |widget, choice| {
+                    widget.reset = TaskbarResetDisplay::ALL
                         .get(choice)
                         .copied()
                         .unwrap_or_default();
-                    this.update_widgets::<Dock>(cx, |widgets| {
-                        if let Some(widget) = widgets.get_mut(index) {
-                            widget.reset = reset;
-                        }
-                    })
                 }),
             ));
             rows

@@ -28,6 +28,7 @@ const TARBALL_MARKER: &str = "share/doc/codex-minibar/LICENSE";
 /// Staging directories beside the installed program. They vanish on their own
 /// unless the process is killed mid-update.
 const STAGING_PREFIX: &str = ".codex-minibar-update-";
+const STAGING_MARKER: &str = ".codex-minibar-staging-v1";
 /// Waits for this process to exit, because a new instance started earlier
 /// would hand over to it and quit. Bounded: a parent that never reaps this
 /// process leaves a zombie that `kill -0` still finds.
@@ -158,7 +159,7 @@ pub fn install(update: &AvailableUpdate) -> Result<()> {
 
 fn install_appimage(update: &AvailableUpdate, target: &Path) -> Result<()> {
     let staging = staging_dir(target)?;
-    let package = staging.path().join("package.AppImage");
+    let package = staging.dir.path().join("package.AppImage");
     updater::download_package(update, &package)?;
     updater::report_unpack(1, 1);
     swap_in(&package, target)
@@ -166,22 +167,33 @@ fn install_appimage(update: &AvailableUpdate, target: &Path) -> Result<()> {
 
 fn install_tarball(update: &AvailableUpdate, prefix: &Path, binary: &Path) -> Result<()> {
     let staging = staging_dir(binary)?;
-    let package = staging.path().join("package.tar.gz");
+    let package = staging.dir.path().join("package.tar.gz");
     updater::download_package(update, &package)?;
     updater::report_unpack(0, 1);
-    let extracted = staging.path().join("extracted");
+    let extracted = staging.dir.path().join("extracted");
     let root = unpack_tarball(&package, &extracted)?;
     updater::report_unpack(1, 1);
     apply_tarball(&root, prefix, binary)
 }
 
+struct Staging {
+    dir: tempfile::TempDir,
+    // Keep the directory locked through the download, swap and TempDir cleanup.
+    _lock: fs::File,
+}
+
 /// In the target's directory, because a rename cannot cross filesystems.
-fn staging_dir(target: &Path) -> Result<tempfile::TempDir> {
+fn staging_dir(target: &Path) -> Result<Staging> {
     let dir = target.parent().context("install path has no parent")?;
-    tempfile::Builder::new()
+    let dir = tempfile::Builder::new()
         .prefix(STAGING_PREFIX)
         .tempdir_in(dir)
-        .with_context(|| format!("create update staging in {}", dir.display()))
+        .with_context(|| format!("create update staging in {}", dir.display()))?;
+    let lock = fs::File::open(dir.path())?;
+    lock.try_lock().context("lock update staging")?;
+    // Publish ownership only once stale cleanup can see our lock.
+    fs::File::create_new(dir.path().join(STAGING_MARKER))?;
+    Ok(Staging { dir, _lock: lock })
 }
 
 /// Makes `source` executable and durable, then atomically replaces `target`.
@@ -245,7 +257,7 @@ fn apply_tarball(root: &Path, prefix: &Path, binary: &Path) -> Result<()> {
     let desktop = root.join("share/applications/io.github.vertopolkalf.CodexMinibar.desktop");
     if desktop.is_file() {
         let template = fs::read_to_string(&desktop).context("read updated desktop entry")?;
-        fs::write(&desktop, super::identity::desktop_entry(&template, binary))
+        fs::write(&desktop, super::identity::desktop_entry(&template, binary)?)
             .context("set updated desktop entry executable")?;
     }
     copy_tree(&root.join("share"), &prefix.join("share"))?;
@@ -325,9 +337,6 @@ fn relaunch_command(program: &Path, pid: u32, extract: bool) -> Command {
         .stderr(Stdio::null())
         // Outlives a terminal the app was started from.
         .process_group(0);
-    if let Some(dir) = program.parent() {
-        command.current_dir(dir);
-    }
     for variable in APPIMAGE_ENV {
         command.env_remove(variable);
     }
@@ -356,8 +365,16 @@ fn remove_stale_staging_in(dir: &Path) {
     for entry in entries.filter_map(Result::ok) {
         if entry
             .file_name()
-            .to_string_lossy()
-            .starts_with(STAGING_PREFIX)
+            .as_encoded_bytes()
+            .starts_with(STAGING_PREFIX.as_bytes())
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && entry
+                .path()
+                .join(STAGING_MARKER)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+            && let Ok(lock) = fs::File::open(entry.path())
+            && lock.try_lock().is_ok()
         {
             let _ = fs::remove_dir_all(entry.path());
         }
@@ -587,7 +604,7 @@ mod tests {
             fs::read_to_string(prefix.join("share/applications/a.desktop")).unwrap(),
             "entry"
         );
-        let quoted = super::super::autostart::quote_exec(&binary);
+        let quoted = super::super::autostart::quote_exec(binary.to_str().unwrap());
         assert_eq!(
             fs::read_to_string(
                 prefix.join("share/applications/io.github.vertopolkalf.CodexMinibar.desktop")
@@ -720,14 +737,23 @@ mod tests {
     #[test]
     fn stale_staging_is_removed_and_the_install_is_not() {
         let dir = tempfile::tempdir().unwrap();
-        let stale = dir.path().join(format!("{STAGING_PREFIX}abc/package"));
+        let foreign = dir.path().join(format!("{STAGING_PREFIX}abc/package"));
+        touch(&foreign, "unrelated");
         let program = dir.path().join("Codex.AppImage");
+        let active = staging_dir(&program).unwrap();
+        let downloading = active.dir.path().join("package");
+        touch(&downloading, "downloading");
+        let abandoned = staging_dir(&program).unwrap();
+        let stale = abandoned.dir.keep().join("package");
+        drop(abandoned._lock);
         touch(&stale, "partial");
         touch(&program, "image");
 
         remove_stale_staging_in(dir.path());
 
         assert!(!stale.parent().unwrap().exists());
+        assert!(downloading.is_file());
+        assert!(foreign.is_file());
         assert!(program.exists());
     }
 }

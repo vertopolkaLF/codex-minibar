@@ -1,5 +1,3 @@
-use std::collections::{BTreeMap, BTreeSet};
-
 use chrono::{Duration, Local, SecondsFormat};
 use codex_minibar::{
     platform::{local_time, paths},
@@ -34,6 +32,10 @@ fn dual_metric_overview_matches_single_metric_across_ranges_and_filters() {
                 .status()
                 .unwrap()
                 .success()
+        );
+        assert!(
+            dir.path().join("completed").exists(),
+            "child test did not run"
         );
         return;
     };
@@ -73,6 +75,9 @@ fn dual_metric_overview_matches_single_metric_across_ranges_and_filters() {
         OverviewRange::NinetyDays,
     ] {
         let pair = build_overview_snapshots(&limits, &enabled, range);
+        if range == OverviewRange::Past24h {
+            assert_eq!(pair.cost.totals, TokenUsage::default());
+        }
         assert_eq!(
             pair.cost,
             build_overview_snapshot(&limits, &enabled, OverviewMetric::Cost, range)
@@ -171,15 +176,6 @@ fn dual_metric_overview_matches_single_metric_across_ranges_and_filters() {
     )
     .unwrap();
 
-    let group_map = BTreeMap::from([(
-        claude,
-        UsageBucket::Group {
-            driver: ProviderKind::Claude,
-            group_name: Some("Team".into()),
-        },
-    )]);
-    let excluded = BTreeSet::from([UsageBucket::Instance(codex)]);
-
     for range in [
         OverviewRange::Past24h,
         OverviewRange::SevenDays,
@@ -190,25 +186,29 @@ fn dual_metric_overview_matches_single_metric_across_ranges_and_filters() {
         let single_cost = build_overview_snapshot(&limits, &enabled, OverviewMetric::Cost, range);
         let single_tokens =
             build_overview_snapshot(&limits, &enabled, OverviewMetric::Tokens, range);
+        if range == OverviewRange::Past24h {
+            assert!(
+                pair.cost
+                    .model_rows
+                    .iter()
+                    .any(|row| row.label == "gpt-5-alpha" && row.cost_microusd == 400_000)
+            );
+            assert!(
+                pair.cost
+                    .model_rows
+                    .iter()
+                    .all(|row| row.label != "claude-sonnet" && row.label != "claude-haiku")
+            );
+            assert!(
+                pair.cost
+                    .project_rows
+                    .iter()
+                    .all(|row| row.label != "alpha")
+            );
+        }
         assert_eq!(pair.cost, single_cost);
         assert_eq!(pair.tokens, single_tokens);
         assert_eq!(pair.tokens.with_metric(OverviewMetric::Cost), single_cost);
-
-        assert_eq!(
-            combine_groups(&pair.cost, &group_map, OverviewMetric::Cost),
-            combine_groups(&single_cost, &group_map, OverviewMetric::Cost)
-        );
-        assert_eq!(
-            combine_groups(&pair.tokens, &group_map, OverviewMetric::Tokens),
-            combine_groups(&single_tokens, &group_map, OverviewMetric::Tokens)
-        );
-        assert_eq!(
-            exclude_providers(&pair.cost, &excluded, OverviewMetric::Cost),
-            exclude_providers(&single_cost, &excluded, OverviewMetric::Cost)
-        );
-        assert_eq!(
-            exclude_providers(&pair.tokens, &excluded, OverviewMetric::Tokens),
-            exclude_providers(&single_tokens, &excluded, OverviewMetric::Tokens)
-        );
     }
+    std::fs::write(std::path::Path::new(&root).join("completed"), b"").unwrap();
 }

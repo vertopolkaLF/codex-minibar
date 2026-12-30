@@ -95,7 +95,10 @@ just-now = { "" }
 seconds-seconds-ago = { "" }
 
 # English source:
-# minutes-ago = { $v0 } minutes ago
+# minutes-ago = { $v0 ->
+#     [one] { $v0 } minute ago
+#    *[other] { $v0 } minutes ago
+#     }
 minutes-ago = { "" }
 
 # English source:
@@ -333,10 +336,6 @@ usage = { "" }
 # English source:
 # remove-key = Remove key
 remove-key = { "" }
-
-# English source:
-# msg-1-banked-reset = 1 Banked Reset
-msg-1-banked-reset = { "" }
 
 # English source:
 # count-banked-resets = { $count ->
@@ -1386,14 +1385,6 @@ use-two-columns = { "" }
 several-accounts-of-one-provider = { "" }
 
 # English source:
-# follow-t3-code-accounts = Add T3 Code accounts automatically
-follow-t3-code-accounts = { "" }
-
-# English source:
-# follow-t3-code-accounts-description = Each Antigravity account you sign in to in T3 Code gets its own instance here, named as in T3 Code.
-follow-t3-code-accounts-description = { "" }
-
-# English source:
 # separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = Separate tabs gives every instance its own tab. Grouped shows one tab per provider, with an account switcher or every account stacked.
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = { "" }
 
@@ -1804,7 +1795,7 @@ when-5-hour-remaining-hits = { "" }
 when-weekly-remaining-hits = { "" }
 
 # English source:
-# low-usage = Low usage
+# low-usage = Low remaining quota
 low-usage = { "" }
 
 # English source:
@@ -3072,14 +3063,6 @@ applies-immediately-to-every-app-window-and-notification-auto-fol = { "" }
 auto-windows = { "" }
 
 # English source:
-# english = English
-english = { "" }
-
-# English source:
-# msg-russian = Русский
-msg-russian = { "" }
-
-# English source:
 # codex-minibar-settings = Codex Minibar Settings
 codex-minibar-settings = { "" }
 
@@ -3112,7 +3095,7 @@ requests-priced = { "" }
 
 # English source:
 # requests = { $v0 ->
-#     [one] { $v0 } requests
+#     [one] { $v0 } request
 #    *[other] { $v0 } requests
 #     }
 requests = { "" }
@@ -4484,10 +4467,6 @@ linux-popup-placement-description = { "" }
 linux-popup-placement-wayland = { "" }
 
 # English source:
-# popup-drag-header = Drag to move
-popup-drag-header = { "" }
-
-# English source:
 # popup-close = Close panel
 popup-close = { "" }
 
@@ -4876,7 +4855,7 @@ account-group-required = { "" }
 account-group-exists = { "" }
 # disband-account-group = Disband group
 disband-account-group = { "" }
-# disband-account-group-confirm = Group "{$name}" will be removed. All {$count} accounts will remain available individually, keeping their settings and usage history. Widgets linked to this group will be disabled.
+# disband-account-group-confirm = Group "{$name}" will be removed. Accounts ({$count}) will remain available individually, keeping their settings and usage history. Widgets linked to this group will be disabled.
 disband-account-group-confirm = { "" }
 # account-group-disbanded = Group "{$name}" disbanded
 account-group-disbanded = { "" }
@@ -5000,3 +4979,18 @@ kimi-code-cli-sign-in = { "" }
 using-kimi-code-cli-sign-in = { "" }
 # optional-only-needed-without-kimi-cli-or-env = Optional. Only needed without a Kimi Code CLI sign-in or KIMI_CODE_API_KEY.
 optional-only-needed-without-kimi-cli-or-env = { "" }
+
+# linux-game-mode-description = Checks limits and usage less often, runs at low priority and pauses notifications. Automatic turns it on while a detected game is running.
+linux-game-mode-description = { "" }
+# linux-kiro-crew-folder-hint = Select the Kiro Crew executable. Automatic detection is unavailable on Linux.
+linux-kiro-crew-folder-hint = { "" }
+# linux-codex-folder-hint = Folder containing codex. Leave empty for automatic detection.
+linux-codex-folder-hint = { "" }
+# linux-claude-folder-hint = Folder containing claude. Leave empty for automatic detection.
+linux-claude-folder-hint = { "" }
+# linux-cursor-folder-hint = Folder containing cursor. Leave empty for automatic detection.
+linux-cursor-folder-hint = { "" }
+# linux-kiro-folder-hint = Folder containing kiro. Leave empty for automatic detection.
+linux-kiro-folder-hint = { "" }
+# linux-kiro-cli-folder-hint = Folder containing kiro-cli. Leave empty for automatic detection.
+linux-kiro-cli-folder-hint = { "" }

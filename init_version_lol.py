@@ -27,13 +27,9 @@ NIM_DELETE = 0x00000002
 NIF_MESSAGE = 0x00000001
 NIF_ICON = 0x00000002
 NIF_TIP = 0x00000004
-MF_STRING = 0x0000
-TPM_RIGHTBUTTON = 0x0002
 IDI_APPLICATION = 32512
 COMMAND_CLOSE = 1
 COMMAND_REFRESH = 2
-MIIM_ID = 0x00000002
-MIIM_STRING = 0x00000040
 IMAGE_ICON = 1
 LR_LOADFROMFILE = 0x0010
 ODT_MENU = 1
@@ -74,13 +70,6 @@ gdi32.SelectObject.restype = wintypes.HANDLE
 gdi32.DeleteObject.argtypes = [wintypes.HANDLE]
 gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
 gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.DWORD]
-user32.CreatePopupMenu.restype = ctypes.c_void_p
-user32.AppendMenuW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
-user32.AppendMenuW.restype = wintypes.BOOL
-user32.AppendMenuW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
-user32.AppendMenuW.restype = wintypes.BOOL
-user32.TrackPopupMenu.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.HWND, ctypes.c_void_p]
-user32.DestroyMenu.argtypes = [ctypes.c_void_p]
 user32.LoadImageW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT]
 user32.LoadImageW.restype = wintypes.HANDLE
 
@@ -132,7 +121,6 @@ class DRAWITEMSTRUCT(ctypes.Structure):
 
 stop_event = threading.Event()
 refresh_event = threading.Event()
-last_call: datetime | None = None
 next_call: datetime | None = None
 primary_used_percent: int | None = None
 secondary_used_percent: int | None = None
@@ -177,6 +165,7 @@ def read_response(process: subprocess.Popen[str], request_id: int) -> dict:
 def read_rate_limits() -> None:
     """Fetch the actual account limit reset times from local Codex JSON-RPC."""
     global next_call, primary_used_percent, secondary_used_percent, secondary_reset
+    next_call = None
     process = subprocess.Popen(
         [str(CODEX_EXECUTABLE), "-s", "read-only", "-a", "untrusted", "app-server"],
         stdin=subprocess.PIPE,
@@ -281,14 +270,14 @@ def update_tooltip() -> None:
 
 
 def codex_worker() -> None:
-    global last_call
+    attempted_reset = None
     while not stop_event.is_set():
         read_rate_limits()
         update_tooltip()
 
         # Recheck once a minute so a changed server-side reset time is honored.
         # The command runs one minute after the real 5-hour window resets.
-        if next_call is None:
+        if next_call is None or next_call == attempted_reset:
             wait_for_refresh_or_stop(60)
             continue
         run_at = next_call + timedelta(minutes=1)
@@ -297,8 +286,7 @@ def codex_worker() -> None:
             wait_for_refresh_or_stop(min(seconds_until_run, 60))
             continue
 
-        last_call = datetime.now()
-        update_tooltip()
+        attempted_reset = next_call
         try:
             subprocess.run(
                 CODEX_COMMAND,

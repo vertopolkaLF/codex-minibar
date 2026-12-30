@@ -126,100 +126,19 @@ fn resolve_endpoint() -> Endpoint {
     parse_endpoint(raw.as_deref())
 }
 
-fn strip_jsonc(input: &str) -> String {
-    let mut no_comments = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    let mut in_string = false;
-    let mut escaped = false;
-    while let Some(ch) = chars.next() {
-        if in_string {
-            no_comments.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-            no_comments.push(ch);
-        } else if ch == '/' && chars.peek() == Some(&'/') {
-            chars.next();
-            for next in chars.by_ref() {
-                if next == '\n' {
-                    no_comments.push('\n');
-                    break;
-                }
-            }
-        } else if ch == '/' && chars.peek() == Some(&'*') {
-            chars.next();
-            let mut prev = '\0';
-            for next in chars.by_ref() {
-                if prev == '*' && next == '/' {
-                    break;
-                }
-                prev = next;
-            }
-        } else {
-            no_comments.push(ch);
-        }
-    }
-
-    let mut out = String::with_capacity(no_comments.len());
-    let mut chars = no_comments.chars().peekable();
-    let mut in_string = false;
-    let mut escaped = false;
-    while let Some(ch) = chars.next() {
-        if in_string {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-            out.push(ch);
-        } else if ch == ',' {
-            let mut lookahead = chars.clone();
-            let next_sig = lookahead.find(|c| !c.is_ascii_whitespace());
-            if !matches!(next_sig, Some('}' | ']')) {
-                out.push(ch);
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
 fn parse_endpoint(raw: Option<&str>) -> Endpoint {
     let json = raw
-        .map(strip_jsonc)
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|text| crate::jsonc::parse_jsonc(text.as_bytes()).ok())
         .unwrap_or(Value::Null);
-    let server = json
-        .get("server_url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(|url| url.trim_end_matches('/'))
-        .unwrap_or(ZED_URL);
-    let service_url = json
-        .get("credentials_url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(|url| url.trim_end_matches('/'))
-        .unwrap_or(server)
-        .to_owned();
+    let url = |key: &str| {
+        json.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(|url| url.trim_end_matches('/'))
+    };
+    let server = url("server_url").unwrap_or(ZED_URL);
+    let service_url = url("credentials_url").unwrap_or(server).to_owned();
     let api_url = if service_url != server {
         None
     } else if server == ZED_URL || server == STAGING_ZED_URL {
@@ -284,11 +203,6 @@ fn credentials_for(service_url: &str, _allow_prompt: bool) -> Option<(String, St
 }
 
 #[cfg(not(windows))]
-fn zed_attributes(url: &str) -> Vec<(&'static str, &str)> {
-    vec![("url", url)]
-}
-
-#[cfg(not(windows))]
 fn credentials_for(service_url: &str, allow_prompt: bool) -> Option<(String, String)> {
     futures::executor::block_on(async {
         let keyring = oo7::Keyring::new().await.ok()?;
@@ -299,10 +213,7 @@ fn credentials_for(service_url: &str, allow_prompt: bool) -> Option<(String, Str
         {
             return None;
         }
-        let items = keyring
-            .search_items(&zed_attributes(service_url))
-            .await
-            .ok()?;
+        let items = keyring.search_items(&[("url", service_url)]).await.ok()?;
         for item in items {
             if item.label().await.ok().as_deref() != Some("zed-github-account") {
                 continue;
@@ -337,13 +248,13 @@ fn parse_user(body: &Value, now: DateTime<Utc>) -> Result<RateLimits> {
     let Some(plan) = body.get("plan") else {
         bail!("Zed returned an unexpected account response")
     };
-    let plan_name = plan
-        .get("plan_v3")
-        .or_else(|| plan.get("plan"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|plan| !plan.is_empty())
-        .map(http::title_case);
+    let plan_name = ["plan_v3", "plan"].into_iter().find_map(|name| {
+        plan.get(name)?
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(http::title_case)
+    });
     let period_start = http::timestamp(plan.pointer("/subscription_period/started_at"));
     let period_end = http::timestamp(plan.pointer("/subscription_period/ended_at"));
     let predictions = plan.pointer("/usage/edit_predictions");
@@ -428,6 +339,11 @@ mod tests {
 
     #[test]
     fn unlimited_plans_show_the_plan_only() {
+        for empty in [json!(null), json!(" ")] {
+            let limits =
+                parse_user(&json!({"plan":{"plan_v3":empty,"plan":"zed_pro"}}), now()).unwrap();
+            assert_eq!(limits.plan_type.as_deref(), Some("Zed Pro"));
+        }
         let body = json!({
             "user": {"github_login": "octocat"},
             "plan": {"plan_v3": "zed_pro", "usage": {"edit_predictions": {"used": 9000, "limit": "unlimited"}}}

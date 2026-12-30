@@ -252,7 +252,8 @@ impl Stream {
     }
 
     pub(crate) fn return_to_pool(mut self) -> io::Result<()> {
-        if !self.pool_returner.is_poolable() {
+        // A non-pipelining client cannot reuse a stream with unread response bytes.
+        if !self.pool_returner.is_poolable() || !self.buffer().is_empty() {
             return Ok(());
         }
         // ensure stream can be reused
@@ -262,8 +263,7 @@ impl Stream {
     }
 
     pub(crate) fn reset(&mut self) -> io::Result<()> {
-        // When we are turning this back into a regular, non-deadline Stream,
-        // remove any timeouts we set.
+        // Idle sockets have no deadline. Checkout restores the next request's timeouts.
         if let Some(socket) = self.socket() {
             socket.set_read_timeout(None)?;
             socket.set_write_timeout(None)?;
@@ -274,14 +274,6 @@ impl Stream {
 
     pub(crate) fn socket(&self) -> Option<&TcpStream> {
         self.inner.get_ref().socket()
-    }
-
-    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        if let Some(socket) = self.socket() {
-            socket.set_read_timeout(timeout)
-        } else {
-            Ok(())
-        }
     }
 }
 
@@ -348,6 +340,12 @@ pub(crate) fn connect_https(unit: &Unit, hostname: &str) -> Result<Stream, Error
     let pool_key = PoolKey::new(&unit.url, unit.agent.config.proxy.clone());
     let pool_returner = PoolReturner::new(&unit.agent, pool_key);
     Ok(Stream::new(https_stream, remote_addr, pool_returner))
+}
+
+pub(crate) fn set_request_timeouts(socket: &TcpStream, unit: &Unit) -> io::Result<()> {
+    let remaining = unit.deadline.map(time_until_deadline).transpose()?;
+    socket.set_read_timeout(remaining.or(unit.agent.config.timeout_read))?;
+    socket.set_write_timeout(remaining.or(unit.agent.config.timeout_write))
 }
 
 /// If successful, returns a `TcpStream` and the remote address it is connected to.
@@ -437,17 +435,7 @@ pub(crate) fn connect_host(
 
     stream.set_nodelay(unit.agent.config.no_delay)?;
 
-    if let Some(deadline) = unit.deadline {
-        stream.set_read_timeout(Some(time_until_deadline(deadline)?))?;
-    } else {
-        stream.set_read_timeout(unit.agent.config.timeout_read)?;
-    }
-
-    if let Some(deadline) = unit.deadline {
-        stream.set_write_timeout(Some(time_until_deadline(deadline)?))?;
-    } else {
-        stream.set_write_timeout(unit.agent.config.timeout_write)?;
-    }
+    set_request_timeouts(&stream, unit)?;
 
     if proto == Some(Proto::HTTP) && unit.url.scheme() == "https" {
         if let Some(ref proxy) = proxy {
@@ -455,8 +443,7 @@ pub(crate) fn connect_host(
                 stream,
                 "{}",
                 proxy.connect(hostname, port, &unit.agent.config.user_agent)
-            )
-            .unwrap();
+            )?;
             stream.flush()?;
 
             let s = stream.try_clone()?;
@@ -520,76 +507,39 @@ fn connect_socks(
         || Ipv6Addr::from_str(host).is_ok()
         || proto == Proto::SOCKS4
     {
-        match socks_local_nslookup(unit, host, port) {
-            Ok(addr) => addr,
-            Err(err) => return Err(err),
-        }
+        socks_local_nslookup(unit, host, port)?
     } else {
         Domain(String::from(host), port)
     };
 
-    // Since SocksXStream doesn't support set_read_timeout, a suboptimal one is implemented via
-    // thread::spawn.
-    // # Happy Path
-    // 1) thread spawns 2) get_socksX_stream returns ok 3) tx sends result ok
-    // 4) slave_signal signals done and cvar notifies master_signal 5) cvar.wait_timeout receives the done signal
-    // 6) rx receives the socks5 stream and the function exists
-    // # Sad path
-    // 1) get_socksX_stream hangs 2)slave_signal does not send done notification 3) cvar.wait_timeout times out
-    // 3) an exception is thrown.
-    // # Defects
-    // 1) In the event of a timeout, a thread may be left running in the background.
-    // TODO: explore supporting timeouts upstream in Socks5Proxy.
-    #[allow(clippy::mutex_atomic)]
-    let stream = if let Some(deadline) = deadline {
-        use std::sync::mpsc::channel;
-        use std::sync::{Arc, Condvar, Mutex};
-        use std::thread;
-        let master_signal = Arc::new((Mutex::new(false), Condvar::new()));
-        let slave_signal = master_signal.clone();
-        let (tx, rx) = channel();
-        thread::spawn(move || {
-            let (lock, cvar) = &*slave_signal;
-            if tx // try to get a socks stream and send it to the parent thread's rx
-                .send(if proto == Proto::SOCKS5 {
-                    get_socks5_stream(&proxy, &proxy_addr, host_addr)
-                } else {
-                    get_socks4_stream(&proxy_addr, host_addr)
-                })
-                .is_ok()
-            {
-                // if sending the stream has succeeded we need to notify the parent thread
-                let mut done = lock.lock().unwrap();
-                // set the done signal to true
-                *done = true;
-                // notify the parent thread
-                cvar.notify_one();
-            }
-        });
-
-        let (lock, cvar) = &*master_signal;
-        let done = lock.lock().unwrap();
-
-        let timeout_connect = time_until_deadline(deadline)?;
-        let done_result = cvar.wait_timeout(done, timeout_connect).unwrap();
-        let done = done_result.0;
-        if *done {
-            rx.recv().unwrap()?
+    let connect = move || {
+        if proto == Proto::SOCKS5 {
+            get_socks5_stream(&proxy, &proxy_addr, host_addr)
         } else {
-            return Err(io_err_timeout(format!(
+            get_socks4_stream(&proxy_addr, host_addr)
+        }
+    };
+    // The SOCKS library has no timeout. After a timeout the worker may
+    // finish in the background and drop the socket when the receiver is gone.
+    if let Some(deadline) = deadline {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let (tx, rx) = channel();
+        std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(connect());
+        })?;
+        let timeout = time_until_deadline(deadline)?;
+        rx.recv_timeout(timeout).map_err(|error| match error {
+            RecvTimeoutError::Timeout => io_err_timeout(format!(
                 "SOCKS proxy: {}:{} timed out connecting after {}ms.",
                 host,
                 port,
-                timeout_connect.as_millis()
-            )));
-        }
-    } else if proto == Proto::SOCKS5 {
-        get_socks5_stream(&proxy, &proxy_addr, host_addr)?
+                timeout.as_millis()
+            )),
+            RecvTimeoutError::Disconnected => io::Error::new(io::ErrorKind::Other, error),
+        })?
     } else {
-        get_socks4_stream(&proxy_addr, host_addr)?
-    };
-
-    Ok(stream)
+        connect()
+    }
 }
 
 #[cfg(feature = "socks-proxy")]

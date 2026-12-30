@@ -1,5 +1,5 @@
 use std::{
-    io::{Cursor, Read},
+    io::{self, Cursor, Read},
     net::{IpAddr, Ipv4Addr, SocketAddr},
 };
 
@@ -74,6 +74,19 @@ fn create_builder(response: &Response) -> http::response::Builder {
     response_builder
 }
 
+impl Response {
+    /// Build an HTTP response while propagating errors from reading the body.
+    /// Pass [`Response::into_string`] for text, or a custom body reader for bytes.
+    pub fn try_into_http<T>(
+        self,
+        read: impl FnOnce(Self) -> io::Result<T>,
+    ) -> io::Result<http::Response<T>> {
+        create_builder(&self)
+            .body(read(self)?)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+}
+
 /// Converts a [`Response`] into an [`http::Response`], where the body is a reader containing the
 /// body of the response.
 ///
@@ -93,6 +106,7 @@ impl From<Response> for http::Response<Box<dyn Read + Send + Sync + 'static>> {
 }
 
 /// Converts a [`Response`] into an [`http::Response`], where the body is a String.
+/// This infallible adapter panics on body read errors. Use [`Response::try_into_http`] for network responses.
 ///
 /// ```
 /// # fn main() -> Result<(), ureq::Error> {
@@ -104,13 +118,14 @@ impl From<Response> for http::Response<Box<dyn Read + Send + Sync + 'static>> {
 /// ```
 impl From<Response> for http::Response<String> {
     fn from(value: Response) -> Self {
-        create_builder(&value)
-            .body(value.into_string().unwrap())
-            .unwrap()
+        value
+            .try_into_http(Response::into_string)
+            .expect("failed to read HTTP response")
     }
 }
 
 /// Converts a [`Response`] into an [`http::Response`], where the body is a [`Vec<u8>`].
+/// This infallible adapter panics on body read errors. Use [`Response::try_into_http`] for network responses.
 ///
 /// ```
 /// # fn main() -> Result<(), ureq::Error> {
@@ -122,10 +137,13 @@ impl From<Response> for http::Response<String> {
 /// ```
 impl From<Response> for http::Response<Vec<u8>> {
     fn from(value: Response) -> Self {
-        let respone_builder = create_builder(&value);
-        let mut body_buf: Vec<u8> = vec![];
-        value.into_reader().read_to_end(&mut body_buf).unwrap();
-        respone_builder.body(body_buf).unwrap()
+        value
+            .try_into_http(|response| {
+                let mut bytes = Vec::new();
+                response.into_reader().read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })
+            .expect("failed to read HTTP response")
     }
 }
 
@@ -236,6 +254,17 @@ impl From<Request> for http::request::Builder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn truncated_body_returns_read_error() {
+        let response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab"
+            .parse::<crate::Response>()
+            .unwrap();
+        let error = response
+            .try_into_http(crate::Response::into_string)
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
     use crate::header::{add_header, get_header_raw, HeaderLine};
     use std::convert::TryInto;
 

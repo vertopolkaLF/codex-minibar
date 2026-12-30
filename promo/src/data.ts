@@ -6,7 +6,7 @@ export type Pace = { state: "on" | "reserve" | "deficit"; delta?: number; at: nu
 export type Quota = {
   id: string;
   /// Upper-cased by the card.
-  title: "session" | "weekly" | string;
+  title: string;
   left: number;
   reset: string;
   ticks: number;
@@ -25,7 +25,6 @@ export type Section = {
   layout: Layout;
   quotas: Quota[];
   resets?: { count: number; expires: string };
-  credit?: string;
 };
 
 export type Strings = {
@@ -174,14 +173,14 @@ export const STRINGS: Record<string, { label: string; s: Strings }> = {
   },
 };
 
-export const sections = (layouts: Partial<Record<string, Layout>> = {}): Section[] => [
+export const sections = (): Section[] => [
   {
     provider: "claude",
     name: "Claude",
     plan: "Max",
     account: "Personal",
     badge: { text: "P", color: "#E07A3F" },
-    layout: layouts.claude ?? "cards",
+    layout: "cards",
     quotas: [
       { id: "c5", title: "session", left: 64, reset: "2h 41m", ticks: 4, pace: { state: "reserve", delta: 12, at: 46 } },
       { id: "cw", title: "weekly", left: 38, reset: "3d 7h", ticks: 6, pace: { state: "on", at: 58 } },
@@ -193,7 +192,7 @@ export const sections = (layouts: Partial<Record<string, Layout>> = {}): Section
     name: "Codex",
     plan: "Pro",
     account: "vertopolkaLF",
-    layout: layouts.codex ?? "rings",
+    layout: "rings",
     quotas: [
       { id: "x5", title: "session", left: 82, reset: "4h 12m", ticks: 4, pace: { state: "reserve", delta: 9, at: 20 } },
       { id: "xw", title: "weekly", left: 57, reset: "5d 2h", ticks: 6, pace: { state: "on", at: 30 } },
@@ -204,7 +203,7 @@ export const sections = (layouts: Partial<Record<string, Layout>> = {}): Section
     provider: "cursor",
     name: "Cursor",
     plan: "Pro",
-    layout: layouts.cursor ?? "lines",
+    layout: "lines",
     quotas: [
       { id: "u1", title: "Cursor models", left: 73, reset: "21d 9h", ticks: 0, pace: { state: "on", at: 30 } },
       { id: "u2", title: "Other models", left: 91, reset: "21d 9h", ticks: 0, pace: { state: "reserve", delta: 4, at: 30 } },
@@ -216,7 +215,7 @@ export const sections = (layouts: Partial<Record<string, Layout>> = {}): Section
     plan: "Team",
     account: "Work",
     badge: { text: "W", color: "#2F7BEA" },
-    layout: layouts.claudeWork ?? "rings",
+    layout: "rings",
     quotas: [
       { id: "w5", title: "session", left: 100, reset: "", ticks: 4, notStarted: true },
       { id: "ww", title: "weekly", left: 71, reset: "5d 2h", ticks: 6, pace: { state: "reserve", delta: 6, at: 18 } },

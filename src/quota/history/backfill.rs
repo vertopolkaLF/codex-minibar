@@ -185,9 +185,6 @@ fn scan(
     need_weekly: bool,
     need_session: bool,
 ) -> Option<(Option<Series>, Option<Series>)> {
-    if !need_weekly && !need_session {
-        return None;
-    }
     let primary = kind == ProviderKind::Codex && folder.is_none();
     let before = primary.then(store::codex_accounts::identity).flatten();
     if primary && (account.is_none() || before.as_ref().map(|id| id.id.as_str()) != account) {
@@ -229,25 +226,19 @@ fn scan(
                 break;
             }
             let extracted = sample_line(kind, &line);
-            if need_weekly
-                && let Some((at, reset, used)) = extracted.weekly
-                && at >= cutoff
-                && at < end.timestamp()
-            {
-                weekly_samples
-                    .entry(at)
-                    .and_modify(|existing| *existing = (*existing).max((reset, used)))
-                    .or_insert((reset, used));
-            }
-            if need_session
-                && let Some((at, reset, used)) = extracted.session
-                && at >= cutoff
-                && at < end.timestamp()
-            {
-                session_samples
-                    .entry(at)
-                    .and_modify(|existing| *existing = (*existing).max((reset, used)))
-                    .or_insert((reset, used));
+            for (needed, sample, samples) in [
+                (need_weekly, extracted.weekly, &mut weekly_samples),
+                (need_session, extracted.session, &mut session_samples),
+            ] {
+                if needed
+                    && let Some((at, reset, used)) = sample
+                    && (cutoff..end.timestamp()).contains(&at)
+                {
+                    samples
+                        .entry(at)
+                        .and_modify(|existing| *existing = (*existing).max((reset, used)))
+                        .or_insert((reset, used));
+                }
             }
         }
     }
@@ -324,17 +315,15 @@ fn read_minibar_logs(
         };
         for line in BufReader::new(file).lines().map_while(Result::ok) {
             let extracted = minibar_sample(kind, &line, &prefix);
-            if let Some(samples) = weekly_samples.as_deref_mut()
-                && let Some((at, reset, used)) = extracted.weekly
-                && (cutoff..end).contains(&at)
-            {
-                samples.entry(at).or_insert((reset, used));
-            }
-            if let Some(samples) = session_samples.as_deref_mut()
-                && let Some((at, reset, used)) = extracted.session
-                && (cutoff..end).contains(&at)
-            {
-                samples.entry(at).or_insert((reset, used));
+            for (samples, sample) in [
+                (weekly_samples.as_deref_mut(), extracted.weekly),
+                (session_samples.as_deref_mut(), extracted.session),
+            ] {
+                if let (Some(samples), Some((at, reset, used))) = (samples, sample)
+                    && (cutoff..end).contains(&at)
+                {
+                    samples.entry(at).or_insert((reset, used));
+                }
             }
         }
     }

@@ -93,7 +93,12 @@ pub(crate) fn is_reveal_pinned() -> bool {
 /// The footer pin (persisted as `Settings::popup_pinned`): the user keeps the
 /// popup open while working elsewhere. Only tray/hotkey toggles close it.
 pub(crate) fn set_user_pinned(pinned: bool) {
+    #[cfg(not(windows))]
     USER_PINNED.store(pinned, Ordering::SeqCst);
+    #[cfg(windows)]
+    if USER_PINNED.swap(pinned, Ordering::SeqCst) != pinned && is_visible() {
+        crate::ui::popup_window::send_command(crate::ui::popup_window::PopupCommand::Raise);
+    }
 }
 
 pub(crate) fn is_user_pinned() -> bool {

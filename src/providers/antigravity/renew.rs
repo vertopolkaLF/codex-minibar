@@ -297,6 +297,10 @@ fn t3_code_copies(tools: &Path) -> Vec<PathBuf> {
         })
         .filter_map(|(is_native, build)| {
             let program = build.path().join(name);
+            #[cfg(not(windows))]
+            if !crate::platform::linux::apps::is_executable(&program) {
+                return None;
+            }
             let metadata = fs::metadata(&program).ok().filter(fs::Metadata::is_file)?;
             let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             Some((!is_native, std::cmp::Reverse(modified), program))
@@ -641,7 +645,7 @@ fn request(
     method: &'static str,
     params: Value,
     deadline: Instant,
-) -> Result<Value, Failure> {
+) -> Result<(), Failure> {
     let unwritable = |error: io::Error| {
         if error.kind() == io::ErrorKind::TimedOut {
             Failure::TimedOut { method }
@@ -673,7 +677,7 @@ fn request(
             Some(answer) if !asks && answer.as_u64() == Some(id) => {
                 let version = message.get("jsonrpc").and_then(Value::as_str);
                 return match (version, message.get("result"), message.get("error")) {
-                    (Some("2.0"), Some(result), None) => Ok(result.clone()),
+                    (Some("2.0"), Some(_), None) => Ok(()),
                     (Some("2.0"), None, Some(error)) => match error_code(error) {
                         Some(code) => Err(Failure::Refused { method, code }),
                         None => Err(Failure::Malformed { method }),
@@ -737,11 +741,7 @@ mod job {
                 CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
                 Thread32Next,
             },
-            JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-                SetInformationJobObject, TerminateJobObject,
-            },
+            JobObjects::{AssignProcessToJobObject, TerminateJobObject},
             Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
         },
     };
@@ -756,22 +756,7 @@ mod job {
             // SAFETY: every handle is owned and closes on all paths; the
             // structures passed are plain data of the sizes given.
             unsafe {
-                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-                if job.is_null() {
-                    return Err(io::Error::last_os_error());
-                }
-                let job = OwnedHandle::from_raw_handle(job);
-                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                if SetInformationJobObject(
-                    job.as_raw_handle(),
-                    JobObjectExtendedLimitInformation,
-                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                    std::mem::size_of_val(&limits) as u32,
-                ) == 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
+                let job = crate::providers::support::login_child::kill_on_close_job()?;
                 if AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) == 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -1410,8 +1395,22 @@ mod tests {
             fs::create_dir_all(&folder).unwrap();
             let program = folder.join(name);
             fs::write(&program, b"").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            }
             program
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                build(&native, "unfinished"),
+                fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
         let old = build(&native, "old");
         let new = build(&native, "new");
         // Newest of all, but for another architecture: after native builds.

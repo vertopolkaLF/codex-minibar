@@ -77,8 +77,7 @@ pub struct AnnouncedReset {
 const EXACT_EARLY_SLACK: Duration = Duration::minutes(15);
 /// Landing window of a "before" announcement without an explicit start.
 const BEFORE_DEFAULT_WINDOW: Duration = Duration::hours(12);
-/// How long after its deadline another announcement may still be landing.
-/// Only used to decide whether an observation is ambiguous.
+/// A rollout can finish late. The next day's credit belongs to a different rollout.
 const LATE_GRACE: Duration = Duration::hours(6);
 /// A previous window must still have this long to run for its restart to be
 /// unscheduled. Guards against clock skew around natural rollovers.
@@ -180,7 +179,10 @@ impl Observation {
         });
         Some(Self {
             sampled_at: limits.sampled_at,
-            account: limits.account_name.clone(),
+            account: limits
+                .quota_account
+                .clone()
+                .or_else(|| limits.account_name.clone()),
             session,
             weekly,
             banked,
@@ -248,7 +250,21 @@ impl Track {
                     self.banked_uses.push(span);
                 }
                 if granted {
-                    self.banked_grants.push(span);
+                    // A timestamped grant can be attributed even after a long gap
+                    // between samples. Do not also record that entire gap as a grant.
+                    let before = self.banked_grants.len();
+                    for at in observation
+                        .banked
+                        .iter()
+                        .flat_map(|b| &b.credits)
+                        .filter_map(|credit| credit.granted_at)
+                        .filter(|at| *at > span.after && *at <= span.by + GRANT_SLACK)
+                    {
+                        self.banked_grants.push(Span { after: at, by: at });
+                    }
+                    if self.banked_grants.len() == before {
+                        self.banked_grants.push(span);
+                    }
                 }
             } else {
                 // Another login: its quota history says nothing about this one.
@@ -295,14 +311,13 @@ impl Track {
 
 /// Start of the period in which `reset` may land.
 pub fn earliest_landing(reset: &AnnouncedReset) -> DateTime<Utc> {
-    let default = match reset.timing {
+    match reset.timing {
         ResetTiming::Exact => reset.reset_at - EXACT_EARLY_SLACK,
-        ResetTiming::Before => reset.reset_at - BEFORE_DEFAULT_WINDOW,
-    };
-    reset
-        .not_before
-        .filter(|at| *at <= reset.reset_at)
-        .unwrap_or(default)
+        ResetTiming::Before => reset
+            .not_before
+            .filter(|at| *at <= reset.reset_at)
+            .unwrap_or(reset.reset_at - BEFORE_DEFAULT_WINDOW),
+    }
 }
 
 /// When `track` proves that `reset` reached the account, if it does.
@@ -315,6 +330,7 @@ pub fn received_at(
     let earliest = earliest_landing(reset);
     let attributable = |span: &Span| {
         span.by >= earliest
+            && span.after <= reset.reset_at + LATE_GRACE
             && (span.after >= earliest
                 || !earlier_announcement_explains(span, reset, announcements))
     };
@@ -343,7 +359,9 @@ pub fn received_at(
                 .flat_map(|banked| &banked.credits)
                 .find_map(|credit| {
                     credit.granted_at.filter(|at| {
-                        *at >= earliest - GRANT_SLACK && *at <= last.sampled_at + GRANT_SLACK
+                        *at >= earliest - GRANT_SLACK
+                            && *at <= reset.reset_at + LATE_GRACE
+                            && *at <= last.sampled_at + GRANT_SLACK
                     })
                 });
             granted.or_else(|| {
@@ -666,6 +684,52 @@ mod tests {
             received_at(&reset, &track([old_credit]), alone(&reset)),
             None
         );
+    }
+
+    #[test]
+    fn workspace_switch_with_the_same_email_does_not_reset_quota() {
+        let mut track = Track::default();
+        for (hour, workspace, used) in [(16, "one", 70), (18, "two", 20)] {
+            let limits = RateLimits {
+                account_name: Some("ada@example.org".into()),
+                quota_account: Some(workspace.into()),
+                sampled_at: at(23, hour),
+                primary: LimitWindow {
+                    used_percent: Some(used),
+                    resets_at: Some(at(23, 21)),
+                    duration_minutes: Some(300),
+                },
+                ..Default::default()
+            };
+            track.observe(Observation::from_limits(&limits).unwrap());
+        }
+        assert!(track.unscheduled_resets.is_empty());
+    }
+
+    #[test]
+    fn exact_announcements_ignore_a_stale_before_window() {
+        let mut reset = forced(at(23, 18));
+        reset.not_before = Some(at(23, 10));
+        assert_eq!(earliest_landing(&reset), at(23, 18) - EXACT_EARLY_SLACK);
+    }
+
+    #[test]
+    fn a_timestamped_credit_cannot_confirm_yesterdays_announcement() {
+        let mut resets = [
+            announced("old", ResetKind::Banked, ResetTiming::Exact, at(22, 17)),
+            announced("new", ResetKind::Banked, ResetTiming::Exact, at(23, 17)),
+        ];
+        let before = sample(at(22, 8), 30, 40, at(27, 12), Some(0));
+        let mut after = sample(at(23, 19), 35, 45, at(27, 12), Some(1));
+        after.banked.as_mut().unwrap().credits.push(CreditSample {
+            available: true,
+            granted_at: Some(at(23, 17)),
+            expires_at: None,
+        });
+        let tracks = BTreeMap::from([("codex".into(), track([before, after]))]);
+        assert!(apply_receipts(&mut resets, &tracks));
+        assert!(resets[0].received.is_empty());
+        assert_eq!(resets[1].received["codex"], at(23, 17));
     }
 
     #[test]

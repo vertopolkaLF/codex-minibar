@@ -140,7 +140,7 @@ impl LimitProvider for FreebuffClient {
                 .set("Accept", "application/json")
                 .call(),
             "Freebuff quota",
-            crate::i18n::tr("freebuff-sign-in-rejected"),
+            crate::i18n::english("freebuff-sign-in-rejected"),
         )?;
         let body = net::read_limited(response, MAX_RESPONSE_BYTES)?
             .context("Freebuff quota response exceeds the size limit")?;
@@ -212,7 +212,7 @@ impl Profile {
         if self.token_store.as_deref() == Some("keychain") {
             return read_keychain_token(path);
         }
-        bail!("{}", crate::i18n::tr("freebuff-sign-in-required"));
+        bail!("{}", crate::i18n::english("freebuff-sign-in-required"));
     }
 
     fn account_name(&mut self) -> Option<String> {
@@ -255,7 +255,7 @@ fn read_profile(path: &Path) -> Result<Profile> {
     let raw = match fs::read(path) {
         Ok(raw) => Zeroizing::new(raw),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            bail!("{}", crate::i18n::tr("freebuff-sign-in-required"));
+            bail!("{}", crate::i18n::english("freebuff-sign-in-required"));
         }
         Err(error) => return Err(error).context("read Freebuff CLI credentials"),
     };
@@ -263,57 +263,17 @@ fn read_profile(path: &Path) -> Result<Profile> {
         serde_json::from_slice(&raw).context("decode Freebuff CLI credentials")?;
     credentials
         .default
-        .with_context(|| crate::i18n::tr("freebuff-sign-in-required"))
+        .with_context(|| crate::i18n::english("freebuff-sign-in-required"))
 }
 
 #[cfg(windows)]
 fn read_keychain_token(path: &Path) -> Result<Zeroizing<String>> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::{
-        Foundation::ERROR_NOT_FOUND,
-        Security::Credentials::{CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW},
-    };
-
-    struct Credential(*mut CREDENTIALW);
-
-    impl Drop for Credential {
-        fn drop(&mut self) {
-            // SAFETY: CredReadW allocated this buffer for CredFree.
-            unsafe { CredFree(self.0.cast()) };
-        }
-    }
-
-    // Bun.secrets uses a generic credential named service/account and stores
-    // the token as UTF-8 bytes in the credential blob.
     let target = format!("{SECRET_SERVICE}/{}", path.display());
-    let target: Vec<u16> = std::ffi::OsStr::new(&target)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let mut raw = std::ptr::null_mut();
-    // SAFETY: target is NUL-terminated and raw points to writable storage.
-    if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) } == 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
-            bail!("{}", crate::i18n::tr("freebuff-sign-in-required"));
-        }
-        return Err(error).context(crate::i18n::tr("freebuff-keychain-unavailable"));
-    }
-    let credential = Credential(raw);
-    // SAFETY: the structure and blob returned by CredReadW live until CredFree.
-    let credential = unsafe { &*credential.0 };
-    ensure!(
-        !credential.CredentialBlob.is_null() && credential.CredentialBlobSize > 0,
-        "Freebuff credential has no token"
-    );
-    // SAFETY: the blob is non-null and CredReadW returned this byte length.
-    let blob = unsafe {
-        std::slice::from_raw_parts(
-            credential.CredentialBlob,
-            credential.CredentialBlobSize as usize,
-        )
-    };
-    let token = std::str::from_utf8(blob).context("decode Freebuff keychain token")?;
+    let blob = super::support::generic_credential(&target)
+        .context(crate::i18n::english("freebuff-keychain-unavailable"))?
+        .context(crate::i18n::english("freebuff-sign-in-required"))?;
+    ensure!(!blob.is_empty(), "Freebuff credential has no token");
+    let token = std::str::from_utf8(&blob).context("decode Freebuff keychain token")?;
     Ok(Zeroizing::new(token.to_owned()))
 }
 
@@ -342,9 +302,9 @@ fn read_keychain_token(path: &Path) -> Result<Zeroizing<String>> {
                 return Ok(Zeroizing::new(value.to_owned()));
             }
         }
-        bail!("{}", crate::i18n::tr("freebuff-sign-in-required"));
+        bail!("{}", crate::i18n::english("freebuff-sign-in-required"));
     })
-    .context(crate::i18n::tr("freebuff-keychain-unavailable"))
+    .context(crate::i18n::english("freebuff-keychain-unavailable"))
 }
 
 #[derive(Deserialize)]
@@ -441,7 +401,7 @@ impl Session {
             ensure!(
                 !limits.additional_limits.is_empty(),
                 "{}",
-                crate::i18n::tr("freebuff-quota-unavailable")
+                crate::i18n::english("freebuff-quota-unavailable")
             );
         }
         Ok(limits)

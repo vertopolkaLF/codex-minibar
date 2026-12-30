@@ -3,14 +3,9 @@ use std::{
     time::Duration,
 };
 
-use super::formatting::credits_display_value;
 use crate::{
     providers::instances::{AccountGroupKind, ProviderId, ProviderInstance},
-    providers::registry::{
-        LimitSectionKind, ProviderKind, credits_brick_id, limit_section_brick_id, resets_brick_id,
-        usage_brick_id,
-    },
-    quota::limits::RateLimits,
+    providers::registry::ProviderKind,
     settings::PopupTabMode,
     ui::popup,
 };
@@ -30,7 +25,7 @@ pub(crate) enum PopupView {
     Provider(ProviderId),
     /// Every enabled instance of one driver behind a single grouped tab.
     Group(ProviderKind),
-    /// Named group anchored to its first enabled member.
+    /// Named or shared switcher group anchored to its first enabled member.
     Accounts(ProviderId),
 }
 
@@ -91,10 +86,8 @@ impl PopupView {
 
 /// Provider tabs in display order for the enabled instances.
 ///
-/// Accounts in the same group (the driver's default shared group, or a custom
-/// named group) combine into one `PopupView::Accounts` tab whenever 2+ enabled
-/// accounts belong to that group. A single enabled account (or any `Standalone`
-/// account) gets its own plain `PopupView::Provider` tab.
+/// Named groups use Accounts. Shared groups use the configured tab mode.
+/// A single enabled member or a standalone instance gets a plain Provider tab.
 pub(super) fn provider_tab_views(
     instances: &[ProviderInstance],
     mode: PopupTabMode,
@@ -195,23 +188,20 @@ pub(super) fn reordered_instance_ids(
     if source == target {
         return None;
     }
-    let blocks = tabs
+    let mut blocks = tabs
         .iter()
         .map(|tab| tab_members(instances, *tab))
         .collect::<Vec<_>>();
-    let mut moved = blocks.clone();
-    let block = moved.remove(source);
-    moved.insert(target, block);
+    let block = blocks.remove(source);
+    blocks.insert(target, block);
+    let mut moved = blocks.into_iter().flatten();
     let mut order = Vec::with_capacity(instances.len());
     for instance in instances {
-        let provider = instance.provider_id();
-        match blocks.iter().position(|block| block.contains(&provider)) {
-            Some(index) if blocks[index].first() == Some(&provider) => {
-                order.extend(moved[index].iter().map(|member| member.id().to_owned()));
-            }
-            Some(_) => {}
-            None => order.push(instance.id.clone()),
-        }
+        order.push(if instance.enabled {
+            moved.next()?.id().to_owned()
+        } else {
+            instance.id.clone()
+        });
     }
     Some(order)
 }
@@ -318,16 +308,12 @@ pub(super) enum PagerAction {
 pub(super) fn reduce_pager(mut state: PagerState, action: PagerAction) -> PagerState {
     match action {
         PagerAction::SetProviderOrder(order) => {
-            if state.provider_order != order {
-                state.provider_order = order;
-            }
+            state.provider_order = order;
             state
         }
         PagerAction::Select(target) => {
             if state.outgoing.is_some() {
-                if target != state.current {
-                    state.pending = Some(target);
-                }
+                state.pending = (target != state.current).then_some(target);
                 return state;
             }
             if target == state.current {
@@ -345,100 +331,10 @@ pub(super) fn reduce_pager(mut state: PagerState, action: PagerAction) -> PagerS
                 return state;
             }
             state.outgoing = None;
-            let pending = state.pending.take();
-            if let Some(target) = pending
-                && target != state.current
-            {
-                state.direction =
-                    PagerDirection::between(state.current, target, &state.provider_order);
-                state.outgoing = Some(state.current);
-                state.current = target;
-                state.animation_id = state.animation_id.wrapping_add(1);
+            if let Some(target) = state.pending.take() {
+                return reduce_pager(state, PagerAction::Select(target));
             }
             state
         }
-    }
-}
-
-/// Semantic identity of a popup card section, used in its card key.
-///
-/// Keying by meaning rather than position keeps a Monthly or reset card from
-/// inheriting another card's element state when the response changes the
-/// shape of the popup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PopupSection {
-    Error,
-    Monthly,
-    FiveHour,
-    Weekly,
-    UsageStatistics,
-    BankedResets,
-    Credits,
-}
-
-impl PopupSection {
-    pub(super) const fn key(self) -> &'static str {
-        match self {
-            Self::Error => "error",
-            Self::Monthly => "monthly",
-            Self::FiveHour => "five-hour",
-            Self::Weekly => "weekly",
-            Self::UsageStatistics => "usage-statistics",
-            Self::BankedResets => "banked-resets",
-            Self::Credits => "credits",
-        }
-    }
-}
-
-pub(super) fn popup_sections(
-    provider: ProviderKind,
-    limits: &RateLimits,
-    has_error: bool,
-) -> Vec<PopupSection> {
-    let mut sections = Vec::with_capacity(6);
-    if has_error {
-        sections.push(PopupSection::Error);
-    }
-    if crate::providers::registry::descriptor(provider).monthly_only || limits.is_free_plan() {
-        if !limits.secondary.is_empty() {
-            sections.push(PopupSection::Monthly);
-        }
-    } else {
-        if !limits.five_hour_disabled() {
-            sections.push(PopupSection::FiveHour);
-        }
-        if !limits.secondary.is_empty() {
-            sections.push(PopupSection::Weekly);
-        }
-    }
-    if limits.available_reset_count() > 0 {
-        sections.push(PopupSection::BankedResets);
-    }
-    if limits.usage.has_data() {
-        sections.push(PopupSection::UsageStatistics);
-    }
-    if credits_display_value(provider, limits).is_some() {
-        sections.push(PopupSection::Credits);
-    }
-    sections
-}
-
-pub(super) fn limit_section_kind(section: PopupSection) -> Option<LimitSectionKind> {
-    match section {
-        PopupSection::FiveHour => Some(LimitSectionKind::FiveHour),
-        PopupSection::Weekly => Some(LimitSectionKind::Weekly),
-        PopupSection::Monthly => Some(LimitSectionKind::Monthly),
-        _ => None,
-    }
-}
-
-pub(super) fn section_brick_id(provider: ProviderKind, section: PopupSection) -> Option<String> {
-    match section {
-        PopupSection::BankedResets => Some(resets_brick_id(provider)),
-        PopupSection::UsageStatistics => Some(usage_brick_id(provider)),
-        PopupSection::Credits => Some(credits_brick_id(provider)),
-        PopupSection::Error => None,
-        limit_section => limit_section_kind(limit_section)
-            .and_then(|kind| limit_section_brick_id(provider, kind)),
     }
 }

@@ -92,6 +92,34 @@ impl Default for InputColors {
     }
 }
 
+/// Tracks the last applied value separately from in-progress edits.
+#[derive(Default)]
+struct InputSync {
+    external: Option<String>,
+    dirty: bool,
+}
+
+impl InputSync {
+    fn adopt(&mut self, value: &str, focused: bool) -> bool {
+        if self.external.as_deref() == Some(value) || (self.dirty && focused) {
+            return false;
+        }
+        self.external = Some(value.to_owned());
+        self.dirty = false;
+        true
+    }
+
+    /// Enter may normalize back to the original value. Force a fresh
+    /// comparison on the next frame, even while focus remains here.
+    fn commit(&mut self) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+}
+
 pub(crate) struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
@@ -101,9 +129,7 @@ pub(crate) struct TextInput {
     /// Edits whose resulting text fails this check are dropped.
     pub(crate) accept: Option<fn(&str) -> bool>,
     pub(crate) colors: InputColors,
-    /// Last value pushed from settings; lets the owner resync the field when
-    /// the stored value changes elsewhere without clobbering active typing.
-    external: Option<String>,
+    sync: InputSync,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -139,7 +165,7 @@ impl TextInput {
             disabled: false,
             accept: None,
             colors: InputColors::default(),
-            external: None,
+            sync: InputSync::default(),
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -163,6 +189,8 @@ impl TextInput {
     pub(crate) fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         let text: String = text.into();
         self.content = text.into();
+        self.sync.dirty = false;
+        self.last_layout = None;
         let end = self.content.len();
         self.selected_range = end..end;
         self.selection_reversed = false;
@@ -172,12 +200,8 @@ impl TextInput {
 
     /// Adopt a value stored elsewhere unless the user is editing this field.
     pub(crate) fn sync_external(&mut self, value: &str, window: &Window, cx: &mut Context<Self>) {
-        if self.external.as_deref() == Some(value) {
-            return;
-        }
-        let first = self.external.is_none();
-        self.external = Some(value.to_owned());
-        if first || !self.is_focused(window) {
+        let focused = self.is_focused(window);
+        if self.sync.adopt(value, focused) && self.content.as_str() != value {
             self.set_text(value, cx);
         }
     }
@@ -289,7 +313,6 @@ impl TextInput {
             return;
         }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let text = text.replace(['\r', '\n'], "");
             self.replace_text_in_range(None, &text, window, cx);
         }
     }
@@ -391,10 +414,10 @@ impl TextInput {
         cx.notify()
     }
 
-    fn offset_from_utf16(&self, offset: usize) -> usize {
+    fn offset_from_utf16(text: &str, offset: usize) -> usize {
         let mut utf8_offset = 0;
         let mut utf16_count = 0;
-        for ch in self.content.chars() {
+        for ch in text.chars() {
             if utf16_count >= offset {
                 break;
             }
@@ -422,7 +445,15 @@ impl TextInput {
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        Self::utf16_selection(&self.content, 0, range_utf16)
+    }
+
+    /// IME selection offsets are relative to the composition, even when
+    /// the text preceding it has a different UTF-8/UTF-16 width.
+    fn utf16_selection(text: &str, start: usize, range: &Range<usize>) -> Range<usize> {
+        let from = Self::offset_from_utf16(text, range.start);
+        let to = Self::offset_from_utf16(text, range.end);
+        start + from.min(to)..start + from.max(to)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -502,6 +533,8 @@ impl EntityInputHandler for TextInput {
             return;
         }
         self.content = content.into();
+        self.sync.dirty = true;
+        self.last_layout = None;
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
@@ -531,13 +564,15 @@ impl EntityInputHandler for TextInput {
             return;
         }
         self.content = content.into();
+        self.sync.dirty = true;
+        self.last_layout = None;
         self.marked_range =
             (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
         self.selected_range = new_selected_range_utf16
             .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .map(|new_range| new_range.start + range.start..new_range.end + range.start)
+            .map(|selection| Self::utf16_selection(new_text, range.start, selection))
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        self.selection_reversed = false;
         cx.emit(InputEvent::Changed);
         cx.notify();
     }
@@ -835,6 +870,7 @@ impl<V: HasInputs> Inputs<V> {
         this: &mut V,
         id: SharedString,
         value: &str,
+        draft: bool,
         placeholder: SharedString,
         password: bool,
         disabled: bool,
@@ -854,8 +890,14 @@ impl<V: HasInputs> Inputs<V> {
                         if matches!(event, InputEvent::Submit | InputEvent::Blur)
                             && let Some(commit) = this.inputs_mut().commits.get(&sub_id).cloned()
                         {
-                            let text = input.read(cx).text();
-                            commit(this, text, *event, window, cx);
+                            // Dialog drafts survive blur and validation errors. For
+                            // settings, reread the normalized value even if it did
+                            // not change, and never write back an untouched field.
+                            if draft || input.update(cx, |field, _| field.sync.commit()) {
+                                cx.notify();
+                                let text = input.read(cx).text();
+                                commit(this, text, *event, window, cx);
+                            }
                         }
                     },
                 );
@@ -889,5 +931,34 @@ impl<V: 'static> Inputs<V> {
         self.entities.retain(|id, _| !id.starts_with(prefix));
         self.commits.retain(|id, _| !id.starts_with(prefix));
         self.subscriptions.retain(|id, _| !id.starts_with(prefix));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_resyncs_normalized_value_without_a_second_write_on_blur() {
+        let mut sync = InputSync::default();
+        assert!(sync.adopt("ABC", false));
+        sync.dirty = true;
+        assert!(!sync.adopt("external", true));
+        assert!(sync.commit());
+        assert!(sync.adopt("ABC", true));
+        assert!(sync.adopt("external", true));
+        assert!(!sync.commit());
+    }
+
+    #[test]
+    fn composition_selection_uses_inserted_text_and_clamps_to_boundaries() {
+        assert_eq!(TextInput::utf16_selection("中", 1, &(1..1)), 4..4);
+        let prefix = "前".len();
+        let range = TextInput::utf16_selection("😀é", prefix, &(1..99));
+        assert_eq!(&"前😀é後"[range], "é");
+        assert_eq!(
+            TextInput::utf16_selection("", prefix, &(1..1)),
+            prefix..prefix
+        );
     }
 }

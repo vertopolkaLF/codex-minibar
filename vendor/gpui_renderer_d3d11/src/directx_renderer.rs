@@ -9,9 +9,9 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintedPath, PathCurve, PathPaint,
+    PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow, Size,
+    SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(feature = "test-support")]
@@ -24,7 +24,7 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Graphics::{
-            Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
+            Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_SHADER_RESOURCE,
                 D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC1_COLOR,
@@ -79,6 +79,9 @@ pub struct D3D11Renderer {
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
+    // Recovery releases the target before recreating it. A failed retry
+    // must not implicitly switch the window to an opaque HWND swap chain.
+    disable_direct_composition: bool,
     direct_composition: Option<DirectComposition>,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
@@ -86,7 +89,7 @@ pub struct D3D11Renderer {
     width: u32,
     height: u32,
 
-    /// Whether we want to skip drwaing due to device lost events.
+    /// Whether to skip drawing after a device loss.
     ///
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
@@ -306,6 +309,7 @@ impl D3D11Renderer {
             resources: Some(resources),
             globals,
             pipelines,
+            disable_direct_composition,
             direct_composition,
             font_rendering_params,
             invalidate_devices,
@@ -405,7 +409,7 @@ impl D3D11Renderer {
     }
 
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        let disable_direct_composition = self.direct_composition.is_none();
+        let disable_direct_composition = self.disable_direct_composition;
 
         unsafe {
             #[cfg(debug_assertions)]
@@ -540,10 +544,10 @@ impl D3D11Renderer {
             }
 
             match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
+                PrimitiveBatch::Shadows(range) => self.draw_batch(&self.pipelines.shadow_pipeline, range),
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
+                    self.draw_batch(&self.pipelines.quad_pipeline, range)
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
@@ -551,21 +555,20 @@ impl D3D11Renderer {
                         .iter()
                         .map(PaintedPath::tile_count)
                         .sum::<usize>();
-                    self.draw_paths(tiles_start..path_tile_cursor)
+                    self.draw_batch(&self.pipelines.path_tile_pipeline, tiles_start..path_tile_cursor)
                 }
-                PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
+                PrimitiveBatch::Underlines(range) => self.draw_batch(&self.pipelines.underline_pipeline, range),
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
+                    self.draw_sprites(&self.pipelines.mono_sprites, texture_id, range)
                 }
                 PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len())
+                    self.draw_sprites(&self.pipelines.subpixel_sprites, texture_id, range)
                 }
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
+                    self.draw_sprites(&self.pipelines.poly_sprites, texture_id, range)
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                // Native views are only composited on macOS.
-                PrimitiveBatch::NativeViews(_) => Ok(()),
+                // Windows has no surface or native view payload.
+                PrimitiveBatch::Surfaces(_) | PrimitiveBatch::NativeViews(_) => Ok(()),
             }
             .with_context(|| {
                 format!(
@@ -597,9 +600,7 @@ impl D3D11Renderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<image::RgbaImage> {
-        // A pending device-lost recovery (`skip_draws`) leaves the atlas holding
-        // tile references from the previous device; drawing before the forced
-        // re-render rebuilds them panics in `DirectXAtlasTextures::texture`.
+        // Wait for the scene to be rebuilt with the new atlas before readback.
         anyhow::ensure!(
             !self.skip_draws,
             "render_to_image unavailable while recovering from a lost device"
@@ -835,84 +836,36 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_shadows(&mut self, start: usize, len: usize) -> Result<()> {
-        if len == 0 {
+    fn draw_batch<T>(&self, pipeline: &PipelineState<T>, range: Range<usize>) -> Result<()> {
+        if range.is_empty() {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.shadow_pipeline.draw_range(
+        pipeline.draw_range(
             &devices.device_context,
             self.globals
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            start as u32,
-            len as u32,
+            range.start as u32,
+            range.len() as u32,
         )
     }
 
-    fn draw_quads(&mut self, start: usize, len: usize) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.quad_pipeline.draw_range(
-            &devices.device_context,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            start as u32,
-            len as u32,
-        )
-    }
-
-    fn draw_paths(&mut self, tile_range: Range<usize>) -> Result<()> {
-        if tile_range.is_empty() {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.path_tile_pipeline.draw_range(
-            &devices.device_context,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            tile_range.start as u32,
-            tile_range.len() as u32,
-        )
-    }
-
-    fn draw_underlines(&mut self, start: usize, len: usize) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.underline_pipeline.draw_range(
-            &devices.device_context,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            start as u32,
-            len as u32,
-        )
-    }
-
-    fn draw_monochrome_sprites(
-        &mut self,
+    fn draw_sprites<T>(
+        &self,
+        pipeline: &PipelineState<T>,
         texture_id: AtlasTextureId,
-        start: usize,
-        len: usize,
+        range: Range<usize>,
     ) -> Result<()> {
-        if len == 0 {
+        if range.is_empty() {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
         let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
             return Ok(());
         };
-        self.pipelines.mono_sprites.draw_range_with_texture(
+        pipeline.draw_range_with_texture(
             &devices.device_context,
             &texture_view,
             self.globals
@@ -920,68 +873,9 @@ impl D3D11Renderer {
                 .as_ref()
                 .context("batch params buffer missing")?,
             slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
+            range.start as u32,
+            range.len() as u32,
         )
-    }
-
-    fn draw_subpixel_sprites(
-        &mut self,
-        texture_id: AtlasTextureId,
-        start: usize,
-        len: usize,
-    ) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
-            return Ok(());
-        };
-        self.pipelines.subpixel_sprites.draw_range_with_texture(
-            &devices.device_context,
-            &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
-        )
-    }
-
-    fn draw_polychrome_sprites(
-        &mut self,
-        texture_id: AtlasTextureId,
-        start: usize,
-        len: usize,
-    ) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
-            return Ok(());
-        };
-        self.pipelines.poly_sprites.draw_range_with_texture(
-            &devices.device_context,
-            &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
-        )
-    }
-
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
-            return Ok(());
-        }
-        Ok(())
     }
 
     /// Returns the specifications of the GPU used by this renderer.
@@ -1166,7 +1060,7 @@ impl DirectComposition {
     }
 
     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
-        Self::with_device(get_comp_device(dxgi_device)?, hwnd)
+        Self::with_device(unsafe { DCompositionCreateDevice(dxgi_device)? }, hwnd)
     }
 
     fn with_device(comp_device: IDCompositionDevice, hwnd: HWND) -> Result<Self> {
@@ -1353,7 +1247,6 @@ impl<T> PipelineState<T> {
         set_pipeline_state(
             device_context,
             slice::from_ref(&self.instances.view),
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             &self.vertex,
             &self.fragment,
             &self.blend_state,
@@ -1379,7 +1272,6 @@ impl<T> PipelineState<T> {
         set_pipeline_state(
             device_context,
             slice::from_ref(&self.instances.view),
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             &self.vertex,
             &self.fragment,
             &self.blend_state,
@@ -1443,9 +1335,7 @@ impl OpaqueQuadPipeline {
         batch_params_buffer: &ID3D11Buffer,
         quad_count: u32,
     ) -> Result<()> {
-        if quad_count == 0 {
-            return Ok(());
-        }
+        debug_assert_ne!(quad_count, 0);
         quad_pipeline.ensure_range(0, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
@@ -1453,7 +1343,6 @@ impl OpaqueQuadPipeline {
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             &self.vertex,
             &self.fragment,
             &self.blend_state,
@@ -1473,18 +1362,8 @@ impl Drop for D3D11Renderer {
     }
 }
 
-#[inline]
-fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
-    Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
-}
-
-fn create_swap_chain_for_composition(
-    dxgi_factory: &IDXGIFactory6,
-    device: &ID3D11Device,
-    width: u32,
-    height: u32,
-) -> Result<IDXGISwapChain1> {
-    let desc = DXGI_SWAP_CHAIN_DESC1 {
+fn composition_descriptor(width: u32, height: u32) -> DXGI_SWAP_CHAIN_DESC1 {
+    DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
         Height: height,
         Format: RENDER_TARGET_FORMAT,
@@ -1500,7 +1379,16 @@ fn create_swap_chain_for_composition(
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
         Flags: 0,
-    };
+    }
+}
+
+fn create_swap_chain_for_composition(
+    dxgi_factory: &IDXGIFactory6,
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<IDXGISwapChain1> {
+    let desc = composition_descriptor(width, height);
     Ok(unsafe { dxgi_factory.CreateSwapChainForComposition(device, &desc, None)? })
 }
 
@@ -1514,20 +1402,9 @@ fn create_swap_chain(
     use windows::Win32::Graphics::Dxgi::DXGI_MWA_NO_ALT_ENTER;
 
     let desc = DXGI_SWAP_CHAIN_DESC1 {
-        Width: width,
-        Height: height,
-        Format: RENDER_TARGET_FORMAT,
-        Stereo: false.into(),
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: BUFFER_COUNT as u32,
         Scaling: DXGI_SCALING_NONE,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-        Flags: 0,
+        ..composition_descriptor(width, height)
     };
     let swap_chain =
         unsafe { dxgi_factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None) }?;
@@ -1830,7 +1707,6 @@ fn update_batch_start(
 fn set_pipeline_state(
     device_context: &ID3D11DeviceContext,
     buffer_view: &[Option<ID3D11ShaderResourceView>],
-    topology: D3D_PRIMITIVE_TOPOLOGY,
     vertex_shader: &ID3D11VertexShader,
     fragment_shader: &ID3D11PixelShader,
     blend_state: &ID3D11BlendState,
@@ -1839,7 +1715,7 @@ fn set_pipeline_state(
     unsafe {
         device_context.VSSetShaderResources(1, Some(buffer_view));
         device_context.PSSetShaderResources(1, Some(buffer_view));
-        device_context.IASetPrimitiveTopology(topology);
+        device_context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         device_context.VSSetShader(vertex_shader, None);
         device_context.PSSetShader(fragment_shader, None);
         device_context.OMSetBlendState(blend_state, None, 0xFFFFFFFF);

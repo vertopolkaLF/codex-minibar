@@ -5,10 +5,21 @@ set -euo pipefail
 cd "$(dirname "$0")"
 OUT=out/release
 mkdir -p "$OUT"
-ALL=(HomeStill Notifications NotificationsLight Home Layouts Themes Languages Usage Launch)
-TARGETS=("${@:-${ALL[@]}}")
+ALL=(HomeStill Notifications NotificationsLight Home Layouts Themes Languages Usage Launch Patchnotes)
+TARGETS=("$@")
+if (( $# == 0 )); then TARGETS=("${ALL[@]}"); fi
+for target in "${TARGETS[@]}"; do
+  for composition in "${ALL[@]}"; do
+    if [[ "$target" == "$composition" ]]; then continue 2; fi
+  done
+  printf 'Unknown composition: %s\n' "$target" >&2
+  exit 2
+done
 
 frames() { # composition, scale -> PNG sequence with alpha in out/frames/<id>
+  case "$1" in
+    ""|*/*|*..*) printf 'Invalid frame directory: %s\n' "$1" >&2; exit 2 ;;
+  esac
   rm -rf "out/frames/$1"
   npx remotion render "$1" "out/frames/$1" --sequence --image-format=png --scale="$2" --log=error
 }
@@ -43,17 +54,17 @@ for target in "${TARGETS[@]}"; do
   echo "== $target"
   case $target in
     HomeStill) npx remotion still HomeStill "$OUT/home.png" --scale=2 --log=error ;;
-    Notifications) frames Notifications 2 && animated Notifications notifications 1
+    Notifications) frames Notifications 2; animated Notifications notifications 1
       # A soundtrack-carrying MP4 on the dark desktop is part of the launch video.
       ;;
-    NotificationsLight) frames NotificationsLight 2 && animated NotificationsLight notifications-light 1 ;;
+    NotificationsLight) frames NotificationsLight 2; animated NotificationsLight notifications-light 1 ;;
     Patchnotes) patchnotes ;;
     Launch)
       # 4K master; the 1080p cut is downscaled from it.
       npx remotion render Launch "$OUT/launch-4k.mp4" --codec=h264 --crf=18 --scale=2 --log=error
       ffmpeg -y -v error -i "$OUT/launch-4k.mp4" -vf "scale=1920:1080:flags=lanczos" -c:v libx264 -crf 16 -preset slow -c:a copy -movflags +faststart "$OUT/launch-1080p.mp4"
       ;;
-    *) frames "$target" 2 && animated "$target" "$(echo "$target" | tr '[:upper:]' '[:lower:]')" 0 ;;
+    *) frames "$target" 2; animated "$target" "$(echo "$target" | tr '[:upper:]' '[:lower:]')" 0 ;;
   esac
 done
 ls -la "$OUT"

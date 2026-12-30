@@ -1,28 +1,3 @@
-#[cfg(all(feature = "json", feature = "tls"))]
-// test temporarily disabled because httpbin is down / we need to figure out
-// how to eliminate the external dependency.
-// #[test]
-// fn agent_set_header() {
-//     use serde::Deserialize;
-//     use std::collections::HashMap;
-
-//     #[derive(Deserialize, Debug)]
-//     struct HttpBin {
-//         headers: HashMap<String, String>,
-//     }
-
-//     let agent = ureq::Agent::new();
-//     let resp = agent
-//         .get("https://httpbin.org/get")
-//         .set("header", "value")
-//         .set("Connection", "close")
-//         .call()
-//         .unwrap();
-//     assert_eq!(resp.status(), 200);
-//     let json: HttpBin = resp.into_json().unwrap();
-//     // println!("{:?}", json);
-//     assert_eq!("value", json.headers.get("Header").unwrap());
-// }
 #[test]
 #[cfg(feature = "tls")]
 // From here https://badssl.com/download/
@@ -121,21 +96,6 @@ m0Wqhhi8/24Sy934t5Txgkfoltg8ahkx934WjP6WWRnSAu+cf+vW
     // In practice this doesn't matter since this test only tries to prove that
     // we can use a client certificate and the TLS negotiation does work.
     // However our test used to check for a 200, and thus fails.
-
-    // < HTTP/1.1 400 Bad Request
-    // < Server: nginx/1.10.3 (Ubuntu)
-    // < Date: Fri, 26 Nov 2021 13:13:23 GMT
-    // < Content-Type: text/html
-    // < Content-Length: 240
-    // < Connection: close
-    // <
-    // <html>
-    // <head><title>400 The SSL certificate error</title></head>
-    // <body bgcolor="white">
-    // <center><h1>400 Bad Request</h1></center>
-    // <center>The SSL certificate error</center>
-    // <hr><center>nginx/1.10.3 (Ubuntu)</center>
-    // </body>
 
     // We accept that 400 error, but .unwrap() here will fail if the TLS
     // negotiation didn't succeed, and that's what we're testing for.

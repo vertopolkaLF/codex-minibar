@@ -156,7 +156,8 @@ public sealed partial class MinibarState : IDisposable
 
         for (var i = 0; i < left.Count; i++)
         {
-            if (left[i].Id != right[i].Id || left[i].Name != right[i].Name || left[i].Provider != right[i].Provider)
+            if (left[i].Id != right[i].Id || left[i].Name != right[i].Name || left[i].Provider != right[i].Provider
+                || left[i].Icon?.Light != right[i].Icon?.Light || left[i].Icon?.Dark != right[i].Icon?.Dark)
             {
                 return false;
             }

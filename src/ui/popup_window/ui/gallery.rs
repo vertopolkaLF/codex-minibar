@@ -15,7 +15,7 @@ use gpui::{
     ParentElement, PathBuilder, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
     Styled, Subscription, TitlebarOptions, Transformation, Window, WindowBackgroundAppearance,
     WindowBounds, WindowControlArea, WindowHandle, WindowKind, WindowOptions, canvas, div, point,
-    px, radians, relative, size,
+    prelude::FluentBuilder as _, px, radians, relative, size,
 };
 
 use super::{
@@ -32,7 +32,7 @@ use crate::{
             spending_brick_id, usage_brick_id,
         },
     },
-    quota::limits::{LimitWindow, RateLimits},
+    quota::limits::{LimitWindow, ProviderLimits, RateLimits},
     ui::{
         gui::{
             color::{HslaExt, system_dark},
@@ -101,11 +101,18 @@ static GALLERY_OPEN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static GALLERY_WINDOW: RefCell<Option<WindowHandle<GalleryWindow>>> = const { RefCell::new(None) };
+    static GALLERY_GENERATION: Cell<u64> = const { Cell::new(0) };
     static GALLERY_OPENING: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) fn is_open() -> bool {
     GALLERY_OPEN.load(Ordering::SeqCst)
+}
+
+fn next_gallery_generation() -> u64 {
+    let generation = GALLERY_GENERATION.get().wrapping_add(1);
+    GALLERY_GENERATION.set(generation);
+    generation
 }
 
 pub(crate) fn open(popup: Entity<PopupRoot>, cx: &mut App) {
@@ -125,7 +132,8 @@ pub(crate) fn open(popup: Entity<PopupRoot>, cx: &mut App) {
     if GALLERY_OPENING.with(|slot| slot.get()) {
         return;
     }
-    GALLERY_OPENING.with(|slot| slot.set(true));
+    let generation = next_gallery_generation();
+    GALLERY_OPENING.set(true);
     GALLERY_OPEN.store(true, Ordering::SeqCst);
 
     cx.spawn(async move |cx| {
@@ -133,10 +141,16 @@ pub(crate) fn open(popup: Entity<PopupRoot>, cx: &mut App) {
         let opened = cx
             .open_window(options, {
                 let popup = popup.clone();
-                move |window, cx| cx.new(|cx| GalleryWindow::new(popup, window, cx))
+                move |window, cx| cx.new(|cx| GalleryWindow::new(popup, generation, window, cx))
             })
             .await;
 
+        if generation != GALLERY_GENERATION.get() {
+            if let Ok(handle) = opened {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+            return;
+        }
         let handle = match opened {
             Ok(handle) => handle,
             Err(error) => {
@@ -169,7 +183,7 @@ pub(crate) fn open(popup: Entity<PopupRoot>, cx: &mut App) {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(60))
                 .await;
-            if GALLERY_OPEN.load(Ordering::SeqCst) {
+            if generation == GALLERY_GENERATION.get() && is_open() {
                 let _ = position_beside_popup_windows(&handle, cx);
             }
         }
@@ -178,6 +192,7 @@ pub(crate) fn open(popup: Entity<PopupRoot>, cx: &mut App) {
 }
 
 pub(crate) fn close(cx: &mut App) {
+    next_gallery_generation();
     GALLERY_OPEN.store(false, Ordering::SeqCst);
     GALLERY_OPENING.with(|slot| slot.set(false));
     drag_bridge::clear_gallery();
@@ -326,9 +341,9 @@ fn position_beside_popup_windows(
         right: left + width,
         bottom: top + height,
     };
-    super::win32::place_topmost(hwnd, rect);
+    super::win32::place(hwnd, rect);
     if super::win32::window_rect(hwnd) != rect {
-        super::win32::place_topmost(hwnd, rect);
+        super::win32::place(hwnd, rect);
     }
     true
 }
@@ -386,7 +401,31 @@ impl Focusable for GalleryWindow {
 }
 
 impl GalleryWindow {
-    fn new(popup: Entity<PopupRoot>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn finish_drag(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        let Some(drag) = self.active_drag.take() else {
+            return;
+        };
+        let hit = drag_bridge::hit_test_popup(window, event.position);
+        drag_bridge::set_over_popup(false);
+        if let Some(pos) = hit {
+            self.popup
+                .update(cx, |root, cx| root.commit_gallery_drop(drag.item, pos, cx));
+        } else {
+            self.popup
+                .update(cx, |root, cx| root.set_gallery_drag_hover(None, cx));
+        }
+        cx.notify();
+    }
+
+    fn new(
+        popup: Entity<PopupRoot>,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let backdrop = Backdrop::install(window, GALLERY_MAX_SIZE);
         #[cfg(windows)]
         if let Some(hwnd) = crate::ui::gui::hwnd_from_window(window) {
@@ -395,12 +434,12 @@ impl GalleryWindow {
         let appearance = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
         let popup_on_close = popup.clone();
         window.on_window_should_close(cx, move |_, cx| {
-            on_gallery_closing(&popup_on_close, cx);
+            on_gallery_closing(&popup_on_close, generation, cx);
             true
         });
         let popup_on_release = popup.clone();
         let release = cx.on_release(move |_, cx| {
-            on_gallery_closing(&popup_on_release, cx);
+            on_gallery_closing(&popup_on_release, generation, cx);
         });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -490,7 +529,7 @@ impl GalleryWindow {
         &mut self,
         row: &HomeCatalogRow,
         ui: &UiState,
-        limits: &RateLimitsSnapshot<'_>,
+        limits: &ProviderLimits,
         spend_entries: &[(UsageBucket, u64)],
         palette: &Palette,
         window: &Window,
@@ -726,7 +765,7 @@ impl GalleryWindow {
         row_key: &str,
         entry: &HomeCatalogEntry,
         ui: &UiState,
-        limits: &RateLimitsSnapshot<'_>,
+        limits: &ProviderLimits,
         spend_entries: &[(UsageBucket, u64)],
         palette: &Palette,
         window: &Window,
@@ -888,7 +927,7 @@ impl GalleryWindow {
         &self,
         item: &HomeCatalogItem,
         ui: &UiState,
-        limits: &RateLimitsSnapshot<'_>,
+        limits: &ProviderLimits,
         spend_entries: &[(UsageBucket, u64)],
         palette: &Palette,
     ) -> AnyElement {
@@ -910,14 +949,6 @@ impl GalleryWindow {
                 preview_brick(*provider, brick_id, ui, limits.get(*provider), palette)
             }
         }
-    }
-}
-
-struct RateLimitsSnapshot<'a>(&'a crate::quota::limits::ProviderLimits);
-
-impl<'a> RateLimitsSnapshot<'a> {
-    fn get(&self, provider: ProviderId) -> &'a RateLimits {
-        self.0.get(provider)
     }
 }
 
@@ -966,10 +997,9 @@ impl Render for GalleryWindow {
         self.kit.begin_frame(kit_theme, window);
 
         let rows = home_gallery::build_home_catalog(&ui, &limits);
-        let limit_ref = RateLimitsSnapshot(&limits);
         let row_elements = rows
             .iter()
-            .map(|row| self.render_row(row, &ui, &limit_ref, &spend_entries, &palette, window, cx))
+            .map(|row| self.render_row(row, &ui, &limits, &spend_entries, &palette, window, cx))
             .collect::<Vec<_>>();
 
         let remove_active = self.remove_hover.is_some();
@@ -1106,48 +1136,18 @@ impl Render for GalleryWindow {
                         .update(cx, |root, cx| root.set_gallery_drag_hover(hover, cx));
                 },
             ))
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    let Some(drag) = this.active_drag.take() else {
-                        return;
-                    };
-                    let hit = drag_bridge::hit_test_popup(window, event.position);
-                    drag_bridge::set_over_popup(false);
-                    if let Some(pos) = hit {
-                        this.popup
-                            .update(cx, |root, cx| root.commit_gallery_drop(drag.item, pos, cx));
-                    } else {
-                        this.popup
-                            .update(cx, |root, cx| root.set_gallery_drag_hover(None, cx));
-                    }
-                    cx.notify();
-                }),
-            )
-            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                if event.button != MouseButton::Left {
-                    return;
-                }
-                let Some(drag) = this.active_drag.take() else {
-                    return;
-                };
-                let hit = drag_bridge::hit_test_popup(window, event.position);
-                drag_bridge::set_over_popup(false);
-                if let Some(pos) = hit {
-                    this.popup
-                        .update(cx, |root, cx| root.commit_gallery_drop(drag.item, pos, cx));
-                } else {
-                    this.popup
-                        .update(cx, |root, cx| root.set_gallery_drag_hover(None, cx));
-                }
-                cx.notify();
-            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_drag))
+            .capture_any_mouse_up(cx.listener(Self::finish_drag))
             .child(titlebar)
             .child(body)
     }
 }
 
-fn on_gallery_closing(popup: &Entity<PopupRoot>, cx: &mut App) {
+fn on_gallery_closing(popup: &Entity<PopupRoot>, generation: u64, cx: &mut App) {
+    if generation != GALLERY_GENERATION.get() {
+        return;
+    }
+    let closed = next_gallery_generation();
     GALLERY_OPEN.store(false, Ordering::SeqCst);
     GALLERY_OPENING.with(|slot| slot.set(false));
     GALLERY_WINDOW.with(|slot| slot.borrow_mut().take());
@@ -1156,7 +1156,7 @@ fn on_gallery_closing(popup: &Entity<PopupRoot>, cx: &mut App) {
     let popup = popup.clone();
     cx.spawn(async move |cx| {
         popup.update(cx, |root, cx| {
-            if root.home_editing {
+            if closed == GALLERY_GENERATION.get() && root.home_editing {
                 root.set_home_editing(false, cx);
             }
         });
@@ -1263,27 +1263,10 @@ fn mini_segmented_bars(
     let spacing = 4.0_f32.min(120.0 / count as f32);
     let mut row = div().flex().flex_row().gap(px(spacing)).w_full();
     for &(remaining, pace) in segments {
-        let ratio = f32::from(remaining).clamp(0.0, 100.0) / 100.0;
-        let mut track = div()
-            .relative()
+        let track = super::groups::bar(palette, remaining, pace)
             .flex_1()
             .min_w_0()
-            .h(px(6.0))
-            .rounded(px(3.0))
-            .bg(palette.divider)
-            .child(
-                div()
-                    .h_full()
-                    .w(relative(ratio))
-                    .rounded(px(3.0))
-                    .bg(bar_fill(palette, remaining)),
-            );
-        if let Some(pace) = pace {
-            track = track.child(super::components::pace_tick(
-                pace.percent as f32,
-                palette.pace_marker,
-            ));
-        }
+            .h(px(6.0));
         row = row.child(track);
     }
     row.into_any_element()
@@ -1294,13 +1277,13 @@ fn preview_group_brick(
     group_name: Option<&str>,
     brick_id: &str,
     ui: &UiState,
-    limits: &RateLimitsSnapshot<'_>,
+    limits: &ProviderLimits,
     palette: &Palette,
 ) -> AnyElement {
     let members = home_gallery::group_members(&ui.settings.instances, driver, group_name);
     if brick_id == history_brick_id(driver) {
         let synthetic = RateLimits {
-            quota_history: crate::quota::groups::history_series(&members, limits.0),
+            quota_history: crate::quota::groups::history_series(&members, limits),
             ..RateLimits::default()
         };
         return preview_history(driver, &synthetic, palette);
@@ -1312,14 +1295,14 @@ fn preview_group_brick(
             .filter(|id| ui.usage_stats_provider_enabled(*id))
             .collect();
         let synthetic = RateLimits {
-            usage: crate::quota::groups::usage(&usage_members, limits.0).unwrap_or_default(),
+            usage: crate::quota::groups::usage(&usage_members, limits).unwrap_or_default(),
             ..RateLimits::default()
         };
         return preview_usage(&synthetic, palette);
     }
 
     let (total_remaining, capacity, segments, live) =
-        match crate::quota::groups::quota(&members, limits.0, brick_id) {
+        match crate::quota::groups::quota(&members, limits, brick_id) {
             Some(quota) => {
                 let remaining = quota.remaining();
                 let capacity = quota.capacity();
@@ -1425,7 +1408,7 @@ fn preview_brick(
     }
 
     let show_used = ui.settings.show_used_percentage;
-    let window = brick_window(kind, limits, brick_id).filter(|w| !w.is_empty());
+    let window = brick_window(kind, limits, brick_id).filter(|w| w.used_percent.is_some());
     let (used, remaining, live) = match window {
         Some(win) => (
             win.used_percent.unwrap_or(0),
@@ -1465,7 +1448,7 @@ fn preview_brick(
                     ))
                 }),
         )
-        .child(mini_progress_bar(palette, used, remaining))
+        .child(mini_progress_bar(palette, display_pct, remaining))
         .into_any_element()
 }
 
@@ -1538,18 +1521,6 @@ fn preview_history(kind: ProviderKind, limits: &RateLimits, palette: &Palette) -
     .into_any_element()
 }
 
-fn compact_count(n: u64) -> String {
-    if n >= 1_000_000_000 {
-        format!("{:.1}B", n as f64 / 1_000_000_000.0)
-    } else if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}K", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
-}
-
 fn preview_usage(limits: &RateLimits, palette: &Palette) -> AnyElement {
     let daily: Vec<f32> = limits
         .usage
@@ -1557,13 +1528,11 @@ fn preview_usage(limits: &RateLimits, palette: &Palette) -> AnyElement {
         .iter()
         .rev()
         .take(7)
-        .collect::<Vec<_>>()
-        .into_iter()
         .rev()
         .map(|day| day.usage.total_tokens() as f32)
         .collect();
     let max_val = daily.iter().copied().fold(0.0_f32, f32::max);
-    let heights = if !daily.is_empty() && max_val > 0.0 {
+    let heights = if max_val > 0.0 {
         daily.into_iter().map(|v| (v / max_val).max(0.12)).collect()
     } else {
         vec![0.32, 0.64, 0.48, 0.86, 0.54, 0.72, 0.92]
@@ -1571,7 +1540,7 @@ fn preview_usage(limits: &RateLimits, palette: &Palette) -> AnyElement {
     let summary = if limits.usage.has_data() {
         format!(
             "{} {}",
-            compact_count(limits.usage.history.total_tokens()),
+            crate::format::format_token_count(limits.usage.history.total_tokens()),
             crate::i18n::tr("tokens-339143")
         )
     } else {
@@ -1709,14 +1678,6 @@ fn preview_opencode_keys(limits: &RateLimits, palette: &Palette) -> AnyElement {
     }
     rows.into_any_element()
 }
-
-trait DivExt: Sized {
-    fn when(self, condition: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if condition { f(self) } else { self }
-    }
-}
-
-impl<T: Sized> DivExt for T {}
 
 #[cfg(test)]
 mod tests {

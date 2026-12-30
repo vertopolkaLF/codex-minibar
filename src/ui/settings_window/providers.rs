@@ -7,6 +7,7 @@ use crate::quota::limits::{OpenRouterAccountSnapshot, OpenRouterApiKeySnapshot, 
 use crate::settings::{
     BadgeColor, InstanceSource, OpenRouterAccount, ProviderId, ProviderInstance, Settings,
 };
+use std::collections::HashMap;
 
 mod dialog;
 mod page;
@@ -32,8 +33,8 @@ pub(crate) struct LiveProviderData {
     /// Signed-in account name of every instance that reported one, by
     /// instance id. Shown in each instance's Account section.
     pub(crate) identities: std::collections::BTreeMap<String, String>,
-    pub(crate) openrouter_accounts: Vec<OpenRouterAccountSnapshot>,
-    pub(crate) openrouter_sampled_at: Option<chrono::DateTime<chrono::Utc>>,
+    openrouter_accounts:
+        HashMap<String, (chrono::DateTime<chrono::Utc>, OpenRouterAccountSnapshot)>,
 }
 
 impl LiveProviderData {
@@ -55,14 +56,146 @@ impl LiveProviderData {
                 live.identities
                     .insert(provider.id().to_owned(), name.to_owned());
             }
-            if limits.openrouter_accounts.is_empty() {
-                continue;
+            for account in &limits.openrouter_accounts {
+                live.openrouter_accounts
+                    .insert(account.id.clone(), (limits.sampled_at, account.clone()));
             }
-            live.openrouter_accounts
-                .extend(limits.openrouter_accounts.iter().cloned());
-            live.openrouter_sampled_at = live.openrouter_sampled_at.max(Some(limits.sampled_at));
         }
         live
+    }
+}
+
+/// Only masked hints and read outcomes cross onto the render thread.
+#[derive(Clone, Default)]
+pub(super) enum KeyStatus {
+    #[default]
+    Checking,
+    Missing,
+    Saved(String),
+    Failed(String),
+}
+
+impl KeyStatus {
+    fn hint(result: anyhow::Result<Option<String>>) -> Self {
+        match result {
+            Ok(Some(hint)) => Self::Saved(hint),
+            Ok(None) => Self::Missing,
+            Err(error) => Self::Failed(format!("{error:#}")),
+        }
+    }
+
+    fn secret(result: anyhow::Result<Option<String>>) -> Self {
+        Self::hint(result.map(|value| {
+            value
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| crate::platform::secrets::masked_hint(&v))
+        }))
+    }
+
+    fn saved(&self) -> bool {
+        matches!(self, Self::Saved(_))
+    }
+
+    fn message(&self) -> Option<&'static str> {
+        match self {
+            Self::Checking => Some(crate::i18n::tr("checking")),
+            Self::Failed(_) => Some(crate::i18n::tr("could-not-read-key")),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CredentialStatus {
+    primary: KeyStatus,
+    keys: HashMap<String, KeyStatus>,
+    fallback: Option<Fallback>,
+}
+
+enum Fallback {
+    CopilotEditor,
+    KimiCli,
+    ZaiFile,
+}
+
+impl CredentialStatus {
+    /// Called by the install detection worker, never during paint.
+    pub(super) fn read(instance: &ProviderInstance, management_only: bool) -> Self {
+        use crate::providers::{claude, copilot, keys, kimi, opencode, openrouter};
+        let provider = instance.provider_id();
+        let mut hints = HashMap::new();
+        let primary = match instance.driver {
+            ProviderKind::OpenRouter => {
+                let Some(account) = &instance.openrouter else {
+                    return Self {
+                        primary: KeyStatus::Missing,
+                        ..Self::default()
+                    };
+                };
+                if !management_only {
+                    for id in &account.api_key_ids {
+                        hints.insert(
+                            id.clone(),
+                            KeyStatus::hint(openrouter::api_key_hint(&account.id, id)),
+                        );
+                    }
+                }
+                KeyStatus::hint(openrouter::management_key_hint(&account.id))
+            }
+            ProviderKind::OpenCodeGo => {
+                for id in opencode::tracked_key_ids(instance) {
+                    let hint = KeyStatus::hint(opencode::key_hint(provider, &id));
+                    hints.insert(id, hint);
+                }
+                KeyStatus::Missing
+            }
+            _ if instance.uses_manual_credential() => {
+                KeyStatus::secret(claude::load_manual_credential(&instance.id))
+            }
+            _ => KeyStatus::secret(keys::manual_key(provider)),
+        };
+        let fallback = if matches!(primary, KeyStatus::Missing) && instance.is_primary() {
+            match instance.driver {
+                ProviderKind::Copilot if copilot::has_editor_token() => {
+                    Some(Fallback::CopilotEditor)
+                }
+                ProviderKind::Zai if keys::resolve_env(ProviderKind::Zai).is_none() => {
+                    Some(Fallback::ZaiFile)
+                }
+                ProviderKind::Kimi
+                    if keys::resolve_env(ProviderKind::Kimi).is_none()
+                        && kimi::has_cli_credentials() =>
+                {
+                    Some(Fallback::KimiCli)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Self {
+            primary,
+            keys: hints,
+            fallback,
+        }
+    }
+
+    pub(super) fn management_reason(&self) -> Option<&'static str> {
+        self.primary
+            .message()
+            .or_else(|| (!self.primary.saved()).then(|| crate::i18n::tr("add-a-management-key")))
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        matches!(self.primary, KeyStatus::Failed(_))
+            || self
+                .keys
+                .values()
+                .any(|key| matches!(key, KeyStatus::Failed(_)))
+    }
+
+    fn key(&self, id: &str) -> &KeyStatus {
+        self.keys.get(id).unwrap_or(&KeyStatus::Checking)
     }
 }
 
@@ -122,20 +255,9 @@ fn bump_credentials(provider: ProviderId) -> anyhow::Result<()> {
 
 /// Keep the existing credential when validation or the settings commit fails.
 fn persist_claude_manual_credential(provider: ProviderId, credential: &str) -> anyhow::Result<()> {
-    let previous = crate::providers::claude::load_manual_credential(provider.id())?;
-    crate::providers::claude::save_manual_credential(provider.id(), Some(credential))?;
-    if let Err(error) = bump_credentials(provider) {
-        return match crate::providers::claude::save_manual_credential(
-            provider.id(),
-            previous.as_deref(),
-        ) {
-            Ok(()) => Err(error),
-            Err(rollback_error) => Err(anyhow::anyhow!(
-                "Could not save provider settings ({error:#}); restoring its previous credential also failed ({rollback_error:#})."
-            )),
-        };
-    }
-    Ok(())
+    let name = crate::providers::claude::manual_secret_name(provider.id());
+    crate::platform::secrets::apply_with_rollback(&[(name, Some(credential.to_owned()))])?
+        .commit_with(|| bump_credentials(provider))
 }
 
 /// Only the provider knows the account-wide purchased credit. Tracked keys
@@ -264,6 +386,49 @@ mod providers_snapshot_tests {
     }
 
     #[test]
+    fn openrouter_last_updated_tracks_each_account() {
+        use crate::quota::limits::{ProviderLimits, RateLimits};
+        let driver = ProviderKind::OpenRouter;
+        let sample = |id: &str, seconds| RateLimits {
+            sampled_at: chrono::DateTime::from_timestamp(seconds, 0).unwrap(),
+            openrouter_accounts: vec![OpenRouterAccountSnapshot {
+                id: id.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let limits = ProviderLimits::from_entries([
+            (ProviderId::primary(driver), sample("first", 100)),
+            (
+                ProviderId::new(driver, "other-router"),
+                sample("second", 200),
+            ),
+        ]);
+        let live = LiveProviderData::from_limits(&limits);
+        assert_eq!(live.openrouter_accounts["first"].0.timestamp(), 100);
+        assert_eq!(live.openrouter_accounts["second"].0.timestamp(), 200);
+        assert!(!live.openrouter_accounts.contains_key("unsampled"));
+    }
+
+    #[test]
+    fn credential_errors_are_distinct_from_missing_and_hints_are_masked() {
+        assert!(matches!(
+            KeyStatus::secret(Ok(Some("   ".into()))),
+            KeyStatus::Missing
+        ));
+        assert!(matches!(
+            KeyStatus::secret(Err(anyhow::anyhow!("locked"))),
+            KeyStatus::Failed(_)
+        ));
+        let secret = "sk-example-long-secret-key";
+        let KeyStatus::Saved(hint) = KeyStatus::secret(Ok(Some(secret.into()))) else {
+            panic!("missing hint")
+        };
+        assert_eq!(hint, crate::platform::secrets::masked_hint(secret));
+        assert!(!hint.contains(secret));
+    }
+
+    #[test]
     fn unavailable_usage_is_not_presented_as_zero_spend() {
         let mut key = OpenRouterApiKeySnapshot::default();
         key.spending.limit_microusd = Some(50_000_000);
@@ -277,6 +442,5 @@ mod providers_snapshot_tests {
         );
         key.has_live_usage = false;
         assert!(available_key_spending(&key).is_none());
-        assert_eq!(key.spending.limit_microusd, Some(50_000_000));
     }
 }

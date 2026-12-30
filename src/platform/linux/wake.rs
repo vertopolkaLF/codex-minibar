@@ -27,13 +27,9 @@ pub fn wait(timeout: Duration) {
         std::thread::sleep(timeout);
         return;
     };
-    let mut pending = if *pending {
-        pending
-    } else {
-        match SIGNAL.wait_timeout_while(pending, timeout, |pending| !*pending) {
-            Ok((pending, _)) => pending,
-            Err(_) => return,
-        }
+    let Ok((mut pending, _)) = SIGNAL.wait_timeout_while(pending, timeout, |pending| !*pending)
+    else {
+        return;
     };
     *pending = false;
 }

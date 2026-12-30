@@ -1,4 +1,4 @@
-//! Hands URLs and files to the Windows shell.
+//! Opens URLs and files through the Windows shell or xdg-open on Linux.
 
 use std::path::Path;
 

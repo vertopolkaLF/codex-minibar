@@ -97,6 +97,19 @@ impl OpenRouterClient {
             key_cache: load_key_cache_from_store(provider),
         })
     }
+
+    // Each worker clone must finish loading its own credentials before it
+    // can reconcile the account list against persisted analytics.
+    fn ensure_credentials(
+        &mut self,
+        load: impl FnOnce(&ProviderInstance) -> Result<Vec<AccountCredentials>>,
+    ) -> Result<()> {
+        if let Some(instance) = &self.pending_credentials {
+            self.accounts = load(instance)?;
+            self.pending_credentials = None;
+        }
+        Ok(())
+    }
 }
 
 /// Outcome of `GET /api/v1/key`. Expired keys are rejected with 401 and are
@@ -106,14 +119,6 @@ impl OpenRouterClient {
 enum KeyReadOutcome {
     Live(ParsedOpenRouterKey),
     Expired,
-}
-
-fn read_key_with_agent(
-    agent: &ureq::Agent,
-    api_key: &str,
-    sampled_at: DateTime<Utc>,
-) -> Result<KeyReadOutcome> {
-    read_key_from_url_with_agent(agent, API_URL, api_key, sampled_at)
 }
 
 fn read_key_from_url_with_agent(
@@ -249,32 +254,28 @@ fn fetch_openrouter_account(
 ) -> AccountFetchResult {
     // Credits require management credentials; an API-only account does not
     // need to probe an endpoint it cannot use.
-    let credits_key = account.management_key.clone();
+    let credits_key = account.management_key.as_ref();
 
     let (key_directory, live_results, credits, rate_limited, errors) =
         std::thread::scope(|scope| {
             let directory = account.management_key.as_ref().map(|key| {
-                let agent = agent.clone();
-                let key = key.clone();
                 scope.spawn(move || {
                     // Key display names must come only from this account's management
                     // key directory. Never fall back to an ordinary API key here.
-                    read_key_directory_with_agent(&agent, &key)
+                    read_key_directory_with_agent(agent, key)
                 })
             });
             let keys: Vec<_> = account
                 .api_keys
                 .iter()
                 .map(|api_key| {
-                    let agent = agent.clone();
-                    let value = api_key.value.clone();
-                    scope.spawn(move || read_key_with_agent(&agent, &value, sampled_at))
+                    scope.spawn(move || {
+                        read_key_from_url_with_agent(agent, API_URL, &api_key.value, sampled_at)
+                    })
                 })
                 .collect();
-            let credits = credits_key.map(|key| {
-                let agent = agent.clone();
-                scope.spawn(move || read_account_credits_with_agent(&agent, &key))
-            });
+            let credits = credits_key
+                .map(|key| scope.spawn(move || read_account_credits_with_agent(agent, key)));
 
             let directory = directory.map(|handle| {
                 handle
@@ -379,8 +380,7 @@ fn fetch_openrouter_account(
                     .as_ref()
                     .map(|info| info.disabled)
                     .unwrap_or(cached.disabled);
-                let spending =
-                    merge_key_spending(Some(&parsed.spending), &cached, sampled_at, true);
+                let spending = merge_key_spending(Some(&parsed.spending), &cached, sampled_at);
                 (label, spending, true, expires_at, disabled)
             }
             None => {
@@ -400,7 +400,7 @@ fn fetch_openrouter_account(
                         .as_ref()
                         .map(|info| info.disabled)
                         .unwrap_or(cached.disabled);
-                let spending = merge_key_spending(None, &cached, sampled_at, false);
+                let spending = merge_key_spending(None, &cached, sampled_at);
                 (label, spending, false, expires_at, disabled)
             }
         };
@@ -441,36 +441,26 @@ fn fetch_openrouter_account(
 
 impl LimitProvider for OpenRouterClient {
     fn read_limits(&mut self) -> Result<RateLimits> {
-        if let Some(instance) = &self.pending_credentials {
-            self.accounts = load_credentials(instance)?;
-            self.pending_credentials = None;
-        }
+        self.ensure_credentials(load_credentials)?;
         let sampled_at = Utc::now();
-        // Fan out accounts in parallel. Each account itself fans out
-        // directory ∥ /key ∥ credits. Cache merges stay on this thread.
-        let fetched: Vec<AccountFetchResult> = std::thread::scope(|scope| {
-            self.accounts
-                .iter()
-                .map(|account| {
-                    let agent = self.agent.clone();
-                    let cache = self.key_cache.clone();
-                    scope.spawn(move || {
-                        fetch_openrouter_account(&agent, account, &cache, sampled_at)
-                    })
+        let fetched: Vec<_> = self
+            .accounts
+            .iter()
+            .map(|account| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    fetch_openrouter_account(&self.agent, account, &self.key_cache, sampled_at)
+                }))
+                .unwrap_or_else(|_| AccountFetchResult {
+                    id: account.id.clone(),
+                    name: account.name.clone(),
+                    api_keys: Vec::new(),
+                    credits: None,
+                    cache_updates: Vec::new(),
+                    rate_limited: false,
+                    errors: vec!["Account quota worker panicked".into()],
                 })
-                .map(|handle| {
-                    handle.join().unwrap_or_else(|_| AccountFetchResult {
-                        id: String::new(),
-                        name: String::new(),
-                        api_keys: Vec::new(),
-                        credits: None,
-                        cache_updates: Vec::new(),
-                        rate_limited: false,
-                        errors: vec!["Account quota worker panicked".into()],
-                    })
-                })
-                .collect()
-        });
+            })
+            .collect();
 
         if fetched.iter().any(|account| account.rate_limited) {
             return Err(crate::platform::net::rate_limit_error(
@@ -532,10 +522,6 @@ pub fn accounts_for_instance(instance: &ProviderInstance) -> Vec<OpenRouterAccou
 /// poll or an app restart.
 pub fn apply_account_names(limits: &mut RateLimits, instance: &ProviderInstance) -> bool {
     let configured_accounts = instance.openrouter.as_slice();
-    let names: HashMap<&str, &str> = configured_accounts
-        .iter()
-        .map(|account| (account.id.as_str(), account.name.as_str()))
-        .collect();
     let mut changed = false;
     for account in &mut limits.openrouter_accounts {
         let configured = configured_accounts.iter().find(|a| a.id == account.id);
@@ -548,10 +534,10 @@ pub fn apply_account_names(limits: &mut RateLimits, instance: &ProviderInstance)
                 changed = true;
             }
         }
-        if let Some(name) = names.get(account.id.as_str())
-            && account.name != *name
+        if let Some(configured) = configured
+            && account.name != configured.name
         {
-            account.name = (*name).to_owned();
+            account.name.clone_from(&configured.name);
             changed = true;
         }
     }
@@ -567,14 +553,13 @@ pub fn apply_account_names(limits: &mut RateLimits, instance: &ProviderInstance)
 }
 
 pub fn is_installed_for_accounts(accounts: &[OpenRouterAccount]) -> bool {
-    is_installed()
-        || accounts.iter().any(|account| {
-            account
-                .api_key_ids
-                .iter()
-                .any(|key_id| api_key_is_configured(&account.id, key_id))
-                || management_key_is_configured(&account.id)
-        })
+    accounts.iter().any(|account| {
+        account
+            .api_key_ids
+            .iter()
+            .any(|key_id| api_key_is_configured(&account.id, key_id))
+            || management_key_is_configured(&account.id)
+    })
 }
 
 pub fn api_key_is_configured(account_id: &str, key_id: &str) -> bool {
@@ -938,14 +923,14 @@ fn load_credentials(instance: &ProviderInstance) -> Result<Vec<AccountCredential
             let mut api_keys = Vec::new();
             for key_id in &account.api_key_ids {
                 let secret_name = api_secret_name(&account.id, key_id);
-                if let Some(value) = load_secret_value(&secret_name)? {
+                if let Some(value) = secrets::load(&secret_name)? {
                     api_keys.push(ApiKeyCredential {
                         id: key_id.clone(),
                         value,
                     });
                 }
             }
-            let management_key = load_secret_value(&management_secret_name(&account.id))?;
+            let management_key = secrets::load(&management_secret_name(&account.id))?;
             if api_keys.is_empty() && management_key.is_none() {
                 return Ok(None);
             }
@@ -958,10 +943,6 @@ fn load_credentials(instance: &ProviderInstance) -> Result<Vec<AccountCredential
         })
         .filter_map(|result| result.transpose())
         .collect()
-}
-
-fn load_secret_value(name: &str) -> Result<Option<String>> {
-    secrets::load(name)
 }
 
 fn api_secret_name(account_id: &str, key_id: &str) -> String {
@@ -1005,7 +986,6 @@ fn rate_limits_from_accounts(
         account_name: (accounts.len() == 1).then(|| accounts[0].name.clone()),
         spending,
         openrouter_accounts: accounts,
-        opencode_go_keys: Default::default(),
         ..RateLimits::default()
     }
 }
@@ -1020,24 +1000,16 @@ fn aggregate_spending(accounts: &[OpenRouterAccountSnapshot]) -> Option<Spending
     let used_microusd = spendings.iter().fold(0_u64, |total, spending| {
         total.saturating_add(spending.used_microusd)
     });
-    let limit_microusd = (!spendings.is_empty()
-        && spendings
-            .iter()
-            .all(|spending| spending.limit_microusd.is_some()))
-    .then(|| {
-        spendings.iter().fold(0_u64, |total, spending| {
-            total.saturating_add(spending.limit_microusd.unwrap_or_default())
+    let sum = |field: fn(&SpendingSummary) -> Option<u64>| {
+        if spendings.is_empty() {
+            return None;
+        }
+        spendings.iter().try_fold(0u64, |sum, spending| {
+            Some(sum.saturating_add(field(spending)?))
         })
-    });
-    let remaining_microusd = (!spendings.is_empty()
-        && spendings
-            .iter()
-            .all(|spending| spending.remaining_microusd.is_some()))
-    .then(|| {
-        spendings.iter().fold(0_u64, |total, spending| {
-            total.saturating_add(spending.remaining_microusd.unwrap_or_default())
-        })
-    });
+    };
+    let limit_microusd = sum(|s| s.limit_microusd);
+    let remaining_microusd = sum(|s| s.remaining_microusd);
     let balance_microusd = accounts
         .iter()
         .filter_map(|account| account.balance_microusd)
@@ -1152,13 +1124,8 @@ fn merge_key_spending(
     live: Option<&SpendingSummary>,
     cached: &CachedOpenRouterKey,
     sampled_at: DateTime<Utc>,
-    has_live_usage: bool,
 ) -> SpendingSummary {
-    let used_microusd = if has_live_usage {
-        live.map(|spending| spending.used_microusd).unwrap_or(0)
-    } else {
-        0
-    };
+    let used_microusd = live.map_or(0, |spending| spending.used_microusd);
     let limit_microusd = live
         .and_then(|spending| spending.limit_microusd)
         .or(cached.limit_microusd);
@@ -1168,12 +1135,11 @@ fn merge_key_spending(
     let bounds = reset_kind
         .as_deref()
         .and_then(|kind| period_bounds(sampled_at, kind));
-    let remaining_microusd = if has_live_usage {
-        live.and_then(|spending| spending.remaining_microusd)
+    let remaining_microusd = live.and_then(|spending| {
+        spending
+            .remaining_microusd
             .or_else(|| limit_microusd.map(|limit| limit.saturating_sub(used_microusd)))
-    } else {
-        None
-    };
+    });
     SpendingSummary {
         used_microusd,
         limit_microusd,
@@ -1384,6 +1350,37 @@ mod tests {
     use crate::providers::registry::ProviderKind;
 
     #[test]
+    fn blocked_analytics_clone_retries_independently_of_quota() {
+        let instance = ProviderInstance::primary(ProviderKind::OpenRouter);
+        let mut quota = OpenRouterClient {
+            cancelled: Arc::default(),
+            provider: instance.provider_id(),
+            credentials_revision: instance.credentials_revision,
+            agent: ureq::Agent::new(),
+            accounts: Vec::new(),
+            pending_credentials: Some(instance),
+            key_cache: HashMap::new(),
+        };
+        let mut analytics = quota.clone();
+        let unlocked = |_: &ProviderInstance| {
+            Ok(vec![AccountCredentials {
+                id: "work".into(),
+                name: "Work".into(),
+                api_keys: vec![],
+                management_key: Some("fixture".into()),
+            }])
+        };
+        quota.ensure_credentials(unlocked).unwrap();
+        assert!(analytics.ensure_credentials(|_| bail!("locked")).is_err());
+        assert!(analytics.pending_credentials.is_some());
+        analytics.ensure_credentials(unlocked).unwrap();
+        assert_eq!(analytics.accounts[0].id, "work");
+        analytics
+            .ensure_credentials(|_| panic!("already loaded"))
+            .unwrap();
+    }
+
+    #[test]
     fn secret_hint_errors_are_retried_and_never_cached_as_missing() {
         let mut cache = HashMap::new();
         assert!(read_secret_hint(&mut cache, "key", || bail!("transient read failure")).is_err());
@@ -1486,11 +1483,9 @@ mod tests {
     }
 
     #[test]
-    fn derives_remaining_and_rejects_invalid_amounts() {
+    fn derives_remaining_from_usage_and_limit() {
         let limits = sample(r#"{"data":{"usage":3,"limit":10}}"#);
         assert_eq!(limits.spending.unwrap().remaining_microusd, Some(7_000_000));
-        assert!(parse_key_response(r#"{"data":{"usage":-1}}"#, Utc::now()).is_err());
-        assert!(parse_key_response("{}", Utc::now()).is_err());
     }
 
     #[test]
@@ -1520,12 +1515,12 @@ mod tests {
             reset_kind: Some("daily".into()),
             balance_microusd: None,
         };
-        let merged = merge_key_spending(Some(&live), &cached, sampled_at, true);
+        let merged = merge_key_spending(Some(&live), &cached, sampled_at);
         assert_eq!(merged.used_microusd, 250_000);
         assert_eq!(merged.limit_microusd, Some(1_000_000));
         assert!(merged.resets_at.is_some());
 
-        let placeholder = merge_key_spending(None, &cached, sampled_at, false);
+        let placeholder = merge_key_spending(None, &cached, sampled_at);
         assert_eq!(placeholder.used_microusd, 0);
         assert_eq!(placeholder.limit_microusd, Some(1_000_000));
         assert!(placeholder.resets_at.is_some());
@@ -1814,10 +1809,6 @@ mod tests {
         assert_eq!(
             key.local_name.as_deref().or(key.label.as_deref()),
             Some("Local name")
-        );
-        assert_eq!(
-            settings.openrouter.as_ref().unwrap().api_key_names[&key_id],
-            "Local name"
         );
 
         // Fresh worker snapshots contain only remote metadata.

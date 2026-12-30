@@ -65,15 +65,13 @@ pub enum ResetFeedCommand {
 
 pub struct ResetFeedWorker {
     pub commands: mpsc::Sender<ResetFeedCommand>,
-    join: Option<JoinHandle<()>>,
+    join: JoinHandle<()>,
 }
 
 impl ResetFeedWorker {
-    pub fn shutdown(mut self) {
+    pub fn shutdown(self) {
         let _ = self.commands.send(ResetFeedCommand::Shutdown);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        let _ = self.join.join();
     }
 }
 
@@ -136,10 +134,7 @@ pub fn start_worker(
             Box::new(publish),
         )
     });
-    ResetFeedWorker {
-        commands,
-        join: Some(join),
-    }
+    ResetFeedWorker { commands, join }
 }
 
 pub fn parse_feed(body: &str, now: DateTime<Utc>) -> Result<Vec<AnnouncedReset>> {
@@ -246,13 +241,6 @@ struct Worker {
 }
 
 impl Worker {
-    fn send_snapshot(&self, cache: &ResetFeedCache) {
-        (self.publish)(ResetFeedSnapshot {
-            resets: cache.resets.clone(),
-            notified_ids: cache.notified_ids.clone(),
-        });
-    }
-
     fn save(&mut self) {
         match save_cache(&self.cache_path, &self.cache) {
             Ok(()) => {
@@ -264,15 +252,15 @@ impl Worker {
     }
 
     fn publish(&self) {
-        if self.enabled {
-            self.send_snapshot(&self.cache);
-        } else {
-            // Keep the cache on disk for a fast re-enable, but make the
-            // live surface empty immediately while this option is off.
-            let mut hidden = self.cache.clone();
-            hidden.resets.clear();
-            self.send_snapshot(&hidden);
-        }
+        // Hiding the feed must keep the cached announcements for re-enabling.
+        (self.publish)(ResetFeedSnapshot {
+            resets: if self.enabled {
+                self.cache.resets.clone()
+            } else {
+                Vec::new()
+            },
+            notified_ids: self.cache.notified_ids.clone(),
+        });
     }
 
     /// Re-evaluates receipts after the announcements or the history changed.
@@ -392,9 +380,12 @@ fn run(
                 }
             }
             Ok(ResetFeedCommand::SetRefreshInterval(value)) => {
-                refresh_interval = value.max(Duration::from_secs(60));
-                if worker.enabled {
-                    next_refresh = Instant::now() + refresh_interval;
+                let interval = value.max(Duration::from_secs(60));
+                if interval != refresh_interval {
+                    refresh_interval = interval;
+                    if worker.enabled {
+                        next_refresh = Instant::now() + refresh_interval;
+                    }
                 }
             }
             Ok(ResetFeedCommand::MarkNotified(id)) => {
@@ -535,7 +526,10 @@ fn sort_resets(resets: &mut [AnnouncedReset]) {
 }
 
 pub(crate) fn is_valid_source_url(url: &str) -> bool {
-    url.trim().to_ascii_lowercase().starts_with("https://")
+    let url = url.trim();
+    url.get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        && gpui::http_client::Url::parse(url).is_ok_and(|parsed| parsed.has_host())
 }
 
 #[cfg(test)]
@@ -623,6 +617,9 @@ mod tests {
 
     #[test]
     fn keeps_entries_without_a_verifiable_https_source() {
+        assert!(!is_valid_source_url("https://"));
+        assert!(!is_valid_source_url("https://bad host/status"));
+        assert!(is_valid_source_url("HTTPS://example.com/path"));
         let resets = parse_feed(
             r#"{
                 "schema_version": 2,

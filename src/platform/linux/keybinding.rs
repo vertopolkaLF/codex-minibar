@@ -210,18 +210,32 @@ pub fn supported() -> bool {
 
 /// The shortcut we installed, if it is still there.
 pub fn current() -> Option<Accelerator> {
-    if !paths().ok()?.iter().any(|path| path == ENTRY_PATH) {
-        return None;
+    read_current().ok().flatten()
+}
+
+fn read_current() -> Result<Option<Accelerator>> {
+    read_binding(paths(), || gsettings(&["get", &entry_schema(), "binding"]))
+}
+
+fn read_binding(
+    list: Result<Vec<String>>,
+    binding: impl FnOnce() -> Result<String>,
+) -> Result<Option<Accelerator>> {
+    if !list?.iter().any(|path| path == ENTRY_PATH) {
+        return Ok(None);
     }
-    let value = gsettings(&["get", &entry_schema(), "binding"]).ok()?;
-    Accelerator::parse(&unquote(&value)?)
+    let value = binding()?;
+    unquote(&value)
+        .and_then(|text| Accelerator::parse(&text))
+        .map(Some)
+        .context("parse installed popup shortcut binding")
 }
 
 /// Installs, replaces (`Some`) or removes (`None`) the popup shortcut, and
 /// confirms the desktop now reports exactly that.
 pub fn save(accelerator: Option<&Accelerator>) -> Result<()> {
     write(accelerator)?;
-    let stored = current();
+    let stored = read_current()?;
     if stored.as_ref() != accelerator {
         bail!("the desktop reports {stored:?} after writing {accelerator:?}");
     }
@@ -253,10 +267,11 @@ fn extracted_command_update(
     program: &std::path::Path,
     launcher: &std::path::Path,
 ) -> Option<String> {
-    let program = program.display().to_string();
-    (current == super::instance::toggle_command_for(&program, false)
-        || current == super::instance::toggle_command_for(&program, true))
-    .then(|| super::instance::toggle_command_for(&launcher.display().to_string(), true))
+    let program = program.to_str()?;
+    let launcher = launcher.to_str()?;
+    (current == super::instance::toggle_command_for(program, false)
+        || current == super::instance::toggle_command_for(program, true))
+    .then(|| super::instance::toggle_command_for(launcher, true))
 }
 
 fn write(accelerator: Option<&Accelerator>) -> Result<()> {
@@ -264,7 +279,7 @@ fn write(accelerator: Option<&Accelerator>) -> Result<()> {
     match accelerator {
         Some(accelerator) => {
             let entry = entry_schema();
-            let command = super::instance::toggle_command();
+            let command = super::instance::try_toggle_command()?;
             gsettings(&["set", &entry, "name", &variant_string(ENTRY_NAME)])?;
             gsettings(&["set", &entry, "command", &variant_string(&command)])?;
             gsettings(&[
@@ -416,6 +431,16 @@ fn unquote(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn only_a_successful_list_without_our_path_confirms_removal() {
+        let absent = read_binding(Ok(vec!["/other/".into()]), || panic!("no binding to read"));
+        assert_eq!(absent.unwrap(), None);
+        assert!(read_binding(Err(anyhow::anyhow!("timeout")), || unreachable!()).is_err());
+        let present = vec![ENTRY_PATH.to_owned()];
+        assert!(read_binding(Ok(present.clone()), || bail!("timeout")).is_err());
+        assert!(read_binding(Ok(present), || Ok("''".into())).is_err());
+    }
 
     #[test]
     fn settings_command_timeout_is_bounded() {

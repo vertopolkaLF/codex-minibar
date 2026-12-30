@@ -80,17 +80,23 @@ pub(super) fn latest() -> Option<Obstacles> {
 }
 
 fn run() {
-    let automation: Option<IUIAutomation> = unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
-    };
-    let Some(automation) = automation else {
+    if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+        STARTED.store(false, Ordering::SeqCst);
         return;
-    };
+    }
+    let mut automation: Option<IUIAutomation> = None;
     loop {
         if WANTED.load(Ordering::SeqCst) {
-            let measured = measure(&automation);
-            if let Ok(mut latest) = LATEST.lock() {
+            // Explorer can be unavailable on first use. Retry on the next
+            // measurement instead of leaving a dead worker marked started.
+            if automation.is_none() {
+                automation =
+                    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+            }
+            let measured = automation.as_ref().and_then(measure);
+            if let Ok(mut latest) = LATEST.lock()
+                && WANTED.load(Ordering::SeqCst)
+            {
                 *latest = measured;
             }
         }

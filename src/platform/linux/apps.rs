@@ -119,9 +119,11 @@ mod tests {
         let app = dir.path().join("app");
         std::fs::write(&incomplete, b"").unwrap();
         executable(&app);
+        let competing = dir.path().join("competing");
+        executable(&competing);
         assert_eq!(
             find_app(
-                &[],
+                &[competing.to_str().unwrap()],
                 &[incomplete.to_str().unwrap(), app.to_str().unwrap()],
                 "no-match"
             ),
@@ -145,14 +147,5 @@ mod tests {
         );
         std::fs::remove_file(app).unwrap();
         assert_eq!(appimage_in([downloads], "cursor"), None);
-    }
-
-    #[test]
-    fn absolute_locations_win() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let app = dir.path().join("app");
-        executable(&app);
-        let found = find_app(&[], &[app.to_str().expect("utf-8")], "nothing-matches");
-        assert_eq!(found, Some(app));
     }
 }

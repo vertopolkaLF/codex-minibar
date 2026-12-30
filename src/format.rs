@@ -151,7 +151,7 @@ fn has_mixed_case(text: &str) -> bool {
     text.chars().any(char::is_uppercase) && text.chars().any(char::is_lowercase)
 }
 
-fn sentence_case(text: &str) -> String {
+pub(crate) fn sentence_case(text: &str) -> String {
     let mut characters = text.chars();
     let Some(first) = characters.next() else {
         return String::new();
@@ -170,13 +170,25 @@ pub fn countdown(until: DateTime<Utc>, now: DateTime<Utc>) -> String {
 
 /// Local wall-clock time of a reset, with the weekday once it is not today.
 pub fn reset_clock(reset: DateTime<Utc>) -> String {
-    use chrono::Local;
-    let local = reset.with_timezone(&Local);
-    let time = crate::settings::TimeFormat::current().format_hm(local);
-    if local.date_naive() == Local::now().date_naive() {
+    reset_clock_at(
+        reset,
+        chrono::Local::now().date_naive(),
+        crate::settings::TimeFormat::current(),
+    )
+}
+
+pub(crate) fn reset_clock_at(
+    reset: DateTime<Utc>,
+    today: chrono::NaiveDate,
+    time_format: crate::settings::TimeFormat,
+) -> String {
+    use chrono::Datelike;
+    let local = reset.with_timezone(&chrono::Local);
+    let time = time_format.format_hm(local);
+    if local.date_naive() == today {
         time
     } else {
-        format!("{} {time}", local.format("%a"))
+        format!("{} {time}", crate::i18n::weekday(local.weekday()))
     }
 }
 
@@ -231,6 +243,21 @@ fn format_minutes(total_minutes: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_clock_adds_the_local_weekday_only_for_another_day() {
+        use crate::settings::TimeFormat;
+        use chrono::{Local, TimeZone};
+
+        let local = Local.with_ymd_and_hms(2026, 3, 18, 14, 5, 0).unwrap();
+        let reset = local.with_timezone(&Utc);
+        let date = local.date_naive();
+        assert_eq!(reset_clock_at(reset, date, TimeFormat::Hour24), "14:05");
+        assert_eq!(
+            reset_clock_at(reset, date.pred_opt().unwrap(), TimeFormat::Hour12),
+            format!("{} 2:05 PM", crate::i18n::tr("wed"))
+        );
+    }
 
     #[test]
     fn full_dollar_amounts_remain_distinguishable_at_compact_boundaries() {

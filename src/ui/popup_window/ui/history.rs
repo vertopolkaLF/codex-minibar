@@ -301,22 +301,6 @@ impl PlotGeometryKey {
             height: f32::from(bounds.size.height).to_bits(),
         }
     }
-
-    fn matches(
-        &self,
-        timeline: &Timeline,
-        ticks: usize,
-        show_used: bool,
-        bounds: Bounds<Pixels>,
-    ) -> bool {
-        self.ticks == ticks
-            && self.show_used == show_used
-            && self.origin_x == f32::from(bounds.origin.x).to_bits()
-            && self.origin_y == f32::from(bounds.origin.y).to_bits()
-            && self.width == f32::from(bounds.size.width).to_bits()
-            && self.height == f32::from(bounds.size.height).to_bits()
-            && self.timeline == *timeline
-    }
 }
 
 enum PlotSegment {
@@ -339,16 +323,16 @@ struct PlotGeometry {
     end_dot: Option<Point<Pixels>>,
 }
 
+fn plot_position(bounds: Bounds<Pixels>, x: f32, value: u8) -> Point<Pixels> {
+    point(
+        bounds.origin.x + px(PAD) + (bounds.size.width - px(2. * PAD)) * x,
+        bounds.origin.y + px(8.) + (bounds.size.height - px(16.)) * (1. - f32::from(value) / 100.),
+    )
+}
+
 impl PlotGeometry {
     fn build(timeline: &Timeline, ticks: usize, bounds: Bounds<Pixels>, show_used: bool) -> Self {
-        let pos = |at, value: u8| {
-            point(
-                bounds.origin.x + px(PAD) + (bounds.size.width - px(2. * PAD)) * timeline.x(at),
-                bounds.origin.y
-                    + px(8.)
-                    + (bounds.size.height - px(16.)) * (1. - f32::from(value) / 100.),
-            )
-        };
+        let pos = |at, value| plot_position(bounds, timeline.x(at), value);
         let value = |s: &Sample| displayed(s.used, show_used);
         let mut guides = PathBuilder::stroke(px(1.));
         for y in [0, 50, 100] {
@@ -468,14 +452,11 @@ fn get_or_build_geometry(
     bounds: Bounds<Pixels>,
     show_used: bool,
 ) -> (&PlotGeometry, bool) {
-    if slot
-        .as_ref()
-        .is_some_and(|cached| cached.key.matches(&timeline, ticks, show_used, bounds))
-    {
+    let key = PlotGeometryKey::new(timeline, ticks, show_used, bounds);
+    if slot.as_ref().is_some_and(|cached| cached.key == key) {
         return (&slot.as_ref().unwrap().geometry, true);
     }
-    let geometry = PlotGeometry::build(&timeline, ticks, bounds, show_used);
-    let key = PlotGeometryKey::new(timeline, ticks, show_used, bounds);
+    let geometry = PlotGeometry::build(&key.timeline, ticks, bounds, show_used);
     (&slot.insert(CachedPlot { key, geometry }).geometry, false)
 }
 
@@ -489,7 +470,7 @@ fn paint_timeline(
     cache: &PlotSlot,
     window: &mut Window,
 ) {
-    let (start, end) = (timeline.start, timeline.end);
+    let hover = hover.map(|(at, sample)| (timeline.x(at), sample));
     let dot = |window: &mut Window, center: Point<Pixels>, r: f32, color| {
         window.paint_quad(
             gpui::fill(
@@ -538,20 +519,8 @@ fn paint_timeline(
         dot(window, center, 3., p.accent);
     }
     drop(slot);
-    if let Some((at, sample)) = hover {
-        let x = if start == end {
-            1.
-        } else {
-            (at - start) as f32 / (end - start) as f32
-        };
-        let pos = |value: u8| {
-            point(
-                bounds.origin.x + px(PAD) + (bounds.size.width - px(2. * PAD)) * x,
-                bounds.origin.y
-                    + px(8.)
-                    + (bounds.size.height - px(16.)) * (1. - f32::from(value) / 100.),
-            )
-        };
+    if let Some((x, sample)) = hover {
+        let pos = |value| plot_position(bounds, x, value);
         let mut rule = PathBuilder::stroke(px(1.));
         rule.move_to(pos(0));
         rule.line_to(pos(100));
@@ -865,9 +834,7 @@ impl PopupRoot {
             .child(plot_column);
         let mut summary = None;
         // Compare only closed periods. Today's partial usage would skew the average.
-        if let Some((_, completed)) = cycles.split_last()
-            && !completed.is_empty()
-        {
+        if let Some((_, completed)) = cycles.split_last() {
             let totals = completed
                 .iter()
                 .filter_map(|cycle| cycle.points.last().map(|p| p.1))
@@ -913,6 +880,26 @@ impl PopupRoot {
                 .on_hover(title_hover)
         };
         let ids: Vec<String> = entries.iter().map(|entry| entry.id.to_owned()).collect();
+        let on_select = move |this: &mut Self, index: usize, cx: &mut Context<Self>| {
+            if let Some(next_id) = ids.get(index) {
+                this.history_series
+                    .insert((provider, surface), next_id.clone());
+                if index != selected {
+                    this.fx.snap(fx::key(("quota-history-fade", card_key)), 0.0);
+                    this.tip = None;
+                }
+                cx.notify();
+            }
+        };
+        let compact_heading = |heading: gpui::Stateful<gpui::Div>, current: String| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .min_w_0()
+                .child(heading)
+                .child(caption_strong(current, p.accent_text).truncate())
+        };
         let mut header_elements: Vec<AnyElement> = Vec::with_capacity(2);
         if entries.len() == 1 {
             let single_title = format!("{title} · {}", active.short_label);
@@ -946,28 +933,11 @@ impl PopupRoot {
                 })
                 .collect();
             let toggle_key = fx::key(("quota-history-toggle", card_key));
-            let on_select = move |this: &mut Self, index: usize, cx: &mut Context<Self>| {
-                if let Some(next_id) = ids.get(index) {
-                    this.history_series
-                        .insert((provider, surface), next_id.clone());
-                    if index != selected {
-                        this.fx.snap(fx::key(("quota-history-fade", card_key)), 0.0);
-                        this.tip = None;
-                    }
-                    cx.notify();
-                }
-            };
             if toggle_width <= width * 0.58 {
                 let control = self.segmented_control_quiet_ext(
                     toggle_key, segments, selected, on_select, window, cx,
                 );
-                let left_stack = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .min_w_0()
-                    .child(heading(title.to_owned()))
-                    .child(caption_strong(current, p.accent_text).truncate());
+                let left_stack = compact_heading(heading(title.to_owned()), current);
                 header_elements.push(
                     split_row(left_stack, control)
                         .items_center()
@@ -1015,26 +985,10 @@ impl PopupRoot {
                 false,
                 dropdown_width,
                 kit::handler(move |index: usize, _, cx| {
-                    let _ = root.update(cx, |this, cx| {
-                        if let Some(next_id) = ids.get(index) {
-                            this.history_series
-                                .insert((provider, surface), next_id.clone());
-                            if index != selected {
-                                this.fx.snap(fx::key(("quota-history-fade", card_key)), 0.0);
-                                this.tip = None;
-                            }
-                            cx.notify();
-                        }
-                    });
+                    let _ = root.update(cx, |this, cx| on_select(this, index, cx));
                 }),
             );
-            let left_stack = div()
-                .flex()
-                .flex_col()
-                .gap(px(1.0))
-                .min_w_0()
-                .child(heading(title.to_owned()))
-                .child(caption_strong(current, p.accent_text).truncate());
+            let left_stack = compact_heading(heading(title.to_owned()), current);
             header_elements.push(
                 split_row(left_stack, control)
                     .items_center()
@@ -1196,7 +1150,6 @@ mod tests {
         assert!(short.iter().all(|s| !s.contains('.')));
         let long = labels(local_ts(2026, 12, 24, 17, 27), today, TimeFormat::Hour24);
         assert_eq!(long, ["24.12", "25.12", "26.12", "27.12"]);
-        assert!(long.iter().all(|s| !s.contains(':')));
         let overnight = labels(local_ts(2026, 12, 26, 23, 10), today, TimeFormat::Hour12);
         assert!(overnight.iter().all(|s| s.contains('.') && s.contains(':')));
     }

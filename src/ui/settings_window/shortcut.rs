@@ -16,22 +16,43 @@ pub(super) struct ShortcutDialog {
     rejected: bool,
     /// The desktop refused the write.
     failed: bool,
-    saving: bool,
+    pub(super) saving: bool,
+    loading: bool,
+    request: std::rc::Rc<()>,
 }
 
 /// The shortcut as the desktop currently has it.
+#[derive(Default)]
 pub(super) struct DesktopShortcut {
+    loading: bool,
     /// Whether this desktop keeps shortcuts where Minibar can write them.
     pub(super) supported: bool,
     pub(super) current: Option<Accelerator>,
 }
 
 impl DesktopShortcut {
-    pub(super) fn load() -> Self {
-        let supported = keybinding::supported();
+    pub(super) fn load(cx: &mut Context<SettingsWindow>) -> Self {
+        cx.spawn(async move |this, cx| {
+            let shortcut = cx
+                .background_executor()
+                .spawn(async {
+                    let supported = keybinding::supported();
+                    Self {
+                        supported,
+                        current: supported.then(keybinding::current).flatten(),
+                        loading: false,
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.desktop_shortcut = shortcut;
+                cx.notify();
+            });
+        })
+        .detach();
         Self {
-            supported,
-            current: supported.then(keybinding::current).flatten(),
+            loading: true,
+            ..Self::default()
         }
     }
 }
@@ -43,6 +64,9 @@ impl SettingsWindow {
             "general-popup-hotkey-row",
             crate::i18n::tr("popup-shortcut"),
         );
+        if self.desktop_shortcut.loading {
+            return row.description(k, crate::i18n::tr("checking")).render(k);
+        }
         if !self.desktop_shortcut.supported {
             // Other desktops keep shortcuts where we cannot write them: show
             // the command to bind by hand.
@@ -75,11 +99,33 @@ impl SettingsWindow {
                 .on_click(Self::h(cx, |this, (), window, cx| {
                     // The shortcut may have been edited in the desktop's own
                     // settings since this window opened.
-                    this.desktop_shortcut.current = keybinding::current();
+                    let request = std::rc::Rc::new(());
                     this.shortcut_dialog = Some(ShortcutDialog {
-                        pending: this.desktop_shortcut.current.clone(),
+                        request: std::rc::Rc::clone(&request),
+                        loading: true,
                         ..ShortcutDialog::default()
                     });
+                    cx.spawn(async move |this, cx| {
+                        let current = cx
+                            .background_executor()
+                            .spawn(async { keybinding::current() })
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(dialog) = this
+                                .shortcut_dialog
+                                .as_mut()
+                                .filter(|d| std::rc::Rc::ptr_eq(&d.request, &request))
+                            {
+                                dialog.loading = false;
+                                if dialog.pending.is_none() && !dialog.rejected {
+                                    dialog.pending = current.clone();
+                                }
+                                this.desktop_shortcut.current = current;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
                     // Text fields would otherwise consume the keystrokes.
                     window.focus(&this.focus, cx);
                     cx.notify();
@@ -135,7 +181,7 @@ impl SettingsWindow {
         let Some(dialog) = self.shortcut_dialog.as_mut() else {
             return;
         };
-        if dialog.saving || dialog.pending == self.desktop_shortcut.current {
+        if dialog.loading || dialog.saving || dialog.pending == self.desktop_shortcut.current {
             return;
         }
         let value = dialog.pending.clone();
@@ -207,6 +253,7 @@ impl SettingsWindow {
 
         let label: gpui::SharedString = match &dialog.pending {
             Some(accelerator) => accelerator.label().into(),
+            None if dialog.loading => crate::i18n::tr("checking").into(),
             None => crate::i18n::tr("press-a-shortcut").into(),
         };
         let keys = div()
@@ -259,7 +306,7 @@ impl SettingsWindow {
         if self.desktop_shortcut.current.is_some() {
             buttons.push(
                 Button::new("shortcut-remove", crate::i18n::tr("clear-shortcut"))
-                    .disabled(dialog.saving)
+                    .disabled(dialog.loading || dialog.saving)
                     .full_width()
                     .on_click(remove)
                     .render(k),
@@ -275,7 +322,7 @@ impl SettingsWindow {
         buttons.push(
             Button::new("shortcut-save", crate::i18n::tr("save"))
                 .accent()
-                .disabled(dialog.saving || !changed)
+                .disabled(dialog.loading || dialog.saving || !changed)
                 .full_width()
                 .on_click(save)
                 .render(k),

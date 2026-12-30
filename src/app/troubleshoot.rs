@@ -135,20 +135,10 @@ fn launch_terminal(selected: Option<&AvailableAiTool>) -> Result<()> {
         // A terminal launcher such as wt.exe exits before its shell starts.
         // For cached CLIs own the shell child instead, retaining the lease
         // across that gap and until the troubleshooting console closes.
-        if let Some(prepared) = prepared.filter(|cli| cli.is_cached()) {
-            use std::os::windows::process::CommandExt;
-            let mut child = Command::new("powershell.exe")
-                .args(&powershell_args)
-                .creation_flags(0x0000_0010) // CREATE_NEW_CONSOLE
-                .spawn()
-                .context("open Codex troubleshooting terminal")?;
-            std::thread::spawn(move || {
-                let _lease = prepared;
-                let _ = child.wait();
-            });
-            return Ok(());
-        }
-        if let Some(windows_terminal) = find_on_path("wt.exe") {
+        let lease = prepared.filter(|cli| cli.is_cached());
+        if lease.is_none()
+            && let Some(windows_terminal) = find_on_path("wt.exe")
+        {
             let mut command = Command::new(windows_terminal);
             command.args(["new-tab", "--", "powershell.exe"]);
             command.args(&powershell_args);
@@ -159,11 +149,17 @@ fn launch_terminal(selected: Option<&AvailableAiTool>) -> Result<()> {
         use std::os::windows::process::CommandExt;
 
         const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-        Command::new("powershell.exe")
+        let mut child = Command::new("powershell.exe")
             .args(&powershell_args)
             .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()
             .context("open PowerShell terminal")?;
+        if let Some(prepared) = lease {
+            std::thread::spawn(move || {
+                let _lease = prepared;
+                let _ = child.wait();
+            });
+        }
         Ok(())
     }
 }

@@ -50,13 +50,18 @@ pub fn install_notification_host() {
             }
             NotificationAction::IgnoreGame(path) => crate::app::game_mode::ignore_game(path),
             NotificationAction::AutoReset(choice) => crate::quota::banked_reset::choose(choice),
+            NotificationAction::AnnouncedReset(choice, credit) => {
+                crate::quota::banked_reset::choose_announced(choice, credit)
+            }
         },
     });
 }
 
 /// Starts the popup's GPUI thread and the tray bridge.
-pub fn start(state: Arc<AppState>) {
-    if crate::ui::popup_window::start(Arc::clone(&state)) {
-        bridge::start(state);
+pub fn start(state: Arc<AppState>) -> bool {
+    if !crate::ui::popup_window::start(Arc::clone(&state)) {
+        return false;
     }
+    bridge::start(state);
+    true
 }

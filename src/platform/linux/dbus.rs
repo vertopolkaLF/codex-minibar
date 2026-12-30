@@ -19,7 +19,7 @@
 //! --method io.github.vertopolkalf.CodexMinibar1.Status`.
 
 use std::{
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, mpsc},
     thread,
     time::Duration,
 };
@@ -37,14 +37,12 @@ const CHANGE_POLL: Duration = Duration::from_secs(2);
 
 struct Service {
     state: Arc<AppState>,
-    commands: Mutex<mpsc::Sender<Command>>,
+    commands: mpsc::Sender<Command>,
 }
 
 impl Service {
     fn send(&self, command: Command) -> fdo::Result<()> {
         self.commands
-            .lock()
-            .map_err(|_| fdo::Error::Failed("command queue unavailable".into()))?
             .send(command)
             .map_err(|_| fdo::Error::Failed("Codex Minibar is shutting down".into()))?;
         super::wake::wake();
@@ -81,13 +79,6 @@ fn status_json(state: &AppState) -> String {
     serde_json::to_string(&crate::surfaces::streamdeck::status_report(state)).unwrap_or_default()
 }
 
-/// The report without its timestamp, which changes on every build.
-fn change_key(state: &AppState) -> String {
-    let mut report = crate::surfaces::streamdeck::status_report(state);
-    report.observed_at = Default::default();
-    serde_json::to_string(&report).unwrap_or_default()
-}
-
 /// Claims the bus name and serves the interface for the life of the
 /// process. Failures (no session bus, name taken) only lose the widgets.
 pub fn start(state: Arc<AppState>, commands: mpsc::Sender<Command>) {
@@ -108,7 +99,7 @@ pub fn start(state: Arc<AppState>, commands: mpsc::Sender<Command>) {
 fn serve(state: Arc<AppState>, commands: mpsc::Sender<Command>) -> Result<()> {
     let service = Service {
         state: Arc::clone(&state),
-        commands: Mutex::new(commands),
+        commands,
     };
     let name = if crate::platform::paths::fake_sandbox() {
         format!("{BUS_NAME}.Fake")
@@ -125,17 +116,18 @@ fn serve(state: Arc<AppState>, commands: mpsc::Sender<Command>) -> Result<()> {
         .context("start the D-Bus service")?;
     let emitter =
         SignalEmitter::new(connection.inner(), OBJECT_PATH).context("create the signal emitter")?;
-    let mut last = change_key(&state);
+    let mut last = crate::surfaces::streamdeck::status_report(&state).providers;
     loop {
         thread::sleep(CHANGE_POLL);
-        let key = change_key(&state);
-        if key == last {
+        let report = crate::surfaces::streamdeck::status_report(&state);
+        if report.providers == last {
             continue;
         }
-        last = key;
-        let status = status_json(&state);
+        let status = serde_json::to_string(&report)?;
         if let Err(error) = futures::executor::block_on(Service::changed(&emitter, &status)) {
             crate::platform::logger::info(format!("D-Bus status signal failed: {error}"));
+        } else {
+            last = report.providers;
         }
     }
 }

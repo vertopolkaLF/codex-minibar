@@ -5,7 +5,7 @@
   "description": "Remotion compositions for Codex Minibar patch notes and launch video",
   "scripts": {
     "studio": "remotion studio",
-    "render:all": "node render.mjs"
+    "render:all": "bash ./render.sh"
   },
   "dependencies": {
     "@remotion/cli": "4.0.534",

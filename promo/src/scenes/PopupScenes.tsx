@@ -81,7 +81,6 @@ export const LayoutSwitcher: React.FC<{ time: number; p?: Palette }> = ({ time, 
       </div>
       <div style={{ position: "relative", height }}>
         {[prev, step].map((index, i) => {
-          if (time < LAYOUT_STEP && i === 0) return null;
           const opacity = i === 1 ? k : 1 - k;
           if (opacity <= 0.001) return null;
           return (

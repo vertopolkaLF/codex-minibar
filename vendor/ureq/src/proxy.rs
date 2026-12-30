@@ -25,45 +25,32 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    fn parse_creds<S: AsRef<str>>(
-        creds: &Option<S>,
-    ) -> Result<(Option<String>, Option<String>), Error> {
-        match creds {
-            Some(creds) => {
-                let mut parts = creds
-                    .as_ref()
-                    .splitn(2, ':')
-                    .collect::<Vec<&str>>()
-                    .into_iter();
-
-                if parts.len() != 2 {
-                    Err(ErrorKind::InvalidProxyUrl.new())
-                } else {
-                    Ok((
-                        parts.next().map(String::from),
-                        parts.next().map(String::from),
-                    ))
-                }
-            }
-            None => Ok((None, None)),
+    fn parse_address(authority: &str) -> Result<(String, Option<u32>), Error> {
+        let invalid = || ErrorKind::InvalidProxyUrl.new();
+        let (server, port) = if authority.starts_with('[') {
+            let end = authority.find(']').ok_or_else(invalid)?;
+            authority[1..end]
+                .parse::<std::net::Ipv6Addr>()
+                .map_err(|_| invalid())?;
+            let (server, suffix) = authority.split_at(end + 1);
+            let port = if suffix.is_empty() {
+                None
+            } else {
+                Some(suffix.strip_prefix(':').ok_or_else(invalid)?)
+            };
+            (server, port)
+        } else {
+            authority
+                .split_once(':')
+                .map_or((authority, None), |(s, p)| (s, Some(p)))
+        };
+        if server.is_empty() {
+            return Err(invalid());
         }
-    }
-
-    fn parse_address<S: AsRef<str>>(host: &Option<S>) -> Result<(String, Option<u32>), Error> {
-        match host {
-            Some(host) => {
-                let mut parts = host.as_ref().split(':').collect::<Vec<&str>>().into_iter();
-                let host = parts
-                    .next()
-                    .ok_or_else(|| ErrorKind::InvalidProxyUrl.new())?;
-                let port = parts.next();
-                Ok((
-                    String::from(host),
-                    port.and_then(|port| port.parse::<u32>().ok()),
-                ))
-            }
-            None => Err(ErrorKind::InvalidProxyUrl.new()),
-        }
+        let port = port
+            .map(|p| p.parse::<u16>().map(u32::from).map_err(|_| invalid()))
+            .transpose()?;
+        Ok((server.to_owned(), port))
     }
 
     pub(crate) fn use_authorization(&self) -> bool {
@@ -108,46 +95,25 @@ impl Proxy {
     /// * `john:smith@socks.google.com:8000`
     /// * `localhost`
     pub fn new<S: AsRef<str>>(proxy: S) -> Result<Self, Error> {
-        let mut proxy = proxy.as_ref();
-
-        while proxy.ends_with('/') {
-            proxy = &proxy[..(proxy.len() - 1)];
-        }
-
-        let mut proxy_parts = proxy.splitn(2, "://").collect::<Vec<&str>>().into_iter();
-
-        let proto = if proxy_parts.len() == 2 {
-            match proxy_parts.next() {
-                Some("http") => Proto::HTTP,
-                Some("socks4") => Proto::SOCKS4,
-                Some("socks4a") => Proto::SOCKS4A,
-                Some("socks") => Proto::SOCKS5,
-                Some("socks5") => Proto::SOCKS5,
-                _ => return Err(ErrorKind::InvalidProxyUrl.new()),
-            }
-        } else {
-            Proto::HTTP
+        let proxy = proxy.as_ref().trim_end_matches('/');
+        let (scheme, authority) = proxy.split_once("://").unwrap_or(("http", proxy));
+        let proto = match scheme {
+            "http" => Proto::HTTP,
+            "socks4" => Proto::SOCKS4,
+            "socks4a" => Proto::SOCKS4A,
+            "socks" | "socks5" => Proto::SOCKS5,
+            _ => return Err(ErrorKind::InvalidProxyUrl.new()),
         };
-
-        let remaining_parts = proxy_parts.next();
-        if remaining_parts.is_none() {
-            return Err(ErrorKind::InvalidProxyUrl.new());
-        }
-
-        let mut creds_server_port_parts = remaining_parts
-            .unwrap()
-            .rsplitn(2, '@')
-            .collect::<Vec<&str>>()
-            .into_iter()
-            .rev();
-
-        let (user, password) = if creds_server_port_parts.len() == 2 {
-            Proxy::parse_creds(&creds_server_port_parts.next())?
-        } else {
-            (None, None)
-        };
-
-        let (server, port) = Proxy::parse_address(&creds_server_port_parts.next())?;
+        let (user, password, address) =
+            if let Some((credentials, address)) = authority.rsplit_once('@') {
+                let (user, password) = credentials
+                    .split_once(':')
+                    .ok_or_else(|| ErrorKind::InvalidProxyUrl.new())?;
+                (Some(user.to_owned()), Some(password.to_owned()), address)
+            } else {
+                (None, None, authority)
+            };
+        let (server, port) = Self::parse_address(address)?;
 
         Ok(Self {
             server,
@@ -212,76 +178,41 @@ mod tests {
     }
 
     #[test]
-    fn parse_proxy_http_user_pass_server_port() {
-        let proxy = Proxy::new("http://user:p@ssw0rd@localhost:9999").unwrap();
-        assert_eq!(proxy.user, Some(String::from("user")));
-        assert_eq!(proxy.password, Some(String::from("p@ssw0rd")));
-        assert_eq!(proxy.server, String::from("localhost"));
-        assert_eq!(proxy.port, 9999);
-        assert_eq!(proxy.proto, Proto::HTTP);
-    }
-
-    #[test]
-    fn parse_proxy_http_user_pass_server_port_trailing_slash() {
-        let proxy = Proxy::new("http://user:p@ssw0rd@localhost:9999/").unwrap();
-        assert_eq!(proxy.user, Some(String::from("user")));
-        assert_eq!(proxy.password, Some(String::from("p@ssw0rd")));
-        assert_eq!(proxy.server, String::from("localhost"));
-        assert_eq!(proxy.port, 9999);
-        assert_eq!(proxy.proto, Proto::HTTP);
-    }
-
-    #[cfg(feature = "socks-proxy")]
-    #[test]
-    fn parse_proxy_socks4_user_pass_server_port() {
-        let proxy = Proxy::new("socks4://user:p@ssw0rd@localhost:9999").unwrap();
-        assert_eq!(proxy.user, Some(String::from("user")));
-        assert_eq!(proxy.password, Some(String::from("p@ssw0rd")));
-        assert_eq!(proxy.server, String::from("localhost"));
-        assert_eq!(proxy.port, 9999);
-        assert_eq!(proxy.proto, Proto::SOCKS4);
-    }
-
-    #[cfg(feature = "socks-proxy")]
-    #[test]
-    fn parse_proxy_socks4a_user_pass_server_port() {
-        let proxy = Proxy::new("socks4a://user:p@ssw0rd@localhost:9999").unwrap();
-        assert_eq!(proxy.user, Some(String::from("user")));
-        assert_eq!(proxy.password, Some(String::from("p@ssw0rd")));
-        assert_eq!(proxy.server, String::from("localhost"));
-        assert_eq!(proxy.port, 9999);
-        assert_eq!(proxy.proto, Proto::SOCKS4A);
-    }
-
-    #[cfg(feature = "socks-proxy")]
-    #[test]
-    fn parse_proxy_socks_user_pass_server_port() {
-        let proxy = Proxy::new("socks://user:p@ssw0rd@localhost:9999").unwrap();
-        assert_eq!(proxy.user, Some(String::from("user")));
-        assert_eq!(proxy.password, Some(String::from("p@ssw0rd")));
-        assert_eq!(proxy.server, String::from("localhost"));
-        assert_eq!(proxy.port, 9999);
-        assert_eq!(proxy.proto, Proto::SOCKS5);
-    }
-
-    #[cfg(feature = "socks-proxy")]
-    #[test]
-    fn parse_proxy_socks5_user_pass_server_port() {
-        let proxy = Proxy::new("socks5://user:p@ssw0rd@localhost:9999").unwrap();
-        assert_eq!(proxy.user, Some(String::from("user")));
-        assert_eq!(proxy.password, Some(String::from("p@ssw0rd")));
-        assert_eq!(proxy.server, String::from("localhost"));
-        assert_eq!(proxy.port, 9999);
-        assert_eq!(proxy.proto, Proto::SOCKS5);
-    }
-
-    #[test]
     fn parse_proxy_user_pass_server_port() {
-        let proxy = Proxy::new("user:p@ssw0rd@localhost:9999").unwrap();
-        assert_eq!(proxy.user, Some(String::from("user")));
-        assert_eq!(proxy.password, Some(String::from("p@ssw0rd")));
-        assert_eq!(proxy.server, String::from("localhost"));
-        assert_eq!(proxy.port, 9999);
+        for (prefix, suffix, proto) in [
+            ("", "", Proto::HTTP),
+            ("http://", "", Proto::HTTP),
+            ("http://", "/", Proto::HTTP),
+            ("socks4://", "", Proto::SOCKS4),
+            ("socks4a://", "", Proto::SOCKS4A),
+            ("socks://", "", Proto::SOCKS5),
+            ("socks5://", "", Proto::SOCKS5),
+        ] {
+            let proxy =
+                Proxy::new(format!("{}user:p@ssw0rd@localhost:9999{}", prefix, suffix)).unwrap();
+            assert_eq!(proxy.user.as_deref(), Some("user"));
+            assert_eq!(proxy.password.as_deref(), Some("p@ssw0rd"));
+            assert_eq!(proxy.server, "localhost");
+            assert_eq!(proxy.port, 9999);
+            assert_eq!(proxy.proto, proto);
+        }
+    }
+
+    #[test]
+    fn proxy_addresses() {
+        let proxy = Proxy::new("http://[::1]:8080").unwrap();
+        assert_eq!(proxy.server, "[::1]");
+        assert_eq!(proxy.port, 8080);
+        for invalid in [
+            "localhost:bad",
+            "localhost:",
+            "localhost:65536",
+            ":80",
+            "[::1]other",
+            "[missing",
+        ] {
+            assert!(Proxy::new(invalid).is_err());
+        }
     }
 
     #[test]

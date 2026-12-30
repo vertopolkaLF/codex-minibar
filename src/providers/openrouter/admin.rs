@@ -582,9 +582,8 @@ mod tests {
         assert_eq!(api_error_message("not json"), None);
     }
 
-    #[test]
-    fn status_error_reads_body_only_for_fallback_statuses() {
-        let fixed = [
+    fn fixed_statuses() -> [(u16, &'static str, bool); 4] {
+        [
             (
                 401,
                 crate::i18n::tr("openrouter-keys-management-key-rejected"),
@@ -601,8 +600,12 @@ mod tests {
                 "OpenRouter key management request was rate limited (HTTP 429).",
                 true,
             ),
-        ];
-        for (status, expected, rate_limited) in fixed {
+        ]
+    }
+
+    #[test]
+    fn status_error_reads_body_only_for_fallback_statuses() {
+        for (status, expected, rate_limited) in fixed_statuses() {
             let mut called = false;
             let error = status_error(status, || {
                 called = true;
@@ -659,24 +662,7 @@ mod tests {
         }
 
         // Fixed-message statuses must return as soon as headers arrive without waiting for the body.
-        for (status, expected, rate_limited) in [
-            (
-                401u16,
-                crate::i18n::tr("openrouter-keys-management-key-rejected"),
-                false,
-            ),
-            (
-                403,
-                crate::i18n::tr("openrouter-keys-not-a-management-key"),
-                false,
-            ),
-            (404, crate::i18n::tr("openrouter-keys-key-not-found"), false),
-            (
-                429,
-                "OpenRouter key management request was rate limited (HTTP 429).",
-                true,
-            ),
-        ] {
+        for (status, expected, rate_limited) in fixed_statuses() {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let (release_tx, release_rx) = mpsc::channel();
@@ -706,122 +692,45 @@ mod tests {
             );
         }
 
-        // Fixed-message statuses also ignore abruptly truncated error bodies.
-        {
+        fn get(status: u16, body: &'static str, declared_length: usize) -> Result<String> {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let server = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 read_request_headers(&stream);
-                write!(
-                    stream,
-                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{{\"err"
-                )
-                .unwrap();
+                write!(stream,
+                    "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {declared_length}\r\nConnection: close\r\n\r\n{body}"
+                ).unwrap();
             });
             let agent = ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(2))
                 .build();
-            let error =
-                send(agent.get(&format!("http://{address}/api/v1/keys")), None).unwrap_err();
+            let result = send(agent.get(&format!("http://{address}/api/v1/keys")), None);
             server.join().unwrap();
-            assert!(crate::platform::net::is_rate_limited_error(&error));
+            result
         }
 
-        // Other error statuses still read JSON details and fall back cleanly on truncated bodies.
-        {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            let body = r#"{"error":{"message":"Service degraded"}}"#;
-            let server = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                read_request_headers(&stream);
-                write!(
-                    stream,
-                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-            });
-            let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(2))
-                .build();
-            let error =
-                send(agent.get(&format!("http://{address}/api/v1/keys")), None).unwrap_err();
-            server.join().unwrap();
-            assert_eq!(error.to_string(), "OpenRouter: Service degraded (HTTP 503)");
-            assert!(!crate::platform::net::is_rate_limited_error(&error));
-        }
-        {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                read_request_headers(&stream);
-                write!(
-                    stream,
-                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{{\"error\":"
-                )
-                .unwrap();
-            });
-            let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(2))
-                .build();
-            let error =
-                send(agent.get(&format!("http://{address}/api/v1/keys")), None).unwrap_err();
-            server.join().unwrap();
-            assert_eq!(
-                error.to_string(),
-                "OpenRouter returned status 503. Try again in a moment."
-            );
-        }
+        // Fixed statuses ignore truncated bodies, other errors use details when available.
+        let error = get(429, r#"{"err"#, 64).unwrap_err();
+        assert!(crate::platform::net::is_rate_limited_error(&error));
+        let body = r#"{"error":{"message":"Service degraded"}}"#;
+        let error = get(503, body, body.len()).unwrap_err();
+        assert_eq!(error.to_string(), "OpenRouter: Service degraded (HTTP 503)");
+        assert!(!crate::platform::net::is_rate_limited_error(&error));
+        let error = get(503, r#"{"error":"#, 64).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "OpenRouter returned status 503. Try again in a moment."
+        );
 
-        // Success responses still read the full body and fail on truncated bodies.
-        {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            let body = r#"{"data":[]}"#;
-            let server = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                read_request_headers(&stream);
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-            });
-            let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(2))
-                .build();
-            let response = send(agent.get(&format!("http://{address}/api/v1/keys")), None).unwrap();
-            server.join().unwrap();
-            assert_eq!(response, body);
-        }
-        {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                read_request_headers(&stream);
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{{\"data\":"
-                )
-                .unwrap();
-            });
-            let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(2))
-                .build();
-            let error =
-                send(agent.get(&format!("http://{address}/api/v1/keys")), None).unwrap_err();
-            server.join().unwrap();
-            assert!(
-                error
-                    .to_string()
-                    .contains("read OpenRouter key management response")
-            );
-        }
+        let body = r#"{"data":[]}"#;
+        assert_eq!(get(200, body, body.len()).unwrap(), body);
+        let error = get(200, r#"{"data":"#, 64).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("read OpenRouter key management response")
+        );
 
         // Mutations are sent once and never retried on error statuses.
         {

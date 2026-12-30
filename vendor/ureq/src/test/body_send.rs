@@ -25,13 +25,8 @@ fn user_set_content_length_on_str() {
 #[cfg(feature = "json")]
 fn content_length_on_json() {
     let recorder = Recorder::register("/content_length_on_json");
-    let mut json = serde_json::Map::new();
-    json.insert(
-        "Hello".to_string(),
-        serde_json::Value::String("World!!!".to_string()),
-    );
     post("test://host/content_length_on_json")
-        .send_json(serde_json::Value::Object(json))
+        .send_json(crate::json!({"Hello": "World!!!"}))
         .unwrap();
     assert!(recorder.contains("\r\nContent-Length: 20\r\n"));
 }
@@ -40,11 +35,12 @@ fn content_length_on_json() {
 fn content_length_and_chunked() {
     let recorder = Recorder::register("/content_length_and_chunked");
     post("test://host/content_length_and_chunked")
-        .set("Transfer-Encoding", "chunked")
+        .set("Transfer-Encoding", "Chunked")
         .send_string("Hello World!!!")
         .unwrap();
-    assert!(recorder.contains("Transfer-Encoding: chunked\r\n"));
-    assert!(!recorder.contains("\r\nContent-Length:\r\n"));
+    assert!(recorder.contains("Transfer-Encoding: Chunked\r\n"));
+    assert!(!recorder.contains("\r\nContent-Length:"));
+    assert!(recorder.contains("\r\ne\r\nHello World!!!\r\n0\r\n\r\n"));
 }
 
 #[test]
@@ -67,13 +63,8 @@ fn str_with_encoding() {
 #[cfg(feature = "json")]
 fn content_type_on_json() {
     let recorder = Recorder::register("/content_type_on_json");
-    let mut json = serde_json::Map::new();
-    json.insert(
-        "Hello".to_string(),
-        serde_json::Value::String("World!!!".to_string()),
-    );
     post("test://host/content_type_on_json")
-        .send_json(serde_json::Value::Object(json))
+        .send_json(crate::json!({"Hello": "World!!!"}))
         .unwrap();
     assert!(recorder.contains("\r\nContent-Type: application/json\r\n"));
 }
@@ -82,14 +73,17 @@ fn content_type_on_json() {
 #[cfg(feature = "json")]
 fn content_type_not_overriden_on_json() {
     let recorder = Recorder::register("/content_type_not_overriden_on_json");
-    let mut json = serde_json::Map::new();
-    json.insert(
-        "Hello".to_string(),
-        serde_json::Value::String("World!!!".to_string()),
-    );
     post("test://host/content_type_not_overriden_on_json")
         .set("content-type", "text/plain")
-        .send_json(serde_json::Value::Object(json))
+        .send_json(crate::json!({"Hello": "World!!!"}))
         .unwrap();
     assert!(recorder.contains("\r\ncontent-type: text/plain\r\n"));
+}
+
+#[test]
+#[cfg(feature = "json")]
+fn unserializable_json_returns_error() {
+    let data = std::collections::BTreeMap::from([((1, 2), 3)]);
+    let error = post("test://host/bad_json").send_json(data).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Io);
 }

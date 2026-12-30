@@ -17,7 +17,6 @@ pub fn main() -> Result<(), Error> {
     let shared_state = Arc::new(Mutex::new(CounterState::default()));
 
     let agent = ureq::builder()
-        // Clone the state into the middleware
         .middleware(CounterMiddleware(shared_state.clone()))
         .build();
 
@@ -44,9 +43,8 @@ impl Middleware for CounterMiddleware {
             let mut state = self.0.lock().unwrap();
 
             state.request_count += 1;
-        } // release lock
+        }
 
-        // Continue the middleware chain
         let response = next.handle(request)?;
 
         // Get state after response to increase byte count.
@@ -60,7 +58,7 @@ impl Middleware for CounterMiddleware {
                 .unwrap();
 
             state.total_bytes += len;
-        } // release lock
+        }
 
         Ok(response)
     }

@@ -45,72 +45,25 @@ VIAddVersionKey "LegalCopyright" "Copyright (C) {{PUBLISHER}}"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-{{INIT_REG_VIEW}}
-
-!macro KillRunningAppBody
-  ; Kill via Win32 APIs only — no cmd/taskkill/powershell console flash.
-  Push $0
-  Push $1
-  Push $2
-  Push $3
-  Push $4
-  Push $5
-
-  ; TH32CS_SNAPPROCESS = 2. NSIS installer is 32-bit → PROCESSENTRY32W is 556 bytes.
-  System::Call 'kernel32::CreateToolhelp32Snapshot(i 2, i 0) i .r0'
-  ${If} $0 <> -1
-    System::Alloc 556
-    Pop $1
-    System::Call '*$1(i 556)'
-    System::Call 'kernel32::Process32FirstW(i r0, i r1) i .r2'
-    ${While} $2 <> 0
-      ; th32ProcessID -> $3, szExeFile -> $4
-      System::Call '*$1(i,i,i.r3,i,i,i,i,i,i,&w260.r4)'
-      ${If} $4 == "codex-minibar.exe"
-        ; PROCESS_TERMINATE = 0x0001
-        System::Call 'kernel32::OpenProcess(i 0x0001, i 0, i r3) i .r5'
-        ${If} $5 <> 0
-          System::Call 'kernel32::TerminateProcess(i r5, i 0)'
-          System::Call 'kernel32::CloseHandle(i r5)'
-        ${EndIf}
-      ${EndIf}
-      System::Call 'kernel32::Process32NextW(i r0, i r1) i .r2'
-    ${EndWhile}
-    System::Free $1
-    System::Call 'kernel32::CloseHandle(i r0)'
+!macro RequireClosed
+  ; Never terminate another installation or a portable copy by process name.
+  IfFileExists "$INSTDIR\codex-minibar.exe" 0 done
+  retry:
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\codex-minibar.exe", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r0'
+  ${If} $0 == -1
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Close Codex Minibar and check write access to $INSTDIR before continuing." /SD IDCANCEL IDRETRY retry
+    Abort
   ${EndIf}
-
-  Pop $5
-  Pop $4
-  Pop $3
-  Pop $2
-  Pop $1
-  Pop $0
-  Sleep 500
+  System::Call 'kernel32::CloseHandle(p r0)'
+  done:
 !macroend
-
-Function KillRunningApp
-  !insertmacro KillRunningAppBody
-FunctionEnd
-
-Function un.KillRunningApp
-  !insertmacro KillRunningAppBody
-FunctionEnd
-
-Function .onInit
-  Call KillRunningApp
-FunctionEnd
-
-Function un.onInit
-  Call un.KillRunningApp
-FunctionEnd
 
 Function StartupCheckboxNoop
 FunctionEnd
 
-; $R0 must be "true" or "false".
-Function SyncStartAtLogin
-  ${If} $R0 == "true"
+Function FinishLeave
+  ${NSD_GetState} $mui.FinishPage.ShowReadme $0
+  ${If} $0 == ${BST_CHECKED}
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" \
       "Codex Minibar" '"$INSTDIR\codex-minibar.exe"'
   ${Else}
@@ -118,70 +71,27 @@ Function SyncStartAtLogin
   ${EndIf}
 FunctionEnd
 
-Function FinishLeave
-  ${NSD_GetState} $mui.FinishPage.ShowReadme $0
-  ${If} $0 == ${BST_CHECKED}
-    StrCpy $R0 "true"
-  ${Else}
-    StrCpy $R0 "false"
-  ${EndIf}
-  Call SyncStartAtLogin
-FunctionEnd
-
 Section "Install"
-  {{SET_REG_VIEW}}
-  SetOutPath "$INSTDIR"
-  ; Earlier versions shipped the Windows App SDK runtime for the WinUI
-  ; Settings window. Settings now render with GPUI; drop the stale files.
-  Delete "$INSTDIR\CoreMessagingXP.dll"
-  Delete "$INSTDIR\dcompi.dll"
-  Delete "$INSTDIR\dwmcorei.dll"
-  Delete "$INSTDIR\DwmSceneI.dll"
-  Delete "$INSTDIR\DWriteCore.dll"
-  Delete "$INSTDIR\marshal.dll"
-  Delete "$INSTDIR\Microsoft.DirectManipulation.dll"
-  Delete "$INSTDIR\Microsoft.Graphics.Imaging.dll"
-  Delete "$INSTDIR\Microsoft.InputStateManager.dll"
-  Delete "$INSTDIR\Microsoft.Internal.FrameworkUdk.dll"
-  Delete "$INSTDIR\Microsoft.UI.Composition.OSSupport.dll"
-  Delete "$INSTDIR\Microsoft.UI.dll"
-  Delete "$INSTDIR\Microsoft.UI.Input.dll"
-  Delete "$INSTDIR\Microsoft.UI.pri"
-  Delete "$INSTDIR\Microsoft.UI.Windowing.Core.dll"
-  Delete "$INSTDIR\Microsoft.UI.Windowing.dll"
-  Delete "$INSTDIR\Microsoft.UI.Xaml.Controls.dll"
-  Delete "$INSTDIR\Microsoft.UI.Xaml.Controls.pri"
-  Delete "$INSTDIR\Microsoft.ui.xaml.dll"
-  Delete "$INSTDIR\Microsoft.UI.Xaml.Internal.dll"
-  Delete "$INSTDIR\Microsoft.UI.Xaml.Phone.dll"
-  Delete "$INSTDIR\Microsoft.ui.xaml.resources.19h1.dll"
-  Delete "$INSTDIR\Microsoft.ui.xaml.resources.common.dll"
-  Delete "$INSTDIR\Microsoft.Web.WebView2.Core.dll"
-  Delete "$INSTDIR\Microsoft.Windows.ApplicationModel.Resources.dll"
-  Delete "$INSTDIR\Microsoft.WindowsAppRuntime.dll"
-  Delete "$INSTDIR\Microsoft.WindowsAppRuntime.pri"
-  Delete "$INSTDIR\MRM.dll"
-  Delete "$INSTDIR\resources.pri"
-  Delete "$INSTDIR\SessionHandleIPCProxyStub.dll"
-  Delete "$INSTDIR\WinUIEdit.dll"
-  Delete "$INSTDIR\wuceffectsi.dll"
-  RMDir /r "$INSTDIR\Microsoft.UI.Xaml"
-  ; Per-locale folders (en-us, ru-RU, ...) of that runtime. RMDir without /r
-  ; only removes a folder once nothing else is left in it.
-  FindFirst $0 $1 "$INSTDIR\*.*"
+  ; A prior installation in this exact directory can be upgraded in place.
+  FindFirst $0 $1 "$INSTDIR\*"
   ${DoWhile} $1 != ""
     ${If} $1 != "."
     ${AndIf} $1 != ".."
-      Delete "$INSTDIR\$1\Microsoft.ui.xaml.dll.mui"
-      Delete "$INSTDIR\$1\Microsoft.UI.Xaml.Phone.dll.mui"
-      RMDir "$INSTDIR\$1"
+      ${ExitDo}
     ${EndIf}
     FindNext $0 $1
   ${Loop}
   FindClose $0
-  ; Assets dropped by later releases and staging left by zip updates.
-  RMDir /r "$INSTDIR\assets"
-  RMDir /r "$INSTDIR\.update-staging"
+  StrCmp $1 "" ready
+  ReadRegStr $0 SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\{{PRODUCT_NAME}} {{ARCH}}" "InstallLocation"
+  ${If} $0 != $INSTDIR
+  ${OrIfNot} ${FileExists} "$INSTDIR\Uninstall.exe"
+    MessageBox MB_ICONSTOP|MB_OK "Select an empty directory or the existing Codex Minibar installation." /SD IDOK
+    Abort
+  ${EndIf}
+  ready:
+  !insertmacro RequireClosed
+  SetOutPath "$INSTDIR"
   File /r "{{SOURCE_DIR}}\*.*"
 
   CreateDirectory "$SMPROGRAMS\{{PRODUCT_NAME}}"
@@ -216,7 +126,7 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
-  {{SET_REG_VIEW}}
+  !insertmacro RequireClosed
   Delete "$DESKTOP\{{PRODUCT_NAME}}.lnk"
   Delete "$SMPROGRAMS\{{PRODUCT_NAME}}\{{PRODUCT_NAME}}.lnk"
   RMDir "$SMPROGRAMS\{{PRODUCT_NAME}}"
@@ -227,5 +137,7 @@ Section "Uninstall"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Codex Minibar"
   DeleteRegKey SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\{{PRODUCT_NAME}} {{ARCH}}"
 
-  RMDir /r "$INSTDIR"
+{{UNINSTALL_FILES}}
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
 SectionEnd

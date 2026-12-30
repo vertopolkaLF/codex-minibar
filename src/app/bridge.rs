@@ -29,11 +29,7 @@ use crate::{
     surfaces::notifications::{self, LimitNotificationTracker},
     surfaces::tray::{MenuCommand, TrayManager},
     ui::popup::{self, Origin},
-    ui::popup_window::{
-        PendingPopupView, UiState,
-        formatting::{format_activation_at, format_last_activation},
-        publish_ui,
-    },
+    ui::popup_window::{PendingPopupView, UiState, formatting::format_activation_at, publish_ui},
     update::UpdatePhase,
 };
 
@@ -87,13 +83,17 @@ fn usage_error_message(statistics: &crate::usage::UsageStatistics) -> Option<Str
     (!errors.is_empty()).then(|| errors.join("; "))
 }
 
-fn forced_reset_info_body(reset: &crate::quota::reset_detection::AnnouncedReset) -> String {
-    let local = reset.reset_at.with_timezone(&Local);
-    let when = format!(
+fn local_date_time(time: DateTime<Utc>) -> String {
+    let local = time.with_timezone(&Local);
+    format!(
         "{}, {}",
         crate::i18n::month_day(local),
         TimeFormat::current().format_hm(local)
-    );
+    )
+}
+
+fn forced_reset_info_body(reset: &crate::quota::reset_detection::AnnouncedReset) -> String {
+    let when = local_date_time(reset.reset_at);
     let countdown = format_reset_in(Some(reset.reset_at));
     let before = reset.timing == crate::quota::reset_detection::ResetTiming::Before;
     let mut args = vec![("when", when), ("countdown", countdown)];
@@ -194,7 +194,6 @@ fn warn_login_expiry(provider: ProviderId, limits: &RateLimits) {
     }
     warned.retain(|(warned, _)| *warned != provider);
     warned.push((provider, expires_at));
-    let local = expires_at.with_timezone(&chrono::Local);
     crate::surfaces::notifications::show_kind(
         crate::surfaces::notifications::NotificationKind::Warning,
         &crate::i18n::format(
@@ -203,15 +202,7 @@ fn warn_login_expiry(provider: ProviderId, limits: &RateLimits) {
         ),
         &crate::i18n::format(
             "it-stops-renewing-on-open-minibar-and-choose-sign-in-again",
-            &[(
-                "v0",
-                (format!(
-                    "{}, {}",
-                    crate::i18n::month_day(local),
-                    TimeFormat::current().format_hm(local)
-                ))
-                .to_string(),
-            )],
+            &[("v0", local_date_time(expires_at))],
         ),
     );
 }
@@ -309,6 +300,14 @@ fn ends_event_batch(event: &AppEvent) -> bool {
                 event: WorkerEvent::ActivationSucceeded(_) | WorkerEvent::ActivationFailed(_, _),
                 ..
             })
+            | AppEvent::Worker(
+                ProviderEvent {
+                    event: WorkerEvent::ActivationSucceeded(_)
+                        | WorkerEvent::ActivationFailed(_, _),
+                    ..
+                },
+                _
+            )
     )
 }
 
@@ -423,16 +422,25 @@ struct PendingUsageClear {
 }
 
 impl Bridge {
-    fn new(state: Arc<AppState>) -> Self {
-        let ui = UiState::initial(&state);
-        let mut bridge = Self {
-            streamdeck_rx: crate::surfaces::streamdeck::start_server(Arc::clone(&state)),
+    fn with_channels(
+        state: Arc<AppState>,
+        streamdeck_rx: Receiver<crate::surfaces::streamdeck::Command>,
+        ui_changed: bool,
+    ) -> Self {
+        let mut ui = UiState::initial(&state);
+        let update_phase = state.updates.snapshot();
+        ui.update_version = match &update_phase {
+            UpdatePhase::Available(update) => Some(update.version.clone()),
+            _ => None,
+        };
+        Self {
+            streamdeck_rx,
             tray: TrayManager::new(),
             // Registered from this thread so WM_HOTKEY reaches its message pump.
             #[cfg(windows)]
             hotkey: crate::app::hotkey::Registration::default(),
             widgets: visible_widgets(&ui.settings),
-            update_phase: state.updates.snapshot(),
+            update_phase,
             events: state.take_worker_events(),
             made_progress: false,
             settings_rx: take(&state.settings_rx),
@@ -450,9 +458,14 @@ impl Bridge {
             pending_usage_clear: None,
             currency_generation: crate::format::currency::generation(),
             ui,
-            ui_changed: true,
+            ui_changed,
             state,
-        };
+        }
+    }
+
+    fn new(state: Arc<AppState>) -> Self {
+        let streamdeck_rx = crate::surfaces::streamdeck::start_server(Arc::clone(&state));
+        let mut bridge = Self::with_channels(state, streamdeck_rx, true);
         crate::surfaces::taskbar::register_bridge_thread();
         // Start from the hydrated store while the first network refresh is
         // in flight. Local names live in settings; overlay them before the
@@ -642,7 +655,6 @@ impl Bridge {
             });
         }
         crate::surfaces::taskbar::publish_display_limits(limits);
-        self.ui_changed = true;
     }
 
     /// Repaints the existing native icons in place. Recreating them makes
@@ -712,17 +724,10 @@ impl Bridge {
             state.replace_forced_resets(Vec::new());
         }
         self.widgets = visible_widgets(&settings);
-        for provider in self
-            .ui
-            .active_requests
-            .iter()
-            .map(|(provider, _)| *provider)
-            .collect::<Vec<_>>()
-        {
-            if restart.contains(&provider) || !settings.is_enabled(provider) {
-                self.ui.clear_provider_requests(provider);
-            }
-        }
+        let keep = |provider| settings.is_enabled(provider) && !restart.contains(&provider);
+        self.pending_auto_activation_successes
+            .retain(|(provider, _)| keep(*provider));
+        self.ui.retain_provider_requests(keep);
         self.ui.set_settings(settings);
         // Presentation settings must visibly apply before any background
         // work. In particular, changing provider icons must never wait on a
@@ -1103,17 +1108,17 @@ impl Bridge {
                     let _ = reply.send(result.clone());
                 }
             }
-            AppEvent::Provider(ProviderEvent {
-                provider,
-                revision,
-                event,
-            }) => self.handle_provider_event(provider, revision, event),
+            AppEvent::Worker(event, retired)
+                if retired.load(std::sync::atomic::Ordering::Acquire)
+                    && !matches!(event.event, WorkerEvent::UsageDataCleared(_)) => {}
+            AppEvent::Worker(event, _) | AppEvent::Provider(event) => {
+                self.handle_provider_event(event.provider, event.revision, event.event);
+            }
         }
     }
 
     fn handle_provider_event(&mut self, provider: ProviderId, revision: u64, event: WorkerEvent) {
-        // The clear-barrier ack carries a clear generation instead of a
-        // credential revision, so it is never stale.
+        // Barrier acknowledgements must survive retirement and credential changes.
         if !matches!(event, WorkerEvent::UsageDataCleared(_))
             && !provider_worker_event_is_current(&self.ui, provider, revision)
         {
@@ -1198,10 +1203,6 @@ impl Bridge {
             WorkerEvent::ActivationSucceeded(pool) => {
                 let label = activation_provider_label(provider, pool);
                 crate::platform::logger::info(format!("{label} activation succeeded"));
-                self.ui.last_activation = crate::i18n::format(
-                    "succeeded-at",
-                    &[("v0", label), ("v1", format_activation_at(Utc::now()))],
-                );
                 let settings = &self.ui.settings;
                 let combine_activation_notification =
                     crate::providers::automatic_activation_for(provider, pool, settings)
@@ -1219,16 +1220,16 @@ impl Bridge {
                     .remove(&(provider, pool));
                 let label = activation_provider_label(provider, pool);
                 crate::platform::logger::info(format!("{label} activation failed: {error}"));
-                self.ui.last_activation = crate::i18n::format(
-                    "failed-at-error",
-                    &[
-                        ("v0", label.clone()),
-                        ("v1", format_activation_at(Utc::now())),
-                        ("error", error.to_string()),
-                    ],
-                );
                 if self.ui.settings.notifications.activation_failure {
-                    notifications::show_error(&label, &self.ui.last_activation);
+                    let message = crate::i18n::format(
+                        "failed-at-error",
+                        &[
+                            ("v0", label.clone()),
+                            ("v1", format_activation_at(Utc::now())),
+                            ("error", error),
+                        ],
+                    );
+                    notifications::show_error(&label, &message);
                 }
             }
             WorkerEvent::PollFailed(error) => {
@@ -1326,9 +1327,6 @@ impl Bridge {
         } else {
             tracker.observe(limits, settings, provider);
         }
-        if provider == ProviderId::primary(ProviderKind::Codex) {
-            self.ui.last_activation = format_last_activation(limits, self.state.last_activation_at);
-        }
     }
 
     fn record_discovered_bricks(&mut self, provider: ProviderId, limits: &RateLimits) {
@@ -1416,30 +1414,7 @@ mod tests {
         ProviderId::primary(kind)
     }
 
-    fn idle_state() -> AppState {
-        let (worker_events_tx, worker_events_rx) = std::sync::mpsc::channel();
-        let (usage_actions_tx, usage_actions_rx) = std::sync::mpsc::channel();
-        AppState {
-            settings: Settings::default(),
-            limits: Mutex::new(ProviderLimits::default()),
-            forced_resets: Mutex::new(Vec::new()),
-            provider_statuses: Mutex::new(Vec::new()),
-            changes: Default::default(),
-            commands: Mutex::new(HashMap::new()),
-            workers: Mutex::new(HashMap::new()),
-            worker_events_rx: Mutex::new(Some(worker_events_rx)),
-            worker_events_tx,
-            reset_feed_worker: Mutex::new(None),
-            provider_status_worker: Mutex::new(None),
-            activation_path: std::path::PathBuf::new(),
-            startup_provider_errors: Vec::new(),
-            last_activation_at: None,
-            settings_rx: Mutex::new(None),
-            usage_actions_rx: Mutex::new(Some(usage_actions_rx)),
-            usage_actions_tx,
-            updates: crate::update::UpdateController::new(),
-        }
-    }
+    use crate::app::state::idle_state;
 
     #[test]
     fn changes_marked_within_a_tick_fan_out_once() {
@@ -1547,9 +1522,8 @@ mod tests {
 
     #[test]
     fn only_read_relevant_changes_restart_an_instance_worker() {
-        let before = crate::ui::popup_window::tests::instance_fixture().instances;
-        let mut after = before.clone();
-        for instance in after.iter_mut().chain(&mut before.clone()) {
+        let mut after = crate::ui::popup_window::tests::instance_fixture().instances;
+        for instance in &mut after {
             instance.enabled = true;
         }
         let before = after.clone();
@@ -1581,59 +1555,49 @@ mod tests {
     fn test_bridge(
         settings: Settings,
     ) -> (Arc<AppState>, Bridge, Sender<Settings>, Sender<AppEvent>) {
-        let (worker_events_tx, worker_events_rx) = std::sync::mpsc::channel();
-        let (usage_actions_tx, usage_actions_rx) = std::sync::mpsc::channel();
         let (settings_tx, settings_rx) = std::sync::mpsc::channel();
         let (_, streamdeck_rx) = std::sync::mpsc::channel();
         let state = Arc::new(AppState {
-            settings: settings.clone(),
-            limits: Mutex::new(ProviderLimits::default()),
-            forced_resets: Mutex::new(Vec::new()),
-            provider_statuses: Mutex::new(Vec::new()),
-            changes: Default::default(),
-            commands: Mutex::new(HashMap::new()),
-            workers: Mutex::new(HashMap::new()),
-            worker_events_rx: Mutex::new(Some(worker_events_rx)),
-            worker_events_tx: worker_events_tx.clone(),
-            reset_feed_worker: Mutex::new(None),
-            provider_status_worker: Mutex::new(None),
-            activation_path: std::path::PathBuf::new(),
-            startup_provider_errors: Vec::new(),
-            last_activation_at: None,
+            settings,
             settings_rx: Mutex::new(Some(settings_rx)),
-            usage_actions_rx: Mutex::new(Some(usage_actions_rx)),
-            usage_actions_tx,
-            updates: crate::update::UpdateController::new(),
+            ..idle_state()
         });
-        let ui = UiState::initial(&state);
-        let bridge = Bridge {
-            streamdeck_rx,
-            tray: TrayManager::new(),
-            #[cfg(windows)]
-            hotkey: crate::app::hotkey::Registration::default(),
-            widgets: visible_widgets(&ui.settings),
-            update_phase: state.updates.snapshot(),
-            events: state.take_worker_events(),
-            made_progress: false,
-            settings_rx: take(&state.settings_rx),
-            pending_settings: None,
-            pending_discovered_bricks: Vec::new(),
-            usage_actions_rx: take(&state.usage_actions_rx),
-            auto_reset: AutoReset::new(),
-            limit_notifications: HashMap::new(),
-            notified_revisions: HashMap::new(),
-            pending_auto_activation_successes: HashSet::new(),
-            importing_quota: HashSet::new(),
-            forced_reset_notified_ids: HashSet::new(),
-            incident_notified_ids: HashSet::new(),
-            usage_clear_generation: 0,
-            pending_usage_clear: None,
-            currency_generation: crate::format::currency::generation(),
-            ui,
-            ui_changed: false,
-            state: Arc::clone(&state),
-        };
+        let worker_events_tx = state.worker_events_tx.clone();
+        let bridge = Bridge::with_channels(Arc::clone(&state), streamdeck_rx, false);
         (state, bridge, settings_tx, worker_events_tx)
+    }
+
+    fn send_worker(tx: &Sender<AppEvent>, provider: ProviderId, event: WorkerEvent) {
+        tx.send(AppEvent::Provider(ProviderEvent {
+            provider,
+            revision: 0,
+            event,
+        }))
+        .unwrap();
+    }
+
+    #[test]
+    fn queued_request_from_retired_worker_is_ignored_after_reenable() {
+        use crate::providers::worker::RequestKind;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut settings = Settings::default();
+        let provider = id(ProviderKind::Codex);
+        settings.set_enabled(provider, true);
+        let (_, mut bridge, _settings, tx) = test_bridge(settings);
+        let retired = Arc::new(AtomicBool::new(false));
+        let event = ProviderEvent {
+            provider,
+            revision: bridge.ui.credentials_revision(provider),
+            event: WorkerEvent::RequestStarted(RequestKind::Limits),
+        };
+        tx.send(AppEvent::Worker(event.clone(), Arc::clone(&retired)))
+            .unwrap();
+        retired.store(true, Ordering::Release);
+        let queued = bridge.try_next_event().unwrap();
+        bridge.handle_event(queued);
+        assert!(bridge.ui.active_requests.is_empty());
+        bridge.handle_event(AppEvent::Worker(event, Arc::default()));
+        assert_eq!(bridge.ui.active_requests.len(), 1);
     }
 
     #[test]
@@ -1653,39 +1617,18 @@ mod tests {
         let mut usage_v2 = UsageStatistics::default();
         usage_v2.today.input_tokens = 5_000;
 
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: codex,
-            revision: 0,
-            event: WorkerEvent::RequestStarted(RequestKind::Limits),
-        }))
-        .unwrap();
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: claude,
-            revision: 0,
-            event: WorkerEvent::PollFailed("timeout".into()),
-        }))
-        .unwrap();
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: claude,
-            revision: 0,
-            event: WorkerEvent::UsageUpdated(usage_v1),
-        }))
-        .unwrap();
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: claude,
-            revision: 0,
-            event: WorkerEvent::UsageUpdated(usage_v2.clone()),
-        }))
-        .unwrap();
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: codex,
-            revision: 0,
-            event: WorkerEvent::RequestFinished(RequestKind::Limits),
-        }))
-        .unwrap();
+        send_worker(&tx, codex, WorkerEvent::RequestStarted(RequestKind::Limits));
+        send_worker(&tx, claude, WorkerEvent::PollFailed("timeout".into()));
+        send_worker(&tx, claude, WorkerEvent::UsageUpdated(usage_v1));
+        send_worker(&tx, claude, WorkerEvent::UsageUpdated(usage_v2.clone()));
+        send_worker(
+            &tx,
+            codex,
+            WorkerEvent::RequestFinished(RequestKind::Limits),
+        );
 
         let first = bridge.try_next_event().unwrap();
-        let handled = bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION);
+        let handled = bridge.drain_event_batch(first, MAX_EVENT_BATCH, Duration::MAX);
         assert_eq!(handled, 5);
         assert!(bridge.try_next_event().is_none());
 
@@ -1722,12 +1665,7 @@ mod tests {
         let (_state, mut bridge, _settings_tx, tx) = test_bridge(settings);
 
         for _ in 0..10 {
-            tx.send(AppEvent::Provider(ProviderEvent {
-                provider: codex,
-                revision: 0,
-                event: WorkerEvent::RequestStarted(RequestKind::Limits),
-            }))
-            .unwrap();
+            send_worker(&tx, codex, WorkerEvent::RequestStarted(RequestKind::Limits));
         }
 
         // Count cap stops early so tick() can interleave under continuous load.
@@ -1746,7 +1684,7 @@ mod tests {
         // Remaining 5 events drain cleanly on the next batch.
         let third = bridge.try_next_event().unwrap();
         assert_eq!(
-            bridge.drain_event_batch(third, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            bridge.drain_event_batch(third, MAX_EVENT_BATCH, Duration::MAX),
             5
         );
         assert_eq!(bridge.ui.active_requests.len(), 10);
@@ -1763,18 +1701,12 @@ mod tests {
         settings.set_enabled(claude, true);
         let (_state, mut bridge, settings_tx, tx) = test_bridge(settings.clone());
 
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: codex,
-            revision: 0,
-            event: WorkerEvent::RequestStarted(RequestKind::Limits),
-        }))
-        .unwrap();
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: claude,
-            revision: 0,
-            event: WorkerEvent::PollFailed("stale error from disabled provider".into()),
-        }))
-        .unwrap();
+        send_worker(&tx, codex, WorkerEvent::RequestStarted(RequestKind::Limits));
+        send_worker(
+            &tx,
+            claude,
+            WorkerEvent::PollFailed("stale error from disabled provider".into()),
+        );
 
         // A settings commit disabling Claude is waiting on settings_rx.
         let mut updated = settings;
@@ -1785,7 +1717,7 @@ mod tests {
         // before touching Claude's queued event.
         let first = bridge.try_next_event().unwrap();
         assert_eq!(
-            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, Duration::MAX),
             1
         );
         assert!(bridge.pending_settings.is_some());
@@ -1797,7 +1729,7 @@ mod tests {
         bridge.ui.set_settings(staged);
         let next = bridge.try_next_event().unwrap();
         assert_eq!(
-            bridge.drain_event_batch(next, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            bridge.drain_event_batch(next, MAX_EVENT_BATCH, Duration::MAX),
             1
         );
         assert!(!bridge.ui.provider_errors.contains_key(&claude));
@@ -1836,13 +1768,13 @@ mod tests {
         tx.send(AppEvent::ProviderStatusUpdated(status_2)).unwrap();
         let first = bridge.try_next_event().unwrap();
         assert_eq!(
-            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, Duration::MAX),
             1
         );
         assert_eq!(state.current_provider_statuses().len(), 1);
         let second = bridge.try_next_event().unwrap();
         assert_eq!(
-            bridge.drain_event_batch(second, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            bridge.drain_event_batch(second, MAX_EVENT_BATCH, Duration::MAX),
             1
         );
         assert!(state.current_provider_statuses().is_empty());
@@ -1853,15 +1785,10 @@ mod tests {
             notified_ids: Vec::new(),
         }))
         .unwrap();
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: codex,
-            revision: 0,
-            event: WorkerEvent::RequestStarted(RequestKind::Limits),
-        }))
-        .unwrap();
+        send_worker(&tx, codex, WorkerEvent::RequestStarted(RequestKind::Limits));
         let first = bridge.try_next_event().unwrap();
         assert_eq!(
-            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, Duration::MAX),
             1
         );
         assert!(bridge.ui.active_requests.is_empty());
@@ -1877,15 +1804,10 @@ mod tests {
         });
         tx.send(AppEvent::UsageClearFinished(7, Some("disk full".into())))
             .unwrap();
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: codex,
-            revision: 0,
-            event: WorkerEvent::RequestStarted(RequestKind::Limits),
-        }))
-        .unwrap();
+        send_worker(&tx, codex, WorkerEvent::RequestStarted(RequestKind::Limits));
         let first = bridge.try_next_event().unwrap();
         assert_eq!(
-            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, Duration::MAX),
             1
         );
         assert!(bridge.ui.error.is_some());
@@ -1895,26 +1817,26 @@ mod tests {
         );
         let _ = bridge.try_next_event();
 
-        // 4. ActivationFailed ends the batch so failure text flushes before any
-        // subsequent Codex LimitsUpdated overwrites `last_activation`.
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: codex,
-            revision: 0,
-            event: WorkerEvent::ActivationFailed(ActivationPool::Primary, "boom".into()),
-        }))
-        .unwrap();
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: codex,
-            revision: 0,
-            event: WorkerEvent::RequestStarted(RequestKind::Limits),
-        }))
-        .unwrap();
+        // 4. ActivationFailed is a batch boundary and clears a pending success.
+        bridge
+            .pending_auto_activation_successes
+            .insert((codex, ActivationPool::Primary));
+        send_worker(
+            &tx,
+            codex,
+            WorkerEvent::ActivationFailed(ActivationPool::Primary, "boom".into()),
+        );
+        send_worker(&tx, codex, WorkerEvent::RequestStarted(RequestKind::Limits));
         let first = bridge.try_next_event().unwrap();
         assert_eq!(
-            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, Duration::MAX),
             1
         );
-        assert!(bridge.ui.last_activation.contains("boom"));
+        assert!(
+            !bridge
+                .pending_auto_activation_successes
+                .contains(&(codex, ActivationPool::Primary))
+        );
         assert!(bridge.ui.active_requests.is_empty());
     }
 
@@ -1925,35 +1847,22 @@ mod tests {
         let mut settings = Settings::default();
         let codex = id(ProviderKind::Codex);
         settings.set_enabled(codex, true);
-        let (state, mut bridge, _settings_tx, tx) = test_bridge(settings);
-
-        for _ in 0..3 {
-            tx.send(AppEvent::Provider(ProviderEvent {
-                provider: codex,
-                revision: 0,
-                event: WorkerEvent::RequestStarted(RequestKind::Limits),
-            }))
-            .unwrap();
-        }
-        drop(tx);
+        let (_, mut bridge, _settings_tx, _) = test_bridge(settings);
         // State still holds a clone of worker_events_tx; replace events with a
         // dedicated disconnected channel to exercise TryRecvError::Disconnected.
         let (isolated_tx, isolated_rx) = std::sync::mpsc::channel();
         for _ in 0..3 {
-            isolated_tx
-                .send(AppEvent::Provider(ProviderEvent {
-                    provider: codex,
-                    revision: 0,
-                    event: WorkerEvent::RequestStarted(RequestKind::Limits),
-                }))
-                .unwrap();
+            send_worker(
+                &isolated_tx,
+                codex,
+                WorkerEvent::RequestStarted(RequestKind::Limits),
+            );
         }
         drop(isolated_tx);
         bridge.events = Some(isolated_rx);
-        let _ = state;
 
         let first = bridge.try_next_event().unwrap();
-        let handled = bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION);
+        let handled = bridge.drain_event_batch(first, MAX_EVENT_BATCH, Duration::MAX);
         assert_eq!(handled, 3);
         assert!(bridge.events.is_none());
         assert_eq!(bridge.ui.active_requests.len(), 3);
@@ -1996,26 +1905,19 @@ mod tests {
         settings.notifications.activation_success = false;
         let (_state, mut bridge, _settings_tx, tx) = test_bridge(settings.clone());
 
-        // Non-combined activation success must flush before a later event
-        // (e.g. Codex LimitsUpdated) can overwrite `ui.last_activation`.
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: claude,
-            revision: 0,
-            event: WorkerEvent::ActivationSucceeded(ActivationPool::Primary),
-        }))
-        .unwrap();
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: codex,
-            revision: 0,
-            event: WorkerEvent::RequestStarted(RequestKind::Limits),
-        }))
-        .unwrap();
+        // Non-combined activation ends the batch without leaving a pending toast.
+        send_worker(
+            &tx,
+            claude,
+            WorkerEvent::ActivationSucceeded(ActivationPool::Primary),
+        );
+        send_worker(&tx, codex, WorkerEvent::RequestStarted(RequestKind::Limits));
         let first = bridge.try_next_event().unwrap();
         assert_eq!(
-            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, Duration::MAX),
             1
         );
-        assert!(bridge.ui.last_activation.contains("Claude"));
+        assert!(bridge.pending_auto_activation_successes.is_empty());
         assert!(bridge.ui.active_requests.is_empty());
         let _ = bridge.try_next_event();
 
@@ -2028,27 +1930,20 @@ mod tests {
         auto_settings.notifications.limits_changed = true;
         auto_settings.notifications.activation_success = true;
         bridge.ui.set_settings(auto_settings);
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: codex,
-            revision: 0,
-            event: WorkerEvent::ActivationStarted(ActivationPool::Primary),
-        }))
-        .unwrap();
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: codex,
-            revision: 0,
-            event: WorkerEvent::ActivationSucceeded(ActivationPool::Primary),
-        }))
-        .unwrap();
-        tx.send(AppEvent::Provider(ProviderEvent {
-            provider: codex,
-            revision: 0,
-            event: WorkerEvent::RequestStarted(RequestKind::Limits),
-        }))
-        .unwrap();
+        send_worker(
+            &tx,
+            codex,
+            WorkerEvent::ActivationStarted(ActivationPool::Primary),
+        );
+        send_worker(
+            &tx,
+            codex,
+            WorkerEvent::ActivationSucceeded(ActivationPool::Primary),
+        );
+        send_worker(&tx, codex, WorkerEvent::RequestStarted(RequestKind::Limits));
         let first = bridge.try_next_event().unwrap();
         assert_eq!(
-            bridge.drain_event_batch(first, MAX_EVENT_BATCH, MAX_EVENT_BATCH_DURATION),
+            bridge.drain_event_batch(first, MAX_EVENT_BATCH, Duration::MAX),
             2
         );
         assert!(
@@ -2106,22 +2001,17 @@ mod tests {
         bridge.record_discovered_bricks(codex, &codex_v1);
 
         // Mid-batch staging must not mutate `ui.settings` or queue settings writes.
-        assert!(
-            !bridge
-                .ui
-                .settings
-                .popup_visibility
-                .bricks
-                .contains_key(&brick_a)
-        );
-        assert!(
-            !bridge
-                .ui
-                .settings
-                .popup_visibility
-                .bricks
-                .contains_key(&brick_b)
-        );
+        for brick in [&brick_a, &brick_b] {
+            assert!(
+                !bridge
+                    .ui
+                    .settings
+                    .popup_visibility
+                    .bricks
+                    .contains_key(brick),
+                "{brick}"
+            );
+        }
         assert_eq!(
             bridge.pending_discovered_bricks,
             vec![brick_a.clone(), brick_b.clone()]

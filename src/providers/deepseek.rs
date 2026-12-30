@@ -8,7 +8,7 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::{
-    providers::drivers::{Credential, Driver, InstallStatus, SettingsCopy, Sources},
+    providers::drivers::{Driver, InstallStatus, SettingsCopy, Sources},
     providers::http::{self, Request},
     providers::instances::{ProviderId, ProviderInstance},
     providers::keys,
@@ -41,13 +41,7 @@ fn detect(instance: &ProviderInstance) -> InstallStatus {
 }
 
 fn settings_copy() -> SettingsCopy {
-    SettingsCopy {
-        found: crate::i18n::tr("found-an-api-key"),
-        not_found: crate::i18n::tr("add-its-api-key-in-providers-after-setup"),
-        credential: Credential::ApiKey,
-        binary_source: None,
-        ..SettingsCopy::new(crate::i18n::tr("deepseek-provider-description"))
-    }
+    SettingsCopy::api_key(crate::i18n::tr("deepseek-provider-description"))
 }
 
 #[derive(Clone)]
@@ -104,6 +98,9 @@ fn parse_balance(body: &Value) -> Result<RateLimits> {
             Some((total, currency))
         })
         .collect();
+    if !infos.is_empty() && parsed.is_empty() {
+        bail!("DeepSeek returned no valid balance amounts")
+    }
     let has_positive = parsed.iter().any(|(total, _)| *total > 0.0);
     let balances: Vec<String> = parsed
         .into_iter()
@@ -144,6 +141,14 @@ fn format_amount(amount: f64, currency: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn invalid_balance_is_not_zero() {
+        assert!(
+            parse_balance(&json!({"balance_infos":[{"currency":"CNY","total_balance":"N/A"}]}))
+                .is_err()
+        );
+    }
 
     #[test]
     fn balances_become_credits_and_hide_empty_currency_beside_funded_one() {

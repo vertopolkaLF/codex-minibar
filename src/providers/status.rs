@@ -582,7 +582,11 @@ fn parse_statuspage(body: &str, source: &Source) -> Result<Vec<StatusIncident>> 
                 .unwrap_or_else(|| IncidentImpact::from_statuspage_impact(&incident.impact))
         };
         incidents.push(StatusIncident {
-            id: format!("{}:{}", source.kind.display_name(), incident.id),
+            id: format!(
+                "{}:{}",
+                crate::providers::registry::descriptor(source.kind).display_name,
+                incident.id
+            ),
             title: clean_title(&incident.name),
             impact,
             stage,
@@ -769,10 +773,24 @@ fn http_agent() -> Agent {
 }
 
 fn load_cache(path: &Path) -> NotifiedCache {
-    fs::read_to_string(path)
+    let mut cache: NotifiedCache = fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Previous versions used the user's live Cursor/Grok Build label.
+    for id in cache
+        .notified_ids
+        .iter_mut()
+        .chain(&mut cache.collapsed_ids)
+    {
+        if let Some(suffix) = id.strip_prefix("Cursor:") {
+            *id = format!(
+                "{}:{suffix}",
+                crate::providers::registry::descriptor(ProviderKind::Cursor).display_name
+            );
+        }
+    }
+    cache
 }
 
 fn save_cache(path: &Path, cache: &NotifiedCache) -> Result<()> {
@@ -959,6 +977,20 @@ mod tests {
             status.worst_collapsed_impact(),
             Some(IncidentImpact::Degraded)
         );
+    }
+
+    #[test]
+    fn cursor_notifications_keep_their_identity_after_a_label_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let old = NotifiedCache {
+            notified_ids: vec!["Cursor:a".into()],
+            collapsed_ids: vec!["Cursor:b".into()],
+        };
+        save_cache(&path, &old).unwrap();
+        let cache = load_cache(&path);
+        assert_eq!(cache.notified_ids, ["Grok Build:a"]);
+        assert_eq!(cache.collapsed_ids, ["Grok Build:b"]);
     }
 
     #[test]

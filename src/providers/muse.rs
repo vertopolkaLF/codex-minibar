@@ -93,7 +93,7 @@ fn detect(instance: &ProviderInstance) -> InstallStatus {
         .and_then(|path| read_auth_file(&path).ok())
         .is_some_and(|record| record.is_login());
     InstallStatus {
-        used: (cli.is_some() || signed_in).then_some(InstallSource::Cli),
+        used: signed_in.then_some(InstallSource::Cli),
         cli: cli.as_deref().map(display_path),
         signed_in,
         ..InstallStatus::none(instance)
@@ -137,6 +137,7 @@ pub struct MuseClient {
     provider: ProviderId,
     /// Parsed session logs keyed by path, reused while a file is unchanged.
     sessions: HashMap<PathBuf, SessionLog>,
+    scanned_generation: Option<u64>,
 }
 
 impl MuseClient {
@@ -148,6 +149,7 @@ impl MuseClient {
                 .build(),
             provider,
             sessions: HashMap::new(),
+            scanned_generation: None,
         }
     }
 }
@@ -166,7 +168,7 @@ impl LimitProvider for MuseClient {
                 .set("User-Agent", "Codex Minibar")
                 .send_string("{}"),
             "Muse Code subscription",
-            crate::i18n::tr("muse-sign-in-rejected"),
+            crate::i18n::english("muse-sign-in-rejected"),
         )?;
         let body = net::read_limited(response, MAX_RESPONSE_BYTES)?
             .context("Muse Code response exceeds the size limit")?;
@@ -190,26 +192,28 @@ impl UsageProvider for MuseClient {
             .map_err(|_| anyhow::anyhow!("Muse Code scan lock poisoned"))?;
         let root = sessions_root().context("Muse Code home directory is unavailable")?;
         let now = Utc::now();
-        let files = match session_files(&root, retention_cutoff(now)) {
+        let files = match session_files(&root, super::support::retention_cutoff(now)) {
             Ok(files) => files,
             Err(error) => {
                 // A partial discovery is not authoritative; keep the stored history.
                 crate::platform::logger::info(format!("Muse Code usage scan failed: {error:#}"));
-                return store::with_store(|store| {
-                    store.load_usage_daily(self.provider, history_days)
-                });
+                return self.load_cached_usage_statistics(history_days);
             }
         };
-        if released_sessions_match(&self.sessions, &files) {
+        let generation = store::usage_clear_generation();
+        if self.scanned_generation == Some(generation)
+            && released_sessions_match(&self.sessions, &files)
+        {
             return self.load_cached_usage_statistics(history_days);
         }
-        // Records from the previous scan were dropped. Re-read every log so a
-        // changed file cannot be rolled up against empty siblings.
-        self.sessions.clear();
-        refresh_sessions(&mut self.sessions, &files);
-        let rollup = rollup(&self.sessions, now);
+        // Commit only complete scans. An unreadable sibling must not erase
+        // previously stored days or leave a partially refreshed set of stamps.
+        let mut sessions = refresh_sessions(&files)?;
+        let rollup = rollup(&sessions, now);
         store::with_store(|store| store.save_rollup(self.provider, &rollup, None))?;
-        release_session_records(&mut self.sessions);
+        release_session_records(&mut sessions);
+        self.sessions = sessions;
+        self.scanned_generation = Some(generation);
         Ok(statistics_from_daily(&rollup.daily, history_days))
     }
 
@@ -269,7 +273,9 @@ struct AuthRecord {
 
 impl AuthRecord {
     fn is_login(&self) -> bool {
-        self.oauth || self.access_token.is_some()
+        self.access_token
+            .as_ref()
+            .map_or(self.oauth, |token| is_device_token(token))
     }
 }
 
@@ -277,7 +283,7 @@ fn read_auth_file(path: &Path) -> Result<AuthRecord> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            bail!("{}", crate::i18n::tr("muse-sign-in-required"));
+            bail!("{}", crate::i18n::english("muse-sign-in-required"));
         }
         Err(error) => return Err(error).context("open the Muse Code login file"),
     };
@@ -299,7 +305,7 @@ fn parse_auth_file(raw: &[u8]) -> Result<AuthRecord> {
     let mut meta = file
         .providers
         .and_then(|providers| providers.meta)
-        .with_context(|| crate::i18n::tr("muse-sign-in-required"))?;
+        .with_context(|| crate::i18n::english("muse-sign-in-required"))?;
     Ok(AuthRecord {
         oauth: meta
             .mechanism
@@ -316,11 +322,15 @@ fn parse_auth_file(raw: &[u8]) -> Result<AuthRecord> {
 
 /// A dashboard `LLM_` key or a minted `LLM|` inference key cannot read the
 /// subscription; only the device-code login can.
+fn is_device_token(token: &str) -> bool {
+    token.starts_with(ACCESS_TOKEN_PREFIX) && token.len() > ACCESS_TOKEN_PREFIX.len()
+}
+
 fn require_device_token(token: Zeroizing<String>) -> Result<Zeroizing<String>> {
-    if token.starts_with(ACCESS_TOKEN_PREFIX) && token.len() > ACCESS_TOKEN_PREFIX.len() {
+    if is_device_token(&token) {
         Ok(token)
     } else {
-        bail!("{}", crate::i18n::tr("muse-device-login-required"))
+        bail!("{}", crate::i18n::english("muse-device-login-required"))
     }
 }
 
@@ -336,8 +346,9 @@ fn load_access_token() -> Result<Zeroizing<String>> {
     };
     match read_store_token() {
         Ok(Some(token)) => require_device_token(token),
-        Ok(None) => Err(file_error
-            .unwrap_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("muse-sign-in-required")))),
+        Ok(None) => Err(file_error.unwrap_or_else(|| {
+            anyhow::anyhow!("{}", crate::i18n::english("muse-sign-in-required"))
+        })),
         Err(error) => Err(file_error.unwrap_or(error)),
     }
 }
@@ -369,54 +380,18 @@ fn token_from_store_payload(payload: &[u8]) -> Result<Zeroizing<String>> {
 
 #[cfg(windows)]
 fn read_store_token() -> Result<Option<Zeroizing<String>>> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::{
-        Foundation::ERROR_NOT_FOUND,
-        Security::Credentials::{CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW},
-    };
-
-    struct Credential(*mut CREDENTIALW);
-
-    impl Drop for Credential {
-        fn drop(&mut self) {
-            // SAFETY: CredReadW allocated this buffer for CredFree.
-            unsafe { CredFree(self.0.cast()) };
-        }
-    }
-
     // Node keychain bindings name the generic credential `service/account`;
     // the Rust keyring crate names it `account.service`.
     for target in [
         format!("{CREDENTIAL_SERVICE}/{CREDENTIAL_ACCOUNT}"),
         format!("{CREDENTIAL_ACCOUNT}.{CREDENTIAL_SERVICE}"),
     ] {
-        let target: Vec<u16> = std::ffi::OsStr::new(&target)
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: target is NUL-terminated and raw points to writable storage.
-        if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) } == 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
-                continue;
-            }
-            return Err(error).context(crate::i18n::tr("muse-keychain-unavailable"));
+        if let Some(blob) = super::support::generic_credential(&target)
+            .context(crate::i18n::english("muse-keychain-unavailable"))?
+            && !blob.is_empty()
+        {
+            return token_from_store_payload(&blob).map(Some);
         }
-        let credential = Credential(raw);
-        // SAFETY: the structure and blob returned by CredReadW live until CredFree.
-        let credential = unsafe { &*credential.0 };
-        if credential.CredentialBlob.is_null() || credential.CredentialBlobSize == 0 {
-            continue;
-        }
-        // SAFETY: the blob is non-null and CredReadW returned this byte length.
-        let blob = unsafe {
-            std::slice::from_raw_parts(
-                credential.CredentialBlob,
-                credential.CredentialBlobSize as usize,
-            )
-        };
-        return token_from_store_payload(blob).map(Some);
     }
     Ok(None)
 }
@@ -443,7 +418,7 @@ fn read_store_token() -> Result<Option<Zeroizing<String>>> {
         }
         Ok(None)
     })
-    .context(crate::i18n::tr("muse-keychain-unavailable"))
+    .context(crate::i18n::english("muse-keychain-unavailable"))
 }
 
 // ----- subscription ------------------------------------------------------------
@@ -452,48 +427,35 @@ fn read_store_token() -> Result<Option<Zeroizing<String>>> {
 /// and every other account field.
 #[derive(Deserialize)]
 struct KeyResponse {
-    #[serde(default)]
     require_payment: Option<bool>,
-    #[serde(default)]
     is_subs_active: Option<bool>,
-    #[serde(default)]
     subs_tier_name: Option<String>,
-    #[serde(default)]
     user_email: Option<String>,
-    #[serde(default)]
     subs_usage: Option<SubsUsage>,
 }
 
 #[derive(Deserialize)]
 struct SubsUsage {
-    #[serde(default)]
     window: Option<UsageWindow>,
-    #[serde(default)]
     weekly: Option<UsageWindow>,
 }
 
 #[derive(Deserialize)]
 struct UsageWindow {
     used_percent: f64,
-    #[serde(default)]
     resets_at: Option<i64>,
-    #[serde(default)]
     window_duration_mins: Option<f64>,
 }
 
 impl UsageWindow {
-    fn limit_window(&self, minutes: u32, now: DateTime<Utc>) -> Result<LimitWindow> {
-        anyhow::ensure!(
-            self.used_percent.is_finite(),
-            "Muse Code reported an invalid usage percentage"
-        );
+    fn limit_window(&self, minutes: u32, now: DateTime<Utc>) -> LimitWindow {
         let resets_at = self
             .resets_at
             .filter(|seconds| (1..=MAX_RESET_SECONDS).contains(seconds))
             .and_then(|seconds| DateTime::<Utc>::from_timestamp(seconds, 0));
         // An observation whose window already reset says nothing about the next one.
         let expired = resets_at.is_some_and(|reset| reset <= now);
-        Ok(LimitWindow {
+        LimitWindow {
             used_percent: Some(if expired {
                 0
             } else {
@@ -501,17 +463,17 @@ impl UsageWindow {
             }),
             resets_at: resets_at.filter(|_| !expired),
             duration_minutes: Some(minutes),
-        })
+        }
     }
 }
 
 impl KeyResponse {
     fn into_limits(self, now: DateTime<Utc>) -> Result<RateLimits> {
         if self.require_payment == Some(true) {
-            bail!("{}", crate::i18n::tr("muse-payment-required"));
+            bail!("{}", crate::i18n::english("muse-payment-required"));
         }
         if self.is_subs_active != Some(true) {
-            bail!("{}", crate::i18n::tr("muse-no-subscription"));
+            bail!("{}", crate::i18n::english("muse-no-subscription"));
         }
         let mut limits = RateLimits {
             sampled_at: now,
@@ -531,14 +493,14 @@ impl KeyResponse {
         if let Some(window) = usage.window {
             let minutes = window
                 .window_duration_mins
-                .filter(|minutes| minutes.is_finite() && *minutes >= 1.0)
+                .filter(|minutes| *minutes >= 1.0)
                 .map_or(5 * 60, |minutes| {
                     minutes.round().min(f64::from(u32::MAX)) as u32
                 });
-            limits.primary = window.limit_window(minutes, now)?;
+            limits.primary = window.limit_window(minutes, now);
         }
         if let Some(weekly) = usage.weekly {
-            limits.secondary = weekly.limit_window(WEEKLY_MINUTES, now)?;
+            limits.secondary = weekly.limit_window(WEEKLY_MINUTES, now);
         }
         Ok(limits)
     }
@@ -580,14 +542,6 @@ fn sessions_root() -> Option<PathBuf> {
     })
 }
 
-fn retention_cutoff(now: DateTime<Utc>) -> SystemTime {
-    SystemTime::from(now)
-        .checked_sub(Duration::from_secs(
-            u64::from(crate::platform::local_time::RETENTION_DAYS) * 24 * 60 * 60,
-        ))
-        .unwrap_or(SystemTime::UNIX_EPOCH)
-}
-
 /// Every `session.jsonl` under `root` modified since `cutoff`. Dot folders
 /// hold the CLI's indexes and snapshots, never a session log.
 fn session_files(root: &Path, cutoff: SystemTime) -> Result<Vec<PathBuf>> {
@@ -626,7 +580,6 @@ fn session_files(root: &Path, cutoff: SystemTime) -> Result<Vec<PathBuf>> {
             }
         }
     }
-    found.sort();
     Ok(found)
 }
 
@@ -670,42 +623,24 @@ fn release_session_records(sessions: &mut HashMap<PathBuf, SessionLog>) {
     }
 }
 
-/// Re-reads only logs whose size or modification time changed, and forgets
-/// logs that disappeared.
-fn refresh_sessions(sessions: &mut HashMap<PathBuf, SessionLog>, files: &[PathBuf]) {
-    let known = files.iter().collect::<HashSet<_>>();
-    sessions.retain(|path, _| known.contains(path));
-    for path in files {
-        let Ok(metadata) = fs::metadata(path) else {
-            sessions.remove(path);
-            continue;
-        };
-        let modified = metadata.modified().ok();
-        if sessions
-            .get(path)
-            .is_some_and(|log| log.len == metadata.len() && log.modified == modified)
-        {
-            continue;
-        }
-        match read_session(path) {
-            Ok(records) => {
-                sessions.insert(
-                    path.clone(),
-                    SessionLog {
-                        len: metadata.len(),
-                        modified,
-                        records,
-                    },
-                );
-            }
-            Err(error) => {
-                crate::platform::logger::info(format!(
-                    "Muse Code session log {} was skipped: {error:#}",
-                    path.display()
-                ));
-            }
-        }
-    }
+fn refresh_sessions(files: &[PathBuf]) -> Result<HashMap<PathBuf, SessionLog>> {
+    files
+        .iter()
+        .map(|path| {
+            let metadata =
+                fs::metadata(path).with_context(|| format!("inspect {}", path.display()))?;
+            let records = read_session(path)?;
+            Ok((
+                path.clone(),
+                SessionLog {
+                    len: metadata.len(),
+                    modified: metadata.modified().ok(),
+
+                    records,
+                },
+            ))
+        })
+        .collect()
 }
 
 fn read_session(path: &Path) -> Result<Vec<UsageRecord>> {
@@ -730,10 +665,6 @@ fn read_session(path: &Path) -> Result<Vec<UsageRecord>> {
     Ok(records)
 }
 
-fn unsigned(value: Option<&Value>) -> Option<u64> {
-    value?.as_u64()
-}
-
 /// One inference turn. Other kinds reuse `usage` for CPU telemetry or child
 /// rollups whose turns are recorded on their own, so they never count.
 fn usage_record(value: &Value) -> Option<UsageRecord> {
@@ -745,15 +676,15 @@ fn usage_record(value: &Value) -> Option<UsageRecord> {
     if !COUNTED_KINDS.contains(&kind) {
         return None;
     }
-    let usage = event.get("usage").filter(|usage| usage.is_object())?;
-    let input = unsigned(usage.get("input_tokens"))?;
-    let output = unsigned(usage.get("output_tokens"))?;
+    let usage = event.get("usage")?;
+    let input = usage.get("input_tokens")?.as_u64()?;
+    let output = usage.get("output_tokens")?.as_u64()?;
     if input == 0 && output == 0 {
         return None;
     }
     let cached = ["cache_read_tokens", "cached_input_tokens", "cached_tokens"]
         .into_iter()
-        .find_map(|key| unsigned(usage.get(key)))
+        .find_map(|key| usage.get(key).and_then(Value::as_u64))
         .unwrap_or(0)
         .min(input);
     // Microseconds since the Unix epoch.
@@ -920,6 +851,13 @@ mod tests {
         .unwrap();
         assert!(record.is_login());
         assert!(record.access_token.is_none());
+        assert!(
+            !parse_auth_file(
+                br#"{"providers":{"meta":{"mechanism":"oauth","access_token":"LLM|key"}}}"#
+            )
+            .unwrap()
+            .is_login()
+        );
 
         assert!(parse_auth_file(br#"{"providers":{}}"#).is_err());
         assert!(require_device_token(Zeroizing::new("LLM|key".into())).is_err());
@@ -997,8 +935,10 @@ mod tests {
 
         let files = session_files(root.path(), SystemTime::UNIX_EPOCH).unwrap();
         assert_eq!(files.len(), 2);
-        let mut sessions = HashMap::new();
-        refresh_sessions(&mut sessions, &files);
+        let sessions = refresh_sessions(&files).unwrap();
+        let mut incomplete = files.clone();
+        incomplete.push(root.path().join("missing.jsonl"));
+        assert!(refresh_sessions(&incomplete).is_err());
         let rollup = rollup(&sessions, now());
         let mut total = crate::usage::TokenUsage::default();
         for day in &rollup.daily {

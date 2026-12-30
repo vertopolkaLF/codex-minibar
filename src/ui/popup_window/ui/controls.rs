@@ -37,63 +37,33 @@ impl PopupRoot {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let palette = self.palette.clone();
-        let labels = members
-            .iter()
-            .map(|member| {
-                SharedString::from(match member {
-                    Some(member) => member.display_name(),
-                    None => crate::i18n::tr("group-overview").to_owned(),
-                })
-            })
-            .collect::<Vec<_>>();
-        let tips = labels.iter().cloned().map(Some).collect();
         let segments = members
             .iter()
-            .zip(labels)
-            .map(|(member, label)| {
-                let badge = member.and_then(|member| member.badge());
-                Segment {
-                    label_width: crate::ui::gui::measure_text(
-                        window.text_system(),
-                        palette.font_family.clone(),
-                        12.0,
-                        FontWeight::SEMIBOLD,
-                        &label,
-                    ),
-                    label,
-                    badge_width: badge
-                        .as_ref()
-                        .map_or(0.0, |badge| badge.text.chars().count() as f32 * 7.0 + 12.0),
-                    badge: badge.map(|badge| {
-                        crate::ui::gui::mark::badge_plate(&badge, 14.0, palette.plate())
-                            .into_any_element()
-                    }),
-                    disabled: false,
-                }
+            .map(|member| {
+                let label = match member {
+                    Some(member) => member.display_name(),
+                    None => crate::i18n::tr("group-overview").to_owned(),
+                };
+                (SharedString::from(label), member.and_then(|id| id.badge()))
             })
+            .collect::<Vec<_>>();
+        let tips = segments
+            .iter()
+            .map(|(label, _)| Some(label.clone()))
             .collect();
-        let style = SegmentStyle {
-            track: palette.control_fill,
-            thumb: palette.accent,
-            text: palette.text_primary,
-            text_on_thumb: palette.text_on_accent,
-            hover: palette.subtle_fill,
-            divider: palette.divider,
-            height: SEGMENT_HEIGHT,
-        };
-        self.segmented_control_styled(
+        self.segmented_control_accent(
             key,
             segments,
             tips,
             selected,
             true,
-            style,
+            SEGMENT_HEIGHT,
             move |this, index, cx| {
                 if let Some(&member) = members.get(index) {
                     on_select(this, member, cx);
                 }
             },
+            window,
             cx,
         )
     }
@@ -111,7 +81,17 @@ impl PopupRoot {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let segments = labels.into_iter().map(|label| (label, None)).collect();
-        self.segmented_control_badged(key, segments, selected, stretch, on_select, window, cx)
+        self.segmented_control_accent(
+            key,
+            segments,
+            Vec::new(),
+            Some(selected),
+            stretch,
+            SEGMENT_HEIGHT,
+            on_select,
+            window,
+            cx,
+        )
     }
 
     /// [`Self::segmented_control`] at the quiet control's 28 DIP height, for
@@ -129,34 +109,10 @@ impl PopupRoot {
         self.segmented_control_accent(
             key,
             segments,
-            selected,
+            Vec::new(),
+            Some(selected),
             false,
             COMPACT_SEGMENT_HEIGHT,
-            on_select,
-            window,
-            cx,
-        )
-    }
-
-    /// [`Self::segmented_control`] whose segments may lead with an instance
-    /// badge.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn segmented_control_badged(
-        &mut self,
-        key: u64,
-        segments: Vec<(SharedString, Option<crate::providers::instances::Badge>)>,
-        selected: usize,
-        stretch: bool,
-        on_select: impl Fn(&mut Self, usize, &mut Context<Self>) + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.segmented_control_accent(
-            key,
-            segments,
-            selected,
-            stretch,
-            SEGMENT_HEIGHT,
             on_select,
             window,
             cx,
@@ -168,11 +124,12 @@ impl PopupRoot {
         &mut self,
         key: u64,
         segments: Vec<(SharedString, Option<crate::providers::instances::Badge>)>,
-        selected: usize,
+        tips: Vec<Option<SharedString>>,
+        selected: Option<usize>,
         stretch: bool,
         height: f32,
         on_select: impl Fn(&mut Self, usize, &mut Context<Self>) + 'static,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = self.palette.clone();
@@ -206,16 +163,7 @@ impl PopupRoot {
             divider: palette.divider,
             height,
         };
-        self.segmented_control_styled(
-            key,
-            segments,
-            Vec::new(),
-            Some(selected),
-            stretch,
-            style,
-            on_select,
-            cx,
-        )
+        self.segmented_control_styled(key, segments, tips, selected, stretch, style, on_select, cx)
     }
 
     /// Compact neutral variant for secondary choices (display mode rather
@@ -361,7 +309,7 @@ impl PopupRoot {
             .iter()
             .map(|segment| segment.disabled)
             .collect::<Vec<_>>();
-        let hover_ids = (0..64)
+        let hover_ids = (0..segments.len())
             .map(|index| fx::key(("segment-hover", key, index)))
             .collect::<Vec<_>>();
         let hovered = hover_ids
@@ -372,7 +320,7 @@ impl PopupRoot {
         let mut tweens = std::mem::take(&mut self.fx);
         let mut wire = |index: usize, cell: gpui::Stateful<gpui::Div>| {
             let tip = tips.get(index).cloned().flatten();
-            let cell = cell.on_hover(self.hover_listener(hover_ids[index.min(63)], tip, cx));
+            let cell = cell.on_hover(self.hover_listener(hover_ids[index], tip, cx));
             if disabled.get(index).copied().unwrap_or(false) || selected == Some(index) {
                 return cell;
             }

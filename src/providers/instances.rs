@@ -674,6 +674,7 @@ impl ProviderInstance {
             changed = true;
         }
         if self.driver == ProviderKind::OpenRouter {
+            changed |= self.openrouter.is_none();
             let account = self.openrouter.get_or_insert_with(|| {
                 OpenRouterAccount::with_id(self.id.clone(), crate::i18n::tr("openrouter"))
             });
@@ -686,6 +687,7 @@ impl ProviderInstance {
             changed = true;
         }
         if self.driver == ProviderKind::OpenCodeGo {
+            changed |= self.opencode.is_none();
             let keys = self.opencode.get_or_insert_with(OpenCodeKeys::legacy);
             changed |= keys.normalize();
         } else if self.opencode.take().is_some() {
@@ -772,25 +774,16 @@ impl PathField {
 }
 
 fn new_instance_id(driver: ProviderKind) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    format!("{}-{timestamp:x}-{sequence:x}", driver.id())
+    crate::settings::new_id(driver.id())
 }
 
 /// Up to three visible characters; whitespace is never part of a badge.
 pub fn sanitize_badge(raw: &str) -> String {
     raw.chars()
         .filter(|ch| !ch.is_whitespace() && !ch.is_control())
+        .flat_map(char::to_uppercase)
         .take(3)
-        .collect::<String>()
-        .to_uppercase()
+        .collect()
 }
 
 /// `Work` → `WO`, `Big Corp` → `BC`; an explicit badge always wins.
@@ -815,7 +808,7 @@ pub fn badge_text(explicit: &str, name: &str) -> String {
             .take(2)
             .collect()
     };
-    text.to_uppercase()
+    text.chars().flat_map(char::to_uppercase).take(2).collect()
 }
 
 /// App-managed configuration folder for an instance without an explicit path.
@@ -823,7 +816,7 @@ pub fn managed_folder(id: &str) -> anyhow::Result<PathBuf> {
     Ok(crate::platform::paths::managed_instances()?.join(sanitize_id(id)))
 }
 
-fn sanitize_id(id: &str) -> String {
+pub(super) fn sanitize_id(id: &str) -> String {
     id.chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
@@ -842,17 +835,33 @@ pub fn folder_identity(path: Option<&Path>, driver: ProviderKind) -> Option<Stri
         Some(path) => path.to_path_buf(),
         None => default_folder(driver)?,
     };
-    let resolved = std::fs::canonicalize(&path).unwrap_or(path);
-    Some(
-        resolved
-            .to_string_lossy()
-            .trim_end_matches(['\\', '/'])
-            .to_lowercase(),
-    )
+    let resolved = crate::providers::support::path_identity(&path);
+    #[cfg(windows)]
+    {
+        Some(
+            resolved
+                .to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_owned(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        use base64::Engine;
+        Some(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(resolved.as_os_str().as_encoded_bytes()),
+        )
+    }
 }
 
 /// The CLI's own default config folder.
 pub fn default_folder(driver: ProviderKind) -> Option<PathBuf> {
+    if driver == ProviderKind::Codex
+        && let Some(home) = std::env::var_os("CODEX_HOME").filter(|home| !home.is_empty())
+    {
+        return Some(home.into());
+    }
     let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
     match driver {
         ProviderKind::Claude => Some(home.join(".claude")),
@@ -1037,6 +1046,33 @@ mod tests {
         assert_eq!(badge_text("", "x"), "X");
         assert_eq!(badge_text(" w 1 ", "Work"), "W1");
         assert_eq!(badge_text("abcd", "Work"), "ABC");
+        assert_eq!(sanitize_badge("aßß"), "ASS");
+        assert_eq!(badge_text("", "ßß"), "SS");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn case_distinct_login_folders_are_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("Work");
+        let b = dir.path().join("work");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        assert_ne!(
+            folder_identity(Some(&a), ProviderKind::Codex),
+            folder_identity(Some(&b), ProviderKind::Codex)
+        );
+    }
+
+    #[test]
+    fn restoring_missing_provider_sections_marks_settings_changed() {
+        for driver in [ProviderKind::OpenRouter, ProviderKind::OpenCodeGo] {
+            let mut instance = ProviderInstance::primary(driver);
+            instance.openrouter = None;
+            instance.opencode = None;
+            assert!(instance.normalize());
+            assert!(!instance.normalize());
+        }
     }
 
     #[test]
@@ -1069,11 +1105,9 @@ mod tests {
             }
             // Presentation changes leave the old reader running.
             assert!(runtime_key == instance.runtime_key());
-            for _ in 0..2 {
-                let mut incoming = worker_sample.clone();
-                assert!(instance.apply_local_names(&mut incoming));
-                assert_eq!(incoming.opencode_go_keys[0].local_name.as_deref(), name);
-            }
+            let mut incoming = worker_sample.clone();
+            assert!(instance.apply_local_names(&mut incoming));
+            assert_eq!(incoming.opencode_go_keys[0].local_name.as_deref(), name);
         }
     }
 

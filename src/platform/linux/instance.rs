@@ -341,9 +341,6 @@ pub(super) fn is_token(token: &str) -> bool {
 
 /// `Some(token)` for the requested verb, `None` for anything else.
 fn parse_request(request: &[u8], verb: &str) -> Option<Option<String>> {
-    if request.len() > MAX_REQUEST as usize {
-        return None;
-    }
     let line = std::str::from_utf8(request).ok()?.strip_suffix('\n')?;
     if let Some(encoded) = line.strip_prefix(&format!("{verb}-token ")) {
         let token = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
@@ -375,11 +372,19 @@ pub fn take_activation_token() -> Option<String> {
 /// The shell command that toggles the popup, for a desktop keyboard
 /// shortcut. AppImages are addressed by their file, not the mount point.
 pub fn toggle_command() -> String {
-    let program = super::autostart::executable()
-        .ok()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| "codex-minibar".into());
-    toggle_command_for(&program, super::autostart::requires_extraction())
+    try_toggle_command().unwrap_or_else(|_| {
+        toggle_command_for("codex-minibar", super::autostart::requires_extraction())
+    })
+}
+
+pub(super) fn try_toggle_command() -> Result<String> {
+    let program = super::autostart::executable()?;
+    Ok(toggle_command_for(
+        program
+            .to_str()
+            .context("shortcut launcher path is not UTF-8")?,
+        super::autostart::requires_extraction(),
+    ))
 }
 
 pub(super) fn toggle_command_for(program: &str, extract: bool) -> String {

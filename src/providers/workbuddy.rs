@@ -17,7 +17,7 @@ use std::{
     fs::File,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    time::{Duration as StdDuration, SystemTime},
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result};
@@ -68,7 +68,6 @@ impl LimitProvider for WorkBuddyClient {
 impl UsageProvider for WorkBuddyClient {
     fn load_cached_usage_statistics(&mut self, history_days: u16) -> Result<UsageStatistics> {
         store::with_store(|store| store.load_usage_daily(self.provider, history_days))
-            .or_else(|_| Ok(UsageStatistics::default()))
     }
 
     fn refresh_usage_statistics(&mut self, history_days: u16) -> Result<UsageStatistics> {
@@ -96,11 +95,7 @@ impl UsageProvider for WorkBuddyClient {
 pub(crate) static DRIVER: Driver = Driver {
     start: start_worker,
     detect,
-    sources: Sources {
-        app: false,
-        crew: false,
-        cli: false,
-    },
+    sources: Sources::NONE,
     copy: settings_copy,
     forget_secrets: None,
     consume_reset: None,
@@ -170,11 +165,7 @@ fn transcripts_root() -> Option<PathBuf> {
 fn scan_root(root: &Path, now: DateTime<Local>) -> Result<Rollup> {
     let mut rollup = RollupBuilder::new(now);
     let oldest = now.date_naive() - chrono::Duration::days(i64::from(RETENTION_DAYS) - 1);
-    let cutoff = SystemTime::from(now)
-        .checked_sub(StdDuration::from_secs(
-            u64::from(RETENTION_DAYS) * 24 * 60 * 60,
-        ))
-        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let cutoff = super::support::retention_cutoff(now.with_timezone(&Utc));
 
     for path in transcripts(root)? {
         if !modified_after(&path, cutoff)? {

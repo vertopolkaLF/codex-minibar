@@ -116,7 +116,7 @@ pub struct MetricSnapshot {
     pub window: WindowSnapshot,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct WindowSnapshot {
     pub used_percent: Option<u8>,
     pub remaining_percent: Option<u8>,
@@ -128,20 +128,6 @@ pub struct WindowSnapshot {
     pub remaining_total: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capacity: Option<usize>,
-}
-
-impl WindowSnapshot {
-    fn empty() -> Self {
-        Self {
-            used_percent: None,
-            remaining_percent: None,
-            resets_at: None,
-            duration_minutes: None,
-            used_total: None,
-            remaining_total: None,
-            capacity: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -449,9 +435,6 @@ fn canonical_widget_window(
 }
 
 fn is_luna_reserve_metric(provider: ProviderKind, limits: &RateLimits, metric_id: &str) -> bool {
-    if provider != ProviderKind::Codex {
-        return false;
-    }
     let reserve_ids = [
         registry::additional_limit_brick_id(provider, crate::quota::limits::GPT_RESERVE_LIMIT_ID),
         registry::dynamic_metric_id(provider, crate::quota::limits::GPT_RESERVE_LIMIT_ID),
@@ -533,24 +516,21 @@ pub fn group_snapshot(
                     source_id,
                     id: metric_id,
                     label: fallback_label,
-                    window: WindowSnapshot::empty(),
+                    window: WindowSnapshot::default(),
                 },
             }
         })
         .collect();
 
     let find_source = |source: registry::MetricSource| {
-        descriptor
-            .metrics
-            .iter()
-            .find(|metric| metric.source == source)
+        registry::metric_for_source(driver, source)
             .and_then(|descriptor_metric| {
                 metrics
                     .iter()
                     .find(|snapshot| snapshot.id == descriptor_metric.id)
                     .map(|snapshot| snapshot.window.clone())
             })
-            .unwrap_or_else(WindowSnapshot::empty)
+            .unwrap_or_default()
     };
 
     let mut additional_ids: Vec<(String, String)> = Vec::new();
@@ -764,24 +744,8 @@ mod tests {
     #[test]
     fn luna_reserve_uses_weekly_reset_but_keeps_reserve_usage() {
         let weekly_reset = Utc.timestamp_opt(1_700_475_600, 0).unwrap();
-        let reserve_reset = Utc.timestamp_opt(1_700_003_600, 0).unwrap();
-        let limits = RateLimits {
-            secondary: LimitWindow {
-                used_percent: Some(100),
-                resets_at: Some(weekly_reset),
-                duration_minutes: Some(10_080),
-            },
-            additional_limits: vec![crate::quota::limits::AdditionalLimit {
-                id: crate::quota::limits::GPT_RESERVE_LIMIT_ID.into(),
-                title: crate::quota::limits::LUNA_RESERVE_TITLE.into(),
-                window: LimitWindow {
-                    used_percent: Some(12),
-                    resets_at: Some(reserve_reset),
-                    duration_minutes: Some(300),
-                },
-            }],
-            ..RateLimits::default()
-        };
+        let mut limits = exhausted_weekly(weekly_reset);
+        limits.primary = LimitWindow::default();
 
         let metric = resolve_metric(CODEX, &limits, "codex.lunaReserve").unwrap();
         assert_eq!(metric.window.used_percent, Some(12));
@@ -789,10 +753,8 @@ mod tests {
         assert_eq!(metric.window.duration_minutes, Some(10_080));
     }
 
-    #[test]
-    fn exhausted_weekly_fallback_is_identical_for_session_and_weekly_metrics() {
-        let weekly_reset = Utc.timestamp_opt(1_700_475_600, 0).unwrap();
-        let limits = RateLimits {
+    fn exhausted_weekly(weekly_reset: DateTime<Utc>) -> RateLimits {
+        RateLimits {
             primary: LimitWindow {
                 used_percent: Some(7),
                 duration_minutes: Some(300),
@@ -813,7 +775,13 @@ mod tests {
                 },
             }],
             ..RateLimits::default()
-        };
+        }
+    }
+
+    #[test]
+    fn exhausted_weekly_fallback_is_identical_for_session_and_weekly_metrics() {
+        let weekly_reset = Utc.timestamp_opt(1_700_475_600, 0).unwrap();
+        let limits = exhausted_weekly(weekly_reset);
 
         let session = resolve_metric(CODEX, &limits, "codex.session").unwrap();
         let weekly = resolve_metric(CODEX, &limits, "codex.weekly").unwrap();
@@ -824,31 +792,7 @@ mod tests {
     #[test]
     fn snapshot_exposes_the_same_luna_policy_to_external_widgets() {
         let weekly_reset = Utc.timestamp_opt(1_700_475_600, 0).unwrap();
-        let limits = ProviderLimits::from_entries([(
-            CODEX,
-            RateLimits {
-                primary: LimitWindow {
-                    used_percent: Some(7),
-                    duration_minutes: Some(300),
-                    ..Default::default()
-                },
-                secondary: LimitWindow {
-                    used_percent: Some(100),
-                    resets_at: Some(weekly_reset),
-                    duration_minutes: Some(10_080),
-                },
-                additional_limits: vec![crate::quota::limits::AdditionalLimit {
-                    id: crate::quota::limits::GPT_RESERVE_LIMIT_ID.into(),
-                    title: crate::quota::limits::LUNA_RESERVE_TITLE.into(),
-                    window: LimitWindow {
-                        used_percent: Some(12),
-                        resets_at: Some(Utc.timestamp_opt(1_700_003_600, 0).unwrap()),
-                        duration_minutes: Some(300),
-                    },
-                }],
-                ..RateLimits::default()
-            },
-        )]);
+        let limits = ProviderLimits::from_entries([(CODEX, exhausted_weekly(weekly_reset))]);
 
         let snapshot = snapshot(CODEX, &limits);
         let reserve = snapshot
@@ -969,62 +913,29 @@ mod tests {
 
     #[test]
     fn group_snapshot_excludes_five_hour_when_weekly_is_zero() {
-        use crate::{
-            providers::registry::ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID, quota::limits::AdditionalLimit,
-        };
+        use crate::quota::groups::gemini_test_limits;
+        use chrono::Duration;
 
         let maria = ProviderId::new(ProviderKind::Antigravity, "antigravity-sd-maria");
         let emilio = ProviderId::new(ProviderKind::Antigravity, "antigravity-sd-emilio");
         let stacy = ProviderId::new(ProviderKind::Antigravity, "antigravity-sd-stacy");
         let now = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-        let maria_weekly_reset = now + chrono::Duration::days(3) + chrono::Duration::hours(6);
-
-        let mut limits = ProviderLimits::default();
-        limits.get_mut(maria).primary = LimitWindow {
-            used_percent: Some(0),
-            resets_at: Some(now + chrono::Duration::hours(5)),
-            duration_minutes: Some(300),
-        };
-        limits.get_mut(maria).additional_limits = vec![AdditionalLimit {
-            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-            title: "Gemini weekly".into(),
-            window: LimitWindow {
-                used_percent: Some(100),
-                resets_at: Some(maria_weekly_reset),
-                duration_minutes: Some(10_080),
-            },
-        }];
-
-        limits.get_mut(emilio).primary = LimitWindow {
-            used_percent: Some(0),
-            resets_at: Some(now + chrono::Duration::hours(4)),
-            duration_minutes: Some(300),
-        };
-        limits.get_mut(emilio).additional_limits = vec![AdditionalLimit {
-            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-            title: "Gemini weekly".into(),
-            window: LimitWindow {
-                used_percent: Some(25),
-                resets_at: Some(now + chrono::Duration::days(6)),
-                duration_minutes: Some(10_080),
-            },
-        }];
-
-        let stacy_5h_reset = now + chrono::Duration::minutes(24);
-        limits.get_mut(stacy).primary = LimitWindow {
-            used_percent: Some(68),
-            resets_at: Some(stacy_5h_reset),
-            duration_minutes: Some(300),
-        };
-        limits.get_mut(stacy).additional_limits = vec![AdditionalLimit {
-            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
-            title: "Gemini weekly".into(),
-            window: LimitWindow {
-                used_percent: Some(97),
-                resets_at: Some(now + chrono::Duration::days(3)),
-                duration_minutes: Some(10_080),
-            },
-        }];
+        let maria_weekly_reset = now + Duration::days(3) + Duration::hours(6);
+        let stacy_5h_reset = now + Duration::minutes(24);
+        let limits = ProviderLimits::from_entries([
+            (
+                maria,
+                gemini_test_limits(0, now + Duration::hours(5), 100, maria_weekly_reset),
+            ),
+            (
+                emilio,
+                gemini_test_limits(0, now + Duration::hours(4), 25, now + Duration::days(6)),
+            ),
+            (
+                stacy,
+                gemini_test_limits(68, stacy_5h_reset, 97, now + Duration::days(3)),
+            ),
+        ]);
 
         let snapshot = group_snapshot(
             ProviderKind::Antigravity,

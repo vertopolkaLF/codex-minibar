@@ -62,11 +62,10 @@ const PAD_RIGHT = 18;
 
 /// Footer tab strip; `active` indexes the leading tabs and may be fractional
 /// while the indicator glides.
-export const Footer: React.FC<{ p: Palette; tabs?: Tab[]; active: number; spin?: number; editing?: boolean }> = ({
+export const Footer: React.FC<{ p: Palette; tabs?: Tab[]; active: number; editing?: boolean }> = ({
   p,
   tabs = DEFAULT_TABS,
   active,
-  spin = 0,
   editing,
 }) => {
   const leading = tabs.filter((tab) => !ACTIONS.has(tab.key));
@@ -86,7 +85,6 @@ export const Footer: React.FC<{ p: Palette; tabs?: Tab[]; active: number; spin?:
           name={editing && tab.key === "edit" ? "fluent-checkmark-20-filled" : tab.icon!}
           size={18}
           color={selected ? p.textPrimary : p.chromeIcon}
-          style={tab.key === "refresh" ? { transform: `rotate(${spin}deg)` } : undefined}
         />
       )}
     </div>
@@ -123,10 +121,10 @@ export const Footer: React.FC<{ p: Palette; tabs?: Tab[]; active: number; spin?:
   );
 };
 
-const Heading: React.FC<{ section: Section; p: Palette }> = ({ section, p }) => (
-  <div style={{ display: "flex", alignItems: "center", height: 28, marginTop: 8, padding: "0 4px" }}>
+export const Heading: React.FC<{ section: Section; p: Palette; marginTop?: number; gap?: number }> = ({ section, p, marginTop = 8, gap }) => (
+  <div style={{ display: "flex", alignItems: "center", height: 28, marginTop, padding: "0 4px" }}>
     <ProviderMark provider={section.provider} size={16} p={p} badge={section.badge} />
-    <div style={{ width: section.badge ? 14 : 8 }} />
+    <div style={{ width: gap ?? (section.badge ? 14 : 8) }} />
     <T size={14} color={p.textPrimary} weight={600}>
       {section.name}
     </T>
@@ -144,8 +142,7 @@ const Heading: React.FC<{ section: Section; p: Palette }> = ({ section, p }) => 
   </div>
 );
 
-export const Donut: React.FC<{ p: Palette; size?: number; progress?: number; total: string }> = ({
-  p,
+export const Donut: React.FC<{ size?: number; progress?: number; total: string }> = ({
   size = 104,
   progress = 1,
   total,
@@ -213,7 +210,7 @@ export const UsageWidget: React.FC<{ p: Palette; s: Strings; progress?: number; 
         <Segmented items={[s.today, s.yesterday, "30d"]} selected={Math.round(period)} glide={period} p={p} />
       </div>
       <div style={{ ...cardStyle(p), padding: 14, display: "flex", alignItems: "center", gap: 16 }}>
-        <Donut p={p} progress={progress} total={`$${sum.toFixed(2)}`} />
+        <Donut progress={progress} total={`$${sum.toFixed(2)}`} />
         <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
           {SPEND.map((item) => (
             <div key={item.name} style={{ display: "flex", alignItems: "center", gap: 8, height: 26 }}>
@@ -238,27 +235,24 @@ export const HomePage: React.FC<{
   p: Palette;
   s: Strings;
   sections: Section[];
-  fills?: Record<string, number>;
   usageProgress?: number;
   period?: number;
   /// Number of sections to draw (others are cut off by the frame anyway).
   limit?: number;
-  scroll?: number;
-}> = ({ p, s, sections, fills, usageProgress, period, limit = 4, scroll = 0 }) => (
+}> = ({ p, s, sections, usageProgress, period, limit = 4 }) => (
   <div
     style={{
       padding: `4px ${PAGE_PADDING}px 16px`,
       display: "flex",
       flexDirection: "column",
       gap: p.cardGap,
-      transform: `translateY(${-scroll}px)`,
     }}
   >
     <UsageWidget p={p} s={s} progress={usageProgress} period={period} />
     {sections.slice(0, limit).map((section, i) => (
       <React.Fragment key={i}>
         <Heading section={section} p={p} />
-        <QuotaGroup quotas={section.quotas} layout={section.layout} p={p} s={s} fills={fills} />
+        <QuotaGroup quotas={section.quotas} layout={section.layout} p={p} s={s} />
         {section.resets && <ResetRow count={section.resets.count} expires={section.resets.expires} p={p} s={s} />}
       </React.Fragment>
     ))}

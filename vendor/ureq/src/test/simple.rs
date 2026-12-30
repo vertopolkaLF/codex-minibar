@@ -150,9 +150,6 @@ fn request_debug() {
 
 #[test]
 fn non_ascii_header() {
-    test::set_handler("/non_ascii_header", |_unit| {
-        test::make_response(200, "OK", vec!["Wörse: Hädör"], vec![])
-    });
     let result = get("test://host/non_ascii_header")
         .set("Bäd", "Headör")
         .call();

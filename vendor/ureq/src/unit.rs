@@ -53,7 +53,7 @@ impl Unit {
                 let is_transfer_encoding_set = !enc.is_empty();
                 let last_encoding = enc.split(',').last();
                 let is_chunked = last_encoding
-                    .map(|last_enc| last_enc.trim() == "chunked")
+                    .map(|last_enc| last_enc.trim().eq_ignore_ascii_case("chunked"))
                     .unwrap_or(false);
                 (is_transfer_encoding_set, is_chunked)
             })
@@ -159,17 +159,12 @@ pub(crate) fn connect(
 ) -> Result<Response, Error> {
     let mut history = vec![];
     let mut resp = loop {
-        let resp = connect_inner(&unit, use_pooled, body, &history)?;
+        let resp =
+            connect_inner(&unit, use_pooled, body).map_err(|err| err.url(unit.url.clone()))?;
 
         // handle redirects
         if !(300..399).contains(&resp.status()) || unit.agent.config.redirects == 0 {
             break resp;
-        }
-        if history.len() + 1 >= unit.agent.config.redirects as usize {
-            return Err(ErrorKind::TooManyRedirects.msg(format!(
-                "reached max redirects ({})",
-                unit.agent.config.redirects
-            )));
         }
         // the location header
         let location = match resp.header("location") {
@@ -179,13 +174,6 @@ pub(crate) fn connect(
 
         let url = &unit.url;
         let method = &unit.method;
-        // join location header to current url in case it is relative
-        let new_url = url.join(location).map_err(|e| {
-            ErrorKind::InvalidUrl
-                .msg(format!("Bad redirection: {}", location))
-                .src(e)
-        })?;
-
         // perform the redirect differently depending on 3xx code.
         let new_method = match resp.status() {
             // this is to follow how curl does it. POST, PUT etc change
@@ -202,6 +190,23 @@ pub(crate) fn connect(
             }
             _ => break resp,
         };
+
+        if history.len() + 1 >= unit.agent.config.redirects as usize {
+            return Err(ErrorKind::TooManyRedirects
+                .msg(format!(
+                    "reached max redirects ({})",
+                    unit.agent.config.redirects
+                ))
+                .url(unit.url));
+        }
+
+        // join location header to current url in case it is relative
+        let new_url = url.join(location).map_err(|e| {
+            ErrorKind::InvalidUrl
+                .msg(format!("Bad redirection: {}", location))
+                .src(e)
+                .url(url.clone())
+        })?;
 
         let keep_auth_header = can_propagate_authorization_on_redirect(
             &unit.agent.config.redirect_auth_headers,
@@ -239,17 +244,11 @@ pub(crate) fn connect(
 }
 
 /// Perform a connection. Does not follow redirects.
-fn connect_inner(
-    unit: &Unit,
-    use_pooled: bool,
-    body: SizedReader,
-    history: &[Url],
-) -> Result<Response, Error> {
+fn connect_inner(unit: &Unit, use_pooled: bool, body: SizedReader) -> Result<Response, Error> {
     let host = unit
         .url
         .host_str()
-        // This unwrap is ok because Request::parse_url() ensure there is always a host present.
-        .unwrap();
+        .ok_or_else(|| ErrorKind::InvalidUrl.msg("missing hostname"))?;
     let url = &unit.url;
     let method = &unit.method;
     // open socket
@@ -269,7 +268,7 @@ fn connect_inner(
             // we try open a new connection, this time there will be
             // no connection in the pool. don't use it.
             // NOTE: this recurses at most once because `use_pooled` is `false`.
-            return connect_inner(unit, false, body, history);
+            return connect_inner(unit, false, body);
         } else {
             // not a pooled connection, propagate the error.
             return Err(err.into());
@@ -294,14 +293,13 @@ fn connect_inner(
     //
     // We choose to retry only requests that used a recycled connection
     // from the ConnectionPool, since those are most likely to have
-    // reached a server-side timeout. Note that this means we may do
-    // up to N+1 total tries, where N is max_idle_connections_per_host.
+    // reached a server-side timeout. Retry once on a fresh connection.
     let resp = match result {
         Err(err) if err.connection_closed() && retryable && is_recycled => {
             debug!("retrying request {} {}: {}", method, url, err);
             let empty = Payload::Empty.into_read();
             // NOTE: this recurses at most once because `use_pooled` is `false`.
-            return connect_inner(unit, false, empty, history);
+            return connect_inner(unit, false, empty);
         }
         Err(e) => return Err(e),
         Ok(resp) => resp,
@@ -360,7 +358,12 @@ fn connect_socket(unit: &Unit, hostname: &str, use_pooled: bool) -> Result<(Stre
         // Loop until we find one that is still good or run out of connections.
         while let Some(stream) = pool.try_get_connection(&unit.url, proxy.clone()) {
             match stream.server_closed() {
-                Ok(false) => return Ok((stream, true)),
+                Ok(false) => {
+                    if let Some(socket) = stream.socket() {
+                        stream::set_request_timeouts(socket, unit)?;
+                    }
+                    return Ok((stream, true));
+                }
                 Ok(true) => {
                     debug!("dropping stream from pool; closed by server: {:?}", stream);
                 }
@@ -463,16 +466,7 @@ fn send_prelude(unit: &Unit, stream: &mut Stream) -> io::Result<()> {
         let host = unit.url.host().unwrap();
         match unit.url.port() {
             Some(port) => {
-                let scheme_default: u16 = match unit.url.scheme() {
-                    "http" => 80,
-                    "https" => 443,
-                    _ => 0,
-                };
-                if scheme_default != 0 && scheme_default == port {
-                    prelude.write_header("Host", host)?;
-                } else {
-                    prelude.write_header("Host", format_args!("{}:{}", host, port))?;
-                }
+                prelude.write_header("Host", format_args!("{}:{}", host, port))?;
             }
             None => {
                 prelude.write_header("Host", host)?;
@@ -638,10 +632,6 @@ fn is_cookie_rfc_compliant(cookie: &Cookie) -> bool {
     //                       | "/" | "[" | "]" | "?" | "="
     //                       | "{" | "}" | SP | HT
 
-    fn is_valid_name(b: &u8) -> bool {
-        header::is_tchar(b)
-    }
-
     fn is_valid_value(b: &u8) -> bool {
         b.is_ascii()
             && !b.is_ascii_control()
@@ -654,7 +644,7 @@ fn is_cookie_rfc_compliant(cookie: &Cookie) -> bool {
 
     let name = cookie.name().as_bytes();
 
-    let valid_name = name.iter().all(is_valid_name);
+    let valid_name = name.iter().all(header::is_tchar);
 
     if !valid_name {
         log::trace!("cookie name is not valid: {:?}", cookie.name());
@@ -900,10 +890,6 @@ mod stale_pooled_connection_tests {
     fn run_idle_drop_case(rst: bool, second_method: &str) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let deliveries = Arc::new(AtomicUsize::new(0));
-        let accepts_c = Arc::clone(&accepts);
-        let deliveries_c = Arc::clone(&deliveries);
         let (close_tx, close_rx) = mpsc::channel::<()>();
         let (closed_tx, closed_rx) = mpsc::channel::<()>();
         let (req2_tx, req2_rx) = mpsc::channel::<String>();
@@ -911,7 +897,6 @@ mod stale_pooled_connection_tests {
         let server = thread::spawn(move || {
             // Connection 1: serve request 1, then close (RST via unread bytes or clean FIN).
             let (mut s1, _) = listener.accept().unwrap();
-            accepts_c.fetch_add(1, Ordering::Relaxed);
             s1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             if rst {
                 // Reading only 1 byte leaves unread request bytes in the kernel recv buffer,
@@ -922,7 +907,6 @@ mod stale_pooled_connection_tests {
                 let req1 = read_full_http_request(&mut s1).unwrap();
                 assert!(!req1.is_empty());
             }
-            deliveries_c.fetch_add(1, Ordering::Relaxed);
             write_ok_response(&mut s1, "first").unwrap();
             close_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             drop(s1);
@@ -930,10 +914,8 @@ mod stale_pooled_connection_tests {
 
             // Connection 2: must receive request 2 cleanly on a fresh socket.
             let (mut s2, _) = listener.accept().unwrap();
-            accepts_c.fetch_add(1, Ordering::Relaxed);
             s2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let req2 = read_full_http_request(&mut s2).unwrap();
-            deliveries_c.fetch_add(1, Ordering::Relaxed);
             req2_tx.send(req2).unwrap();
             write_ok_response(&mut s2, "second").unwrap();
         });
@@ -977,8 +959,6 @@ mod stale_pooled_connection_tests {
         }
 
         server.join().unwrap();
-        assert_eq!(accepts.load(Ordering::Relaxed), 2);
-        assert_eq!(deliveries.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -1117,21 +1097,15 @@ mod stale_pooled_connection_tests {
     fn reuses_healthy_keepalive_connection_for_get_and_post() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let deliveries = Arc::new(AtomicUsize::new(0));
-        let accepts_c = Arc::clone(&accepts);
-        let deliveries_c = Arc::clone(&deliveries);
 
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            accepts_c.fetch_add(1, Ordering::Relaxed);
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
             for _ in 0..4 {
                 let req = read_full_http_request(&mut stream).unwrap();
                 assert!(!req.is_empty());
-                deliveries_c.fetch_add(1, Ordering::Relaxed);
                 write_ok_response(&mut stream, "ok").unwrap();
             }
         });
@@ -1156,8 +1130,6 @@ mod stale_pooled_connection_tests {
         drop(agent);
 
         server.join().unwrap();
-        assert_eq!(accepts.load(Ordering::Relaxed), 1);
-        assert_eq!(deliveries.load(Ordering::Relaxed), 4);
     }
 
     #[test]
@@ -1208,10 +1180,6 @@ mod stale_pooled_connection_tests {
     fn discards_multiple_idle_rst_sockets_from_pool() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let deliveries = Arc::new(AtomicUsize::new(0));
-        let accepts_c = Arc::clone(&accepts);
-        let deliveries_c = Arc::clone(&deliveries);
         let (close_tx, close_rx) = mpsc::channel::<()>();
         let (closed_tx, closed_rx) = mpsc::channel::<()>();
 
@@ -1221,11 +1189,9 @@ mod stale_pooled_connection_tests {
             let mut replies = Vec::new();
             for _ in 0..2 {
                 let (mut s, _) = listener.accept().unwrap();
-                accepts_c.fetch_add(1, Ordering::Relaxed);
                 s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut one = [0u8; 1];
                 s.read_exact(&mut one).unwrap();
-                deliveries_c.fetch_add(1, Ordering::Relaxed);
                 replies.push(s);
             }
             for mut s in replies {
@@ -1238,36 +1204,29 @@ mod stale_pooled_connection_tests {
 
             // Connection 3: fresh connection for POST after both pooled sockets were reset.
             let (mut s3, _) = listener.accept().unwrap();
-            accepts_c.fetch_add(1, Ordering::Relaxed);
             s3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let req = read_full_http_request(&mut s3).unwrap();
             assert!(req.starts_with("POST /multi HTTP/1.1\r\n"));
-            deliveries_c.fetch_add(1, Ordering::Relaxed);
             write_ok_response(&mut s3, "fresh").unwrap();
         });
 
         let agent = direct_agent(2, Duration::from_secs(2));
         let url = format!("http://{}/multi", addr);
-        let a1 = agent.clone();
-        let u1 = url.clone();
-        let h1 = thread::spawn(move || {
-            a1.get(&u1)
-                .set("X-Pad", &"x".repeat(256))
-                .call()
-                .unwrap()
-                .into_string()
-                .unwrap()
-        });
-        let a2 = agent.clone();
-        let u2 = url.clone();
-        let h2 = thread::spawn(move || {
-            a2.get(&u2)
-                .set("X-Pad", &"y".repeat(256))
-                .call()
-                .unwrap()
-                .into_string()
-                .unwrap()
-        });
+        let warm = |pad: &'static str| {
+            let agent = agent.clone();
+            let url = url.clone();
+            thread::spawn(move || {
+                agent
+                    .get(&url)
+                    .set("X-Pad", &pad.repeat(256))
+                    .call()
+                    .unwrap()
+                    .into_string()
+                    .unwrap()
+            })
+        };
+        let h1 = warm("x");
+        let h2 = warm("y");
         assert_eq!(h1.join().unwrap(), "warm");
         assert_eq!(h2.join().unwrap(), "warm");
         assert_eq!(agent.state.pool.len(), 2);
@@ -1285,7 +1244,5 @@ mod stale_pooled_connection_tests {
         assert_eq!(resp, "fresh");
 
         server.join().unwrap();
-        assert_eq!(accepts.load(Ordering::Relaxed), 3);
-        assert_eq!(deliveries.load(Ordering::Relaxed), 3);
     }
 }

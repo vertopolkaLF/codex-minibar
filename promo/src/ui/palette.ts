@@ -1,9 +1,7 @@
 // Popup color tokens, mirrored from src/ui/popup_window/ui/theme.rs.
 
-export type ThemeName = "fluent" | "vercel" | "dracula" | "solarized";
 
 export type Palette = {
-  theme: ThemeName;
   dark: boolean;
   cardRadius: number;
   controlRadius: number;
@@ -16,7 +14,6 @@ export type Palette = {
   accent: string;
   cardBackground: string;
   cardStroke: string;
-  subtleFill: string;
   controlFill: string;
   divider: string;
   solidBackground: string;
@@ -44,7 +41,6 @@ const rgba = (r: number, g: number, b: number, a: number) => `rgba(${r},${g},${b
 export const ORANGE = "#FB9A44";
 
 export const fluent = (dark: boolean, accent = ORANGE): Palette => ({
-  theme: "fluent",
   dark,
   cardRadius: 10,
   controlRadius: 4,
@@ -57,7 +53,6 @@ export const fluent = (dark: boolean, accent = ORANGE): Palette => ({
   accent,
   cardBackground: dark ? rgba(255, 255, 255, 0x0d) : rgba(255, 255, 255, 0xb3),
   cardStroke: dark ? rgba(0, 0, 0, 0x19) : rgba(0, 0, 0, 0x0f),
-  subtleFill: ink(dark, dark ? 0x0f : 0x09),
   controlFill: dark ? rgba(255, 255, 255, 0x0f) : rgba(255, 255, 255, 0xb3),
   divider: ink(dark, dark ? 0x15 : 0x0f),
   solidBackground: dark ? "#202020" : "#F3F3F3",
@@ -78,7 +73,6 @@ export const vercel = (dark: boolean): Palette => {
   const gray = (light: number, d: number) => ink(dark, Math.round((dark ? d : light) * 255));
   const g1000 = pick("#171717", "#EDEDED");
   return {
-    theme: "vercel",
     dark,
     cardRadius: 8,
     controlRadius: 6,
@@ -91,7 +85,6 @@ export const vercel = (dark: boolean): Palette => {
     accent: g1000,
     cardBackground: pick("#fff", "#0A0A0A"),
     cardStroke: gray(0.08, 0.14),
-    subtleFill: gray(0.05, 0.07),
     controlFill: gray(0.05, 0.07),
     divider: gray(0.1, 0.13),
     solidBackground: pick("#FAFAFA", "#000"),
@@ -112,12 +105,10 @@ export const vercel = (dark: boolean): Palette => {
 /// primary button accent. Values are the published Dracula colors.
 export const dracula = (): Palette => ({
   ...fluent(true, "#BD93F9"),
-  theme: "dracula",
   textPrimary: "#F8F8F2",
   textSecondary: "rgba(248,248,242,0.78)",
   textTertiary: "#6272A4",
   textOnAccent: "#282A36",
-  accent: "#BD93F9",
   cardBackground: "#282A36",
   cardStroke: "rgba(98,114,164,0.35)",
   solidBackground: "#21222C",
@@ -129,12 +120,10 @@ export const dracula = (): Palette => ({
 
 export const solarized = (): Palette => ({
   ...fluent(false, "#268BD2"),
-  theme: "solarized",
   textPrimary: "#073642",
   textSecondary: "#586E75",
   textTertiary: "#93A1A1",
   textOnAccent: "#FDF6E3",
-  accent: "#268BD2",
   cardBackground: "#FDF6E3",
   cardStroke: "rgba(147,161,161,0.35)",
   solidBackground: "#EEE8D5",

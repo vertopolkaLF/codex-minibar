@@ -46,7 +46,7 @@ const bridge = new MinibarBridge();
 const bindings = new Map<string, Binding>();
 const pendingPresses = new Map<string, PendingPress>();
 const previousLimits = new Map<string, WatchedLimits>();
-const bursts = new Map<string, { startedAt: number; timer: NodeJS.Timeout }>();
+const bursts = new Map<string, { timer: NodeJS.Timeout }>();
 let latestSnapshot: SnapshotResponse | null = null;
 let snapshotReceivedAt = 0;
 let lastSnapshotAttemptAt = -Infinity;
@@ -55,10 +55,6 @@ let refreshTimer: NodeJS.Timeout | undefined;
 
 function hasCachedSnapshot(): boolean {
   return latestSnapshot !== null && Date.now() - snapshotReceivedAt < SNAPSHOT_CACHE_MS;
-}
-
-function providerFor(settings: ActionSettings): SnapshotResponse["providers"][number] | null {
-  return selectedProvider(latestSnapshot, settings);
 }
 
 function stopBurst(id: string): void {
@@ -95,13 +91,12 @@ function startBurst(binding: Binding): void {
   };
   tick();
   bursts.set(binding.action.id, {
-    startedAt,
     timer: setInterval(tick, RESET_BURST_FRAME_MS),
   });
 }
 
 async function applySnapshot(binding: Binding, connected: boolean): Promise<void> {
-  const provider = connected ? providerFor(binding.settings) : null;
+  const provider = connected ? selectedProvider(latestSnapshot, binding.settings) : null;
   const next = provider ? { provider, metrics: watchedMetrics(provider, binding.settings) } : null;
   const previous = previousLimits.get(binding.action.id);
   if (next) previousLimits.set(binding.action.id, next);
@@ -164,6 +159,7 @@ function cancelPendingPress(id: string): PendingPress | undefined {
 async function requestManualRefresh(): Promise<void> {
   try {
     await bridge.refreshData();
+    lastSnapshotAttemptAt = -Infinity;
     streamDeck.logger.info("Stream Deck requested a background data refresh");
   } catch (error) {
     streamDeck.logger.error(`Stream Deck background refresh failed: ${String(error)}`);
@@ -180,20 +176,36 @@ async function runClickAction(action: KeyAction<ActionSettings>, settings: Actio
       stopBurst(action.id);
       previousLimits.delete(action.id);
       const binding = bindings.get(action.id);
-      if (binding) binding.settings = nextSettings;
       await action.setSettings(nextSettings);
+      if (binding) binding.settings = nextSettings;
       await paint({ action, settings: nextSettings }, latestSnapshot !== null);
       return;
     }
     await bridge.openPopup(settings.clickAction === "open_provider" ? activeProvider(settings) : undefined);
   } catch (error) {
-    if (!(error instanceof BridgeUnavailableError)) streamDeck.logger.error(String(error));
+    if (!(error instanceof BridgeUnavailableError)) {
+      streamDeck.logger.error(String(error));
+      return;
+    }
     const launched = await bridge.launchMinibar();
     if (launched) {
       stopBurst(action.id);
       await action.setImage(renderIndicator(null, settings, false));
       await action.setTitle("");
-      setTimeout(() => void refresh(), 750);
+      for (let attempt = 0; attempt < 6; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+        try {
+          await bridge.openPopup(settings.clickAction === "open_provider" ? activeProvider(settings) : undefined);
+          break;
+        } catch (error) {
+          if (!(error instanceof BridgeUnavailableError)) {
+            streamDeck.logger.error(String(error));
+            break;
+          }
+        }
+      }
+      lastSnapshotAttemptAt = -Infinity;
+      void refresh();
     }
   }
 }

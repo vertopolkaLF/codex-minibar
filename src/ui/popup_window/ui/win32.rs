@@ -6,8 +6,6 @@
 //! that GPUI answers by borrowing the app, so those calls must run from a
 //! foreground task, never inside a render or update.
 
-#![cfg(windows)]
-
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
@@ -16,9 +14,9 @@ use windows_sys::Win32::{
             DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
         },
         Gdi::{
-            CreateRectRgn, CreateRoundRectRgn, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST,
-            MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
-            MonitorFromWindow, SetWindowRgn,
+            CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, HMONITOR,
+            MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW,
+            MonitorFromPoint, MonitorFromWindow, SetWindowRgn,
         },
     },
     UI::{
@@ -29,16 +27,16 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             EVENT_SYSTEM_FOREGROUND, FindWindowExW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
             GetClassNameW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT,
-            HWND_TOPMOST, IDC_SIZENS, LoadCursorW, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-            SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-            SetWindowTextW, ShowWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-            WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
-            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE,
-            WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_SETCURSOR, WM_SETTINGCHANGE, WS_CAPTION,
-            WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-            WS_THICKFRAME, WindowFromPoint,
+            HWND_NOTOPMOST, HWND_TOPMOST, IDC_SIZENS, LoadCursorW, MA_NOACTIVATE, SW_HIDE,
+            SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+            SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+            SetWindowPos, SetWindowTextW, ShowWindow, WINEVENT_OUTOFCONTEXT,
+            WINEVENT_SKIPOWNPROCESS, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED,
+            WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+            WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_SETCURSOR,
+            WM_SETTINGCHANGE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+            WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
         },
     },
 };
@@ -48,7 +46,6 @@ const DWMWCP_DONOTROUND: u32 = 1;
 const DWMNCRP_DISABLED: u32 = 1;
 
 thread_local! {
-    static POPUP_HWND: std::cell::Cell<HWND> = const { std::cell::Cell::new(std::ptr::null_mut()) };
     static DRAG_HEADER: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
     static MOVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESIZE_AREA: std::cell::Cell<Option<ResizeArea>> = const { std::cell::Cell::new(None) };
@@ -109,10 +106,9 @@ pub(crate) fn set_resize_area(area: Option<ResizeArea>) {
 }
 
 fn pointer(hwnd: HWND) -> (i32, i32, i32) {
-    let mut point = POINT { x: 0, y: 0 };
-    unsafe { GetCursorPos(&mut point) };
+    let (x, y) = cursor_screen_pos();
     let rect = window_rect(hwnd);
-    (point.x - rect.left, point.y - rect.top, point.y)
+    (x - rect.left, y - rect.top, y)
 }
 
 fn publish_height(drag: HeightDrag, finished: bool) {
@@ -134,23 +130,9 @@ pub(crate) fn set_drag_header(rect: Option<Rect>) {
     DRAG_HEADER.set(rect);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Rect {
-    pub(crate) left: i32,
-    pub(crate) top: i32,
-    pub(crate) right: i32,
-    pub(crate) bottom: i32,
-}
+pub(crate) use super::{Monitor, Rect};
 
 impl Rect {
-    pub(crate) fn width(self) -> i32 {
-        (self.right - self.left).max(0)
-    }
-
-    pub(crate) fn height(self) -> i32 {
-        (self.bottom - self.top).max(0)
-    }
-
     fn from_win32(rect: RECT) -> Self {
         Self {
             left: rect.left,
@@ -158,23 +140,6 @@ impl Rect {
             right: rect.right,
             bottom: rect.bottom,
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Monitor {
-    pub(crate) bounds: Rect,
-    pub(crate) work: Rect,
-    /// The Windows taskbar on this monitor, when it has one. Other appbars
-    /// (e.g. the PowerToys Command Palette dock) also shrink `work`, so only
-    /// this rectangle tells which edge the taskbar is on.
-    pub(crate) taskbar: Option<Rect>,
-    pub(crate) dpi: u32,
-}
-
-impl Monitor {
-    pub(crate) fn scale(self) -> f64 {
-        f64::from(self.dpi.max(1)) / 96.0
     }
 }
 
@@ -304,7 +269,6 @@ unsafe extern "system" fn popup_subclass_proc(
 /// Must be called outside any GPUI borrow: `SWP_FRAMECHANGED` makes the
 /// window recompute its client area, which GPUI observes via `WM_SIZE`.
 pub(crate) fn configure(hwnd: HWND) {
-    POPUP_HWND.set(hwnd);
     unsafe {
         SetWindowSubclass(hwnd, Some(popup_subclass_proc), SUBCLASS_ID, 0);
         let title = crate::platform::win32::wide(crate::app::ids::POPUP_TITLE);
@@ -468,13 +432,17 @@ pub(crate) fn set_topmost(hwnd: HWND) {
     }
 }
 
-/// Restore the visible popup to the top of the topmost band. Outside any GPUI
-/// borrow only.
-pub(crate) fn raise(hwnd: HWND) {
+/// Only the popup follows the pin. Gallery and notification windows
+/// have their own topmost behavior. Run outside any GPUI borrow.
+pub(crate) fn sync_popup_pin(hwnd: HWND) {
     unsafe {
         SetWindowPos(
             hwnd,
-            HWND_TOPMOST,
+            if crate::ui::popup::is_user_pinned() {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            },
             0,
             0,
             0,
@@ -630,16 +598,8 @@ pub(crate) fn place(hwnd: HWND, rect: Rect) {
 pub(crate) fn show(hwnd: HWND) {
     unsafe {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-        );
     }
+    set_topmost(hwnd);
 }
 
 pub(crate) fn hide(hwnd: HWND) {
@@ -684,7 +644,7 @@ pub(crate) fn activate(hwnd: HWND) {
 ///
 /// `SetWindowRgn` only sends position-change notifications without moving or
 /// sizing the window, which GPUI ignores, so it is safe during a frame.
-pub(crate) fn set_region(hwnd: HWND, rect: Option<Rect>, radius_px: i32) {
+pub(crate) fn set_region(hwnd: HWND, rect: Option<Rect>, radius_px: i32) -> bool {
     // Physical pixels, independent of display scaling. Two cover the renderer's
     // antialias fringe plus the half-pixel rounding of animated capsule bounds.
     const AA_PADDING_PX: i32 = 2;
@@ -713,12 +673,15 @@ pub(crate) fn set_region(hwnd: HWND, rect: Option<Rect>, radius_px: i32) {
             }
         };
         if region.is_null() {
-            return;
+            return false;
         }
-        // Ownership of the region passes to the system.
-        // GPUI already paints the next frame. Requesting a native redraw here
-        // invalidates the host again for every pixel of capsule motion.
-        SetWindowRgn(hwnd, region, 0);
+        // Windows only takes ownership on success. GPUI paints the next
+        // frame, so avoid requesting a native redraw during motion.
+        if SetWindowRgn(hwnd, region, 0) == 0 {
+            DeleteObject(region);
+            return false;
+        }
+        true
     }
 }
 
@@ -734,22 +697,6 @@ pub(crate) fn place_keep_order(hwnd: HWND, rect: Rect) {
             rect.width().max(1),
             rect.height().max(1),
             SWP_NOACTIVATE | SWP_NOZORDER,
-        );
-    }
-}
-
-/// Positions a window at exact physical screen coordinates in the topmost band
-/// without stealing activation.
-pub(crate) fn place_topmost(hwnd: HWND, rect: Rect) {
-    unsafe {
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            rect.left,
-            rect.top,
-            rect.width().max(1),
-            rect.height().max(1),
-            SWP_NOACTIVATE,
         );
     }
 }

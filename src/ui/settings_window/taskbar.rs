@@ -164,6 +164,8 @@ pub(crate) struct PreviewKey {
     colored: bool,
     accent: [u8; 3],
     scale: u32,
+    time_format: crate::settings::TimeFormat,
+    language: crate::i18n::Language,
     minute: u64,
 }
 
@@ -217,7 +219,7 @@ fn widget_summary(widget: &TaskbarWidget) -> String {
 }
 
 /// The Windows 11 taskbar material behind the previews.
-fn taskbar_plate(light: bool) -> gpui::Hsla {
+pub(super) fn taskbar_plate(light: bool) -> gpui::Hsla {
     if light {
         rgb8((0xEE, 0xEE, 0xEE))
     } else {
@@ -285,6 +287,8 @@ impl SettingsWindow {
             colored: self.settings.use_colored_provider_icons,
             accent: crate::ui::theme::current_accent_rgb(),
             scale: (scale * 100.0).round() as u32,
+            time_format: crate::settings::TimeFormat::current(),
+            language: crate::i18n::current_language(),
             minute: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_secs() / 60),
@@ -499,12 +503,8 @@ impl SettingsWindow {
                     format!("taskbar-enabled-{}", widget.id),
                     widget.enabled,
                     false,
-                    Self::h(cx, move |this, enabled: bool, _, cx| {
-                        this.update_widgets::<Taskbar>(cx, |widgets| {
-                            if let Some(widget) = widgets.get_mut(index) {
-                                widget.enabled = enabled;
-                            }
-                        });
+                    Self::widget_option_handler::<Taskbar, _>(cx, index, |widget, enabled| {
+                        widget.enabled = enabled
                     }),
                 );
                 Row::new(format!("taskbar-row-{}", widget.id), widget_title(index))
@@ -537,13 +537,16 @@ impl SettingsWindow {
         rows
     }
 
-    fn widget_option_handler<T: 'static>(
+    pub(super) fn widget_option_handler<
+        L: super::widget_list::WidgetList<Widget = TaskbarWidget>,
+        T: 'static,
+    >(
         cx: &Context<Self>,
         index: usize,
         set: fn(&mut TaskbarWidget, T),
     ) -> kit::Handler<T> {
         Self::h(cx, move |this, value, _, cx| {
-            this.update_widgets::<Taskbar>(cx, |widgets| {
+            this.update_widgets::<L>(cx, |widgets| {
                 if let Some(widget) = widgets.get_mut(index) {
                     set(widget, value);
                 }
@@ -636,19 +639,10 @@ impl SettingsWindow {
                     labels.push(name.clone().into());
                     choices.push(Some((driver, name)));
                 }
-                let selected = if widget.uses_default_group() {
-                    choices
-                        .iter()
-                        .position(|c| matches!(c, Some((_, name)) if name.is_empty()))
-                        .unwrap_or(0)
-                } else if let Some(current) = widget.group_name() {
-                    choices
-                        .iter()
-                        .position(|c| matches!(c, Some((_, name)) if name == current))
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
+                let selected = choices
+                    .iter()
+                    .position(|group| *group == widget.account_group)
+                    .unwrap_or(0);
                 body.push(kit::card(
                     k,
                     vec![kit::dropdown_row(
@@ -683,7 +677,7 @@ impl SettingsWindow {
                 crate::i18n::tr(toggle.title),
                 Some(crate::i18n::tr(toggle.description).into()),
                 toggle.value,
-                Self::widget_option_handler(cx, index, toggle.set),
+                Self::widget_option_handler::<Taskbar, _>(cx, index, toggle.set),
             )
         };
 
@@ -700,7 +694,7 @@ impl SettingsWindow {
                 ]),
                 usize::from(reserve_positive),
                 false,
-                Self::widget_option_handler(cx, index, |widget, choice| {
+                Self::widget_option_handler::<Taskbar, _>(cx, index, |widget, choice| {
                     widget.pace_reserve_positive = choice == 1;
                 }),
             );
@@ -750,7 +744,7 @@ impl SettingsWindow {
                         ]),
                         reset.index(),
                         false,
-                        Self::widget_option_handler(cx, index, |widget, choice| {
+                        Self::widget_option_handler::<Taskbar, _>(cx, index, |widget, choice| {
                             widget.reset = TaskbarResetDisplay::ALL
                                 .get(choice)
                                 .copied()

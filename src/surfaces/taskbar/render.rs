@@ -10,8 +10,6 @@
 //! stacked on a vertical one. Each widget lays out from its own origin; the
 //! main axis runs along the taskbar and the cross axis spans its thickness.
 
-#![cfg(windows)]
-
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
@@ -339,7 +337,7 @@ impl Renderer {
         HSTRING::from("Segoe UI")
     }
 
-    fn set_dpi(&mut self, scale: f32) -> windows::core::Result<()> {
+    fn set_dpi(&mut self, scale: f32) {
         let dpi = 96.0 * scale;
         if (dpi - self.dpi).abs() > f32::EPSILON {
             unsafe { self.target.SetDpi(dpi, dpi) };
@@ -347,7 +345,6 @@ impl Renderer {
             // Icons are rasterized at device size.
             self.icons.clear();
         }
-        Ok(())
     }
 
     fn recreate(&mut self) -> windows::core::Result<()> {
@@ -477,7 +474,7 @@ impl Renderer {
         view: &WidgetView,
         metrics: Metrics,
     ) -> windows::core::Result<f32> {
-        self.set_dpi(metrics.scale)?;
+        self.set_dpi(metrics.scale);
         Ok(metrics.snap(self.content(view, metrics)?.length))
     }
 
@@ -538,7 +535,7 @@ impl Renderer {
         prims: &mut Vec<Prim>,
     ) -> f32 {
         if !view.row_icons() {
-            return Self::stack(lines, x, metrics, false, prims);
+            return Self::stack(lines, x, metrics, prims);
         }
         let pitch = lines
             .iter()
@@ -563,23 +560,14 @@ impl Renderer {
         size + ROW_ICON_GAP + block
     }
 
-    /// Stacks lines vertically centered in the taskbar, left-aligned at `x`
-    /// (or right-aligned to `x + block` when `right` is set).
-    fn stack(
-        lines: Vec<Runs>,
-        x: f32,
-        metrics: Metrics,
-        right: bool,
-        prims: &mut Vec<Prim>,
-    ) -> f32 {
-        let widths = lines.iter().map(runs_width).collect::<Vec<_>>();
-        let block = widths.iter().copied().fold(0.0, f32::max);
+    /// Stacks lines vertically centered in the taskbar, left-aligned at `x`.
+    fn stack(lines: Vec<Runs>, x: f32, metrics: Metrics, prims: &mut Vec<Prim>) -> f32 {
+        let block = lines.iter().map(runs_width).fold(0.0, f32::max);
         let heights = lines.iter().map(runs_height).collect::<Vec<_>>();
         let total = heights.iter().sum::<f32>();
         let mut y = (metrics.thickness - total) / 2.0;
-        for ((runs, width), height) in lines.into_iter().zip(widths).zip(heights) {
-            let cursor = if right { x + block - width } else { x };
-            Self::place_runs(runs, cursor, y, height, prims);
+        for (runs, height) in lines.into_iter().zip(heights) {
+            Self::place_runs(runs, x, y, height, prims);
             y += height;
         }
         block
@@ -726,9 +714,6 @@ impl Renderer {
         metrics: Metrics,
         prims: &mut Vec<Prim>,
     ) -> windows::core::Result<f32> {
-        if !view.has_text() && !view.row_icons() {
-            return Ok(0.0);
-        }
         let font = metrics.rows_font(view.rows.len());
         let mut lines = Vec::with_capacity(view.rows.len());
         for row in &view.rows {
@@ -950,6 +935,36 @@ impl Renderer {
         })
     }
 
+    fn ring(
+        view: &WidgetView,
+        index: usize,
+        center: Vector2,
+        diameter: f32,
+        stroke: f32,
+        prims: &mut Vec<Prim>,
+    ) {
+        let row = &view.rows[index];
+        let (cx, cy) = (center.X, center.Y);
+        prims.push(Prim::Ring {
+            cx,
+            cy,
+            radius: (diameter - stroke) / 2.0,
+            stroke,
+            row: index,
+            color: row.color,
+            pace: Self::pace(view, row),
+        });
+        if view.icon.is_some() {
+            let size = (diameter * 0.46).round();
+            prims.push(Prim::Icon {
+                icon: row.icon.clone(),
+                x: cx - size / 2.0,
+                y: cy - size / 2.0,
+                size,
+            });
+        }
+    }
+
     fn rings(&mut self, view: &WidgetView, metrics: Metrics) -> windows::core::Result<Content> {
         let mut prims = Vec::new();
         let diameter = RING.min(metrics.inner() - 8.0).max(16.0);
@@ -962,31 +977,21 @@ impl Renderer {
             }
             let cx = x + diameter / 2.0;
             let cy = metrics.thickness / 2.0;
-            prims.push(Prim::Ring {
-                cx,
-                cy,
-                radius: (diameter - stroke) / 2.0,
+            Self::ring(
+                view,
+                index,
+                Vector2 { X: cx, Y: cy },
+                diameter,
                 stroke,
-                row: index,
-                color: row.color,
-                pace: Self::pace(view, row),
-            });
-            if view.icon.is_some() {
-                let size = (diameter * 0.46).round();
-                prims.push(Prim::Icon {
-                    icon: row.icon.clone(),
-                    x: cx - size / 2.0,
-                    y: cy - size / 2.0,
-                    size,
-                });
-            }
+                &mut prims,
+            );
             x += diameter;
             let lines = self.headline(view, row, font, Weight::Semibold, font - 1.0)?;
             if lines.is_empty() {
                 continue;
             }
             x += RING_GAP;
-            x += Self::stack(lines, x, metrics, false, &mut prims);
+            x += Self::stack(lines, x, metrics, &mut prims);
         }
         Ok(Content {
             length: x + PAD_END,
@@ -995,8 +1000,7 @@ impl Renderer {
     }
 
     /// Concentric rings centered at `center`, the first indicator outermost.
-    /// Returns the diameter of the free disc inside the innermost ring.
-    fn concentric(view: &WidgetView, center: Vector2, diameter: f32, prims: &mut Vec<Prim>) -> f32 {
+    fn concentric(view: &WidgetView, center: Vector2, diameter: f32, prims: &mut Vec<Prim>) {
         let count = view.rows.len().max(1);
         let stroke = if count > 2 { 2.5 } else { 3.0 };
         let gap = 1.5;
@@ -1015,7 +1019,21 @@ impl Renderer {
                 pace: Self::pace(view, row),
             });
         }
-        ((radius - stroke / 2.0) * 2.0 - 3.0).max(0.0)
+        let hole = ((radius - stroke / 2.0) * 2.0 - 3.0).max(0.0);
+        if view.rows.len() <= 2
+            && !view.row_icons()
+            && let Some(icon) = view.icon.clone()
+        {
+            let size = hole.min(16.0).floor();
+            if size >= 8.0 {
+                prims.push(Prim::Icon {
+                    icon,
+                    x: center.X - size / 2.0,
+                    y: center.Y - size / 2.0,
+                    size,
+                });
+            }
+        }
     }
 
     fn nested(&mut self, view: &WidgetView, metrics: Metrics) -> windows::core::Result<Content> {
@@ -1032,21 +1050,7 @@ impl Renderer {
             X: x + diameter / 2.0,
             Y: metrics.thickness / 2.0,
         };
-        let hole = Self::concentric(view, center, diameter, &mut prims);
-        if inside
-            && !view.row_icons()
-            && let Some(icon) = view.icon.clone()
-        {
-            let size = hole.min(16.0).floor();
-            if size >= 8.0 {
-                prims.push(Prim::Icon {
-                    icon,
-                    x: center.X - size / 2.0,
-                    y: center.Y - size / 2.0,
-                    size,
-                });
-            }
-        }
+        Self::concentric(view, center, diameter, &mut prims);
         x += diameter;
         if view.has_text() || view.row_icons() {
             x += RING_GAP + 2.0;
@@ -1205,7 +1209,7 @@ impl Renderer {
             || (matches!(
                 style,
                 TaskbarWidgetStyle::Nested | TaskbarWidgetStyle::Meters
-            ) && (view.has_value_text() || view.row_icons()));
+            ) && (view.has_text() || view.row_icons()));
         match style {
             TaskbarWidgetStyle::Rings | TaskbarWidgetStyle::Dials => {
                 let diameter = if style == TaskbarWidgetStyle::Dials {
@@ -1238,27 +1242,9 @@ impl Renderer {
                         y += diameter + DIAL_GAP;
                         continue;
                     }
-                    let stroke = 3.0;
-                    prims.push(Prim::Ring {
-                        cx: center.X,
-                        cy: center.Y,
-                        radius: (diameter - stroke) / 2.0,
-                        stroke,
-                        row: index,
-                        color: row.color,
-                        pace: Self::pace(view, row),
-                    });
-                    if view.icon.is_some() {
-                        let size = (diameter * 0.46).round();
-                        prims.push(Prim::Icon {
-                            icon: row.icon.clone(),
-                            x: center.X - size / 2.0,
-                            y: center.Y - size / 2.0,
-                            size,
-                        });
-                    }
+                    Self::ring(view, index, center, diameter, 3.0, &mut prims);
                     y += diameter + 3.0;
-                    if view.has_value_text() {
+                    if view.has_text() {
                         y += self.centered(view, row, font, middle, room, y, &mut prims)? + 3.0;
                     }
                     y += 3.0;
@@ -1273,21 +1259,7 @@ impl Renderer {
                     X: middle,
                     Y: y + diameter / 2.0,
                 };
-                let hole = Self::concentric(view, center, diameter, &mut prims);
-                if !icon_first
-                    && !view.row_icons()
-                    && let Some(icon) = view.icon.clone()
-                {
-                    let size = hole.min(16.0).floor();
-                    if size >= 8.0 {
-                        prims.push(Prim::Icon {
-                            icon,
-                            x: center.X - size / 2.0,
-                            y: center.Y - size / 2.0,
-                            size,
-                        });
-                    }
-                }
+                Self::concentric(view, center, diameter, &mut prims);
                 y += diameter + 6.0;
             }
             TaskbarWidgetStyle::Meters => {
@@ -1306,7 +1278,7 @@ impl Renderer {
             TaskbarWidgetStyle::Bars => {
                 let width = room;
                 for (index, row) in view.rows.iter().enumerate() {
-                    if view.has_value_text() || view.row_icons() {
+                    if view.has_text() || view.row_icons() {
                         y += self.centered(view, row, font, middle, room, y, &mut prims)? + 3.0;
                     }
                     prims.push(Prim::Bar {
@@ -1333,7 +1305,6 @@ impl Renderer {
 
     /// One row's `label value` centered on `middle`, dropping the label when
     /// it does not fit `room`. Returns the line height.
-    #[allow(clippy::too_many_arguments)]
     fn centered(
         &mut self,
         view: &WidgetView,
@@ -1344,22 +1315,7 @@ impl Renderer {
         y: f32,
         prims: &mut Vec<Prim>,
     ) -> windows::core::Result<f32> {
-        self.centered_with(view, row, font, Weight::Semibold, middle, room, y, prims)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn centered_with(
-        &mut self,
-        view: &WidgetView,
-        row: &Row,
-        font: f32,
-        weight: Weight,
-        middle: f32,
-        room: f32,
-        y: f32,
-        prims: &mut Vec<Prim>,
-    ) -> windows::core::Result<f32> {
-        let mut runs = self.row_runs(view, row, font, weight)?;
+        let mut runs = self.row_runs(view, row, font, Weight::Semibold)?;
         let show_icon = view.row_icons() && view.style != TaskbarWidgetStyle::Rings;
         let icon_width = if show_icon {
             ROW_ICON + ROW_ICON_GAP
@@ -1408,7 +1364,7 @@ impl Renderer {
         appearance: Appearance,
         items: &[Item<'_>],
     ) -> windows::core::Result<()> {
-        self.set_dpi(metrics.scale)?;
+        self.set_dpi(metrics.scale);
         let result = self.paint_once(hdc, size, metrics, appearance, items);
         if let Err(error) = &result
             && error.code() == windows::Win32::Foundation::D2DERR_RECREATE_TARGET
@@ -2011,25 +1967,15 @@ impl Renderer {
                 tone: Tone::Primary,
             });
             y += name_height;
-            if let Some(plan) = &section.plan {
-                let plan = self.line(plan, 12.0, Weight::Regular)?;
+            for text in [&section.plan, &section.key_masked].into_iter().flatten() {
+                let line = self.line(text, 12.0, Weight::Regular)?;
                 prims.push(Prim::Text {
-                    layout: plan.layout,
+                    layout: line.layout,
                     x: name_x,
                     y,
                     tone: Tone::Secondary,
                 });
-                y += plan.height;
-            }
-            if let Some(masked) = &section.key_masked {
-                let masked = self.line(masked, 12.0, Weight::Regular)?;
-                prims.push(Prim::Text {
-                    layout: masked.layout,
-                    x: name_x,
-                    y,
-                    tone: Tone::Secondary,
-                });
-                y += masked.height;
+                y += line.height;
             }
             // A failed key has no rows to draw; its reason takes their place.
             if let Some(error) = &section.error {
@@ -2142,7 +2088,7 @@ impl Renderer {
         scale: f32,
         now: DateTime<Utc>,
     ) -> windows::core::Result<CardLayout> {
-        self.set_dpi(scale)?;
+        self.set_dpi(scale);
         let (height, prims, progress) = self.card_content(view, now)?;
         Ok(CardLayout {
             scale,
@@ -2169,7 +2115,7 @@ impl Renderer {
             prims,
             progress,
         } = layout;
-        self.set_dpi(scale)?;
+        self.set_dpi(scale);
         let bounds = RECT {
             left: 0,
             top: 0,
@@ -2290,7 +2236,6 @@ pub(crate) fn snapshot(
     views: &[WidgetView],
     metrics: Metrics,
     appearance: Appearance,
-    hovered: Option<usize>,
 ) -> Option<Snapshot> {
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
@@ -2313,13 +2258,12 @@ pub(crate) fn snapshot(
         .iter()
         .zip(&widths)
         .zip(&progress)
-        .enumerate()
-        .map(|(index, ((view, width), progress))| {
+        .map(|((view, width), progress)| {
             let item = Item {
                 view,
                 offset: x,
                 length: *width,
-                hover: if hovered == Some(index) { 1.0 } else { 0.0 },
+                hover: 0.0,
                 press: 0.0,
                 opacity: 1.0,
                 progress,
@@ -2657,7 +2601,7 @@ mod tests {
                 for scale in [1.0_f32, 1.25, 1.5, 2.0] {
                     for (opacity, rise) in [(0.72_f32, 2.24_f32), (1.0, 0.0)] {
                         // Separate measure pass followed by a fresh paint pass.
-                        renderer.set_dpi(scale).unwrap();
+                        renderer.set_dpi(scale);
                         let (separate_height, _, _) = renderer.card_content(view, now).unwrap();
                         let separate_size = (
                             CARD_WIDTH + CARD_MARGIN * 2.0,

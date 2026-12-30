@@ -54,6 +54,9 @@ fn spent(driver: ProviderKind) -> &'static AtomicBool {
 /// Fresh sandbox settings on every launch: Codex and Claude, automatic resets
 /// on, applied one hour before expiry.
 pub fn seed_settings() -> Result<()> {
+    if !crate::platform::paths::fake_sandbox() {
+        bail!("Refusing to seed provider settings outside the sandbox");
+    }
     launched_at();
     let mut settings = Settings {
         onboarding_completed: true,

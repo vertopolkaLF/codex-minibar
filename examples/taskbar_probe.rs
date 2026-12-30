@@ -26,7 +26,6 @@ fn main() {
         .unwrap_or(20);
     let styles = args
         .iter()
-        .skip(1)
         .filter_map(|value| match value.as_str() {
             "glance" => Some(TaskbarWidgetStyle::Glance),
             "rings" => Some(TaskbarWidgetStyle::Rings),

@@ -129,11 +129,9 @@ impl<K: Send + Sync + 'static> KeyLoader<K> {
                 {
                     return Err(anyhow!("{}", failure.message));
                 }
-                let Some(load) = load.take() else {
-                    bail!(
-                        "provider secrets key is unavailable; unlock the login keyring and retry"
-                    );
-                };
+                let load = load.take().context(
+                    "provider secrets key is unavailable; unlock the login keyring and retry",
+                )?;
                 let mode = LoadMode {
                     allow_prompt: intent == Intent::Write || state.failure.is_none(),
                     allow_create: intent == Intent::Write,
@@ -227,7 +225,9 @@ pub(crate) fn prepare_write() -> Result<()> {
     master_key(Intent::Write).map(drop)
 }
 
-/// Give the one-shot settings migration the full answer from the keyring.
+/// Warm the key before migration. A timeout here must not be mistaken for
+/// missing credentials: each subsequent secret load still returns its own
+/// Result so settings can persist a retry for that instance.
 pub(crate) fn settle_before_migration() {
     if !crate::platform::secrets::has_stored_secrets().unwrap_or(false) {
         return;
@@ -237,7 +237,31 @@ pub(crate) fn settle_before_migration() {
 }
 
 fn load_or_create_key(mode: LoadMode) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-    with_key_file(&key_file()?, || load_keyring(mode))
+    let path = key_file()?;
+    with_key_file(&path, || {
+        if crate::platform::paths::fake_sandbox() {
+            create_file_key(&path, mode, crate::platform::secrets::has_stored_secrets)
+        } else {
+            load_keyring(mode)
+        }
+    })
+}
+
+fn create_file_key(
+    path: &std::path::Path,
+    mode: LoadMode,
+    has_secrets: impl FnOnce() -> Result<bool>,
+) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    ensure_key_creation_allowed(mode.allow_create, has_secrets)?;
+    let key = generate_key()?;
+    write_key_file_at(path, &key)?;
+    Ok(key)
+}
+
+fn generate_key() -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    super::random_bytes(key.as_mut()).context("generate secrets key")?;
+    Ok(key)
 }
 
 fn with_key_file(
@@ -263,8 +287,7 @@ fn load_keyring(mode: LoadMode) -> Result<Zeroizing<[u8; KEY_LEN]>> {
         mode.allow_create,
         crate::platform::secrets::has_stored_secrets,
     )?;
-    let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    super::random_bytes(key.as_mut()).context("generate secrets key")?;
+    let key = generate_key()?;
     match &keyring {
         Ok(keyring) => match futures::executor::block_on(write_keyring(keyring, &key)) {
             Ok(()) => return Ok(key),
@@ -366,9 +389,7 @@ async fn write_keyring(keyring: &oo7::Keyring, key: &[u8; KEY_LEN]) -> Result<()
 }
 
 fn key_file() -> Result<PathBuf> {
-    directories::ProjectDirs::from("dev", "Codex Minibar", "Codex Minibar")
-        .map(|dirs| dirs.config_dir().join(KEY_FILE))
-        .context("could not resolve the provider secrets directory")
+    Ok(crate::platform::paths::config_dir()?.join(KEY_FILE))
 }
 
 fn read_key_file(path: &std::path::Path) -> Result<Option<Zeroizing<[u8; KEY_LEN]>>> {
@@ -603,6 +624,66 @@ mod tests {
             assert_eq!(reader.join().unwrap(), 1);
         }
         assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fake_profile_uses_its_own_key_and_skips_desktop_registration() {
+        const PROBE: &str = "MINIBAR_FAKE_PROFILE_PROBE";
+        if std::env::var_os(PROBE).is_some() {
+            assert!(crate::platform::paths::fake_sandbox());
+            let sealed = protect(b"fixture").unwrap();
+            assert_eq!(unprotect(&sealed).unwrap(), b"fixture");
+            futures::executor::block_on(crate::platform::linux::identity::register_portal())
+                .unwrap();
+            return;
+        }
+
+        // Isolate the process-wide key loader, sandbox flag and all XDG paths.
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::linux::keyring::tests::fake_profile_uses_its_own_key_and_skips_desktop_registration"])
+            .env(PROBE, "1")
+            .env("MINIBAR_FAKE_PROVIDERS", "1")
+            .env("TMPDIR", dir.path())
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XDG_DATA_HOME", dir.path().join("data"))
+            .env("XDG_DATA_DIRS", dir.path().join("system"))
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/minibar-test")
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            dir.path()
+                .join("codex-minibar-fake")
+                .join(KEY_FILE)
+                .is_file()
+        );
+        assert!(!dir.path().join("config").exists());
+        assert!(!dir.path().join("data/applications").exists());
+    }
+
+    #[test]
+    fn sandbox_file_key_is_only_created_on_a_fresh_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEY_FILE);
+        let read = LoadMode {
+            allow_create: false,
+            allow_prompt: false,
+        };
+        let write = LoadMode {
+            allow_create: true,
+            allow_prompt: true,
+        };
+        assert!(create_file_key(&path, read, || Ok(false)).is_err());
+        assert!(create_file_key(&path, write, || Ok(true)).is_err());
+        assert!(!path.exists());
+        let key = create_file_key(&path, write, || Ok(false)).unwrap();
+        assert_eq!(*read_key_file(&path).unwrap().unwrap(), *key);
     }
 
     #[test]

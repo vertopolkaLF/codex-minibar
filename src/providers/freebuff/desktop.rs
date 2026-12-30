@@ -55,7 +55,7 @@ pub(super) fn read_sign_in() -> Result<Option<SignIn>> {
     let Some(envelope) = ciphertext(&path)? else {
         return Ok(None);
     };
-    let raw = decrypt(&envelope).context(crate::i18n::tr("freebuff-keychain-unavailable"))?;
+    let raw = decrypt(&envelope).context(crate::i18n::english("freebuff-keychain-unavailable"))?;
     let auth: DesktopAuth =
         serde_json::from_slice(&raw).context("decode Freebuff Desktop sign-in")?;
     auth.into_sign_in()

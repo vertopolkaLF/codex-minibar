@@ -56,6 +56,34 @@ public static class MinibarBridge
 
     public static Task<Reply> OpenSettingsAsync() => SendAsync("open_settings", null, "accepted");
 
+    // A cold start publishes the endpoint asynchronously. Retry only the
+    // requested navigation, never the process launch or a data mutation.
+    public static async Task NavigateAsync(Func<Task<Reply>> navigate)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                await navigate().ConfigureAwait(false);
+                return;
+            }
+            catch (BridgeUnavailableException)
+            {
+                if (attempt == 6 || (attempt == 0 && !Launch()))
+                {
+                    return;
+                }
+                await Task.Delay(500).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException)
+            {
+                // The bridge answered with an operational rejection (e.g. unknown provider);
+                // do not relaunch the running app.
+                return;
+            }
+        }
+    }
+
     /// <summary>Starts Minibar; false when no executable could be found.</summary>
     public static bool Launch()
     {
@@ -124,7 +152,17 @@ public static class MinibarBridge
             var line = await ReadLineAsync(stream, cancel.Token).ConfigureAwait(false);
             var reply = JsonSerializer.Deserialize(line, BridgeJson.Default.Reply)
                 ?? throw new BridgeUnavailableException("empty bridge reply");
-            if (!reply.Ok || reply.Type != expected)
+            if (!reply.Ok)
+            {
+                var message = reply.Error ?? $"{op} request failed";
+                if (string.Equals(reply.Error, "unauthorized bridge request", StringComparison.Ordinal))
+                {
+                    throw new BridgeUnavailableException(message);
+                }
+
+                throw new InvalidOperationException(message);
+            }
+            if (reply.Type != expected)
             {
                 throw new BridgeUnavailableException(reply.Error ?? $"{op} request failed");
             }
@@ -147,14 +185,7 @@ public static class MinibarBridge
             writer.WriteString("token", token);
             if (op == "open_popup")
             {
-                if (provider is null)
-                {
-                    writer.WriteNull("provider");
-                }
-                else
-                {
-                    writer.WriteString("provider", provider);
-                }
+                writer.WriteString("provider", provider);
             }
 
             writer.WriteEndObject();
@@ -178,14 +209,13 @@ public static class MinibarBridge
 
             var end = Array.IndexOf(chunk, (byte)'\n', 0, read);
             line.Write(chunk, 0, end < 0 ? read : end);
-            if (end >= 0)
-            {
-                break;
-            }
-
             if (line.Length > MaxReplyBytes)
             {
                 throw new IOException("bridge reply too large");
+            }
+            if (end >= 0)
+            {
+                break;
             }
         }
 

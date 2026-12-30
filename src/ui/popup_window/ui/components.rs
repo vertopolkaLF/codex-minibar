@@ -146,8 +146,7 @@ pub(crate) fn rolling_text(
                 let position = start as f32 + travel * steps * p;
                 let base = position.floor();
                 for digit in [base, base + 1.0] {
-                    let ch =
-                        char::from_digit((digit as i32).rem_euclid(10) as u32, 10).unwrap_or('0');
+                    let ch = char::from(b'0' + (digit as i32).rem_euclid(10) as u8);
                     slot = slot.child(glyph(ch, digit - position));
                 }
             }

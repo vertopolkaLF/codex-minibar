@@ -34,6 +34,13 @@ const SCHEMA_VERSION: i64 = 1;
 const CODEX_CACHE_VERSION: u8 = crate::usage::CODEX_CACHE_VERSION;
 const CLAUDE_CACHE_VERSION: u8 = crate::usage::CLAUDE_CACHE_VERSION;
 
+// Scanners retaining file stamps must invalidate them only after a successful clear.
+static USAGE_CLEAR_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn usage_clear_generation() -> u64 {
+    USAGE_CLEAR_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
 static SHARED: OnceLock<Arc<Mutex<ProviderStore>>> = OnceLock::new();
 
 /// Process-wide store. Opened once, shared by startup hydration and workers.
@@ -51,6 +58,13 @@ pub fn shared() -> Result<Arc<Mutex<ProviderStore>>> {
     let store = Arc::new(Mutex::new(ProviderStore::open()?));
     let _ = SHARED.set(Arc::clone(&store));
     Ok(SHARED.get().map(Arc::clone).unwrap_or(store))
+}
+
+#[cfg(test)]
+fn memory_store() -> ProviderStore {
+    let store = ProviderStore::from_conn(Connection::open_in_memory().unwrap());
+    store.migrate().unwrap();
+    store
 }
 
 pub struct ProviderStore {
@@ -83,7 +97,7 @@ impl ProviderStore {
         .context("configure sqlite")?;
         let store = Self::from_conn(conn);
         // Shrink a WAL left large by earlier sessions before anything else.
-        store.checkpoint_wal()?;
+        store.checkpoint_wal();
         store.migrate()?;
         if let Err(error) = store.prune_hourly() {
             eprintln!("failed to prune hourly usage: {error:#}");
@@ -334,14 +348,13 @@ impl ProviderStore {
 
     /// Passive WAL checkpoint; call after large scans. Failures are logged,
     /// never fatal.
-    pub(crate) fn checkpoint_wal(&self) -> Result<()> {
+    fn checkpoint_wal(&self) {
         if let Err(error) = self
             .conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
         {
             eprintln!("provider store wal checkpoint failed: {error}");
         }
-        Ok(())
     }
 
     /// Removes rows belonging to provider instances that are no longer
@@ -433,8 +446,6 @@ impl ProviderStore {
             .context("load cached pricing catalog")
     }
 
-    // Only the non-test pricing download persists catalogs.
-    #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn save_pricing_catalog(
         &self,
         source: &str,
@@ -500,10 +511,19 @@ impl ProviderStore {
         provider: ProviderId,
         history_days: u16,
     ) -> Result<UsageStatistics> {
-        match self.usage_reads(provider)? {
+        self.load_usage_daily_from(provider, history_days, &self.usage_reads(provider)?)
+    }
+
+    pub(crate) fn load_usage_daily_from(
+        &self,
+        provider: ProviderId,
+        history_days: u16,
+        reads: &UsageReads,
+    ) -> Result<UsageStatistics> {
+        match reads {
             UsageReads::Nothing => return Ok(UsageStatistics::default()),
             UsageReads::CodexAccount(account) => {
-                return self.account_statistics_for(&account, history_days);
+                return self.account_statistics_for(account, history_days);
             }
             UsageReads::Stored => {}
         }
@@ -570,12 +590,13 @@ impl ProviderStore {
         }
         tx.execute("UPDATE provider_meta SET usage_fetched_at = NULL", [])?;
         tx.commit()?;
+        USAGE_CLEAR_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
     /// Where reads of `provider`'s usage come from. Every read path routes
     /// through here so the special cases stay in one place.
-    fn usage_reads(&self, provider: ProviderId) -> Result<UsageReads> {
+    pub(crate) fn usage_reads(&self, provider: ProviderId) -> Result<UsageReads> {
         // OpenRouter rows from before credit-cost analytics stay hidden until
         // the analytics cache has been fetched.
         if provider.kind() == ProviderKind::OpenRouter
@@ -598,10 +619,42 @@ impl ProviderStore {
         start: DateTime<Local>,
         end: DateTime<Local>,
     ) -> Result<BTreeMap<DateTime<Local>, TokenUsage>> {
-        match self.usage_reads(provider)? {
+        self.load_usage_hourly_from(provider, start, end, &self.usage_reads(provider)?)
+    }
+
+    pub(crate) fn hourly_breakdown(
+        &self,
+        provider: ProviderId,
+        start: DateTime<Local>,
+        end: DateTime<Local>,
+        reads: &UsageReads,
+    ) -> Result<Option<(u64, Rollup)>> {
+        match reads {
+            UsageReads::CodexAccount(account) => {
+                Ok(Some(self.account_hourly_breakdown(account, start, end)?))
+            }
+            UsageReads::Stored if provider.kind() == ProviderKind::Claude => {
+                let cache = self.claude_events(provider, Some((start, end)))?;
+                Ok(Some((
+                    cache.files.len() as u64,
+                    crate::usage::claude_rollup(&cache),
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn load_usage_hourly_from(
+        &self,
+        provider: ProviderId,
+        start: DateTime<Local>,
+        end: DateTime<Local>,
+        reads: &UsageReads,
+    ) -> Result<BTreeMap<DateTime<Local>, TokenUsage>> {
+        match reads {
             UsageReads::Nothing => return Ok(BTreeMap::new()),
             UsageReads::CodexAccount(account) => {
-                return self.account_hourly_for(&account, start, end);
+                return self.account_hourly_for(account, start, end);
             }
             UsageReads::Stored => {}
         }
@@ -637,8 +690,8 @@ impl ProviderStore {
 
     /// Replaces every derived row of `provider` in one transaction. With
     /// `daily_since`, only daily rows from that date on are authoritative and
-    /// older days are kept. Hours are upserted rather than replaced, so a
-    /// rollup without hours leaves the stored ones alone.
+    /// older days are kept. Full transcript scans replace their hours.
+    /// Partial feeds retain hours outside the incoming batch.
     pub(crate) fn save_rollup(
         &self,
         provider: ProviderId,
@@ -646,6 +699,19 @@ impl ProviderStore {
         daily_since: Option<NaiveDate>,
     ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        if matches!(
+            provider.kind(),
+            ProviderKind::CommandCode
+                | ProviderKind::WorkBuddy
+                | ProviderKind::Muse
+                | ProviderKind::OpenCodeGo
+                | ProviderKind::OpenCodeZen
+        ) {
+            tx.execute(
+                "DELETE FROM usage_hourly WHERE provider = ?1",
+                [provider.id()],
+            )?;
+        }
         self.write_rollup(provider, rollup, daily_since)?;
         tx.commit()?;
         Ok(())
@@ -908,9 +974,10 @@ impl ProviderStore {
                         offset,
                         filter: meta.filter,
                         file_identity: meta.file_identity,
+                        modified_ns: meta.modified_ns,
                         daily: Vec::new(),
                         current_model: meta.current_model,
-                        fast_service_tier: meta.fast_service_tier,
+
                         model_daily: BTreeMap::new(),
                         last_usage_signature: meta.last_usage_signature,
                         saw_session_meta: meta.saw_session_meta,
@@ -1044,8 +1111,9 @@ impl ProviderStore {
                     let meta = serde_json::to_string(&CodexFileMeta {
                         filter: file.filter.clone(),
                         file_identity: file.file_identity.clone(),
+                        modified_ns: file.modified_ns,
                         current_model: file.current_model.clone(),
-                        fast_service_tier: file.fast_service_tier,
+
                         last_usage_signature: file.last_usage_signature.clone(),
                         saw_session_meta: file.saw_session_meta,
                         suppressing_fork_copies: file.suppressing_fork_copies,
@@ -1088,10 +1156,20 @@ impl ProviderStore {
                     }
                 }
             }
-            delete_stale_file_rows(&tx, provider, &stale)?;
+            delete_stale_rows(
+                &tx,
+                provider,
+                &stale,
+                &[
+                    "scan_files",
+                    "usage_file_daily",
+                    "usage_file_model_daily",
+                    "usage_source_cwd",
+                ],
+            )?;
             tx.commit()?;
             if dirty + stale.len() >= 100 {
-                self.checkpoint_wal()?;
+                self.checkpoint_wal();
             }
         }
         self.save_source_cwd(
@@ -1162,13 +1240,26 @@ impl ProviderStore {
             let meta: ClaudeFileMeta = serde_json::from_str(&raw).unwrap_or_default();
             Ok((
                 row.get::<_, String>(0)?,
-                (row.get::<_, i64>(1)? as u64, meta.file_identity),
+                (
+                    row.get::<_, i64>(1)? as u64,
+                    meta.file_identity,
+                    meta.modified_ns,
+                ),
             ))
         })?;
         Ok(Some(rows.collect::<rusqlite::Result<_>>()?))
     }
 
     pub(crate) fn load_claude_cache(&self, provider: ProviderId) -> Result<ClaudeUsageCache> {
+        self.claude_events(provider, None)
+    }
+
+    // A time-limited read is for reporting only. Never use it to resume a scan.
+    fn claude_events(
+        &self,
+        provider: ProviderId,
+        window: Option<(DateTime<Local>, DateTime<Local>)>,
+    ) -> Result<ClaudeUsageCache> {
         let flags = self.provider_flags(provider)?;
         let version = flags
             .get("cache_version")
@@ -1180,7 +1271,7 @@ impl ProviderStore {
 
         let mut files = BTreeMap::new();
         let mut scanned = BTreeSet::new();
-        {
+        if window.is_none() {
             let mut statement = self
                 .conn
                 .prepare("SELECT path, offset, meta_json FROM scan_files WHERE provider = ?1")?;
@@ -1200,6 +1291,7 @@ impl ProviderStore {
                     CachedClaudeSessionFile {
                         offset,
                         file_identity: meta.file_identity,
+                        modified_ns: meta.modified_ns,
                         entries: Vec::new(),
                         persisted: None,
                         cwd: None,
@@ -1215,10 +1307,12 @@ impl ProviderStore {
                         requests, estimated_cost_microusd, priced_requests,
                         cache_savings_microusd, model
                  FROM usage_events
-                 WHERE provider = ?1
+                 WHERE provider = ?1 AND (?2 IS NULL OR (ts >= ?2 AND ts < ?3))
                  ORDER BY path ASC, event_ord ASC",
             )?;
-            let rows = statement.query_map(params![provider.id()], |row| {
+            let lower = window.map(|(start, _)| start.to_utc().to_rfc3339());
+            let upper = window.map(|(_, end)| (end + Duration::hours(1)).to_utc().to_rfc3339());
+            let rows = statement.query_map(params![provider.id(), lower, upper], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -1253,6 +1347,7 @@ impl ProviderStore {
                     };
                     files.entry(path).or_default().entries.push(entry);
                 } else {
+                    scanned.remove(&path);
                     eprintln!(
                         "Skipping usage_events row with malformed timestamp: {}",
                         ts_str
@@ -1276,10 +1371,16 @@ impl ProviderStore {
         Ok(ClaudeUsageCache { version, files })
     }
 
-    pub(crate) fn save_claude_cache(
+    #[cfg(test)]
+    fn save_claude_cache(&self, provider: ProviderId, cache: &ClaudeUsageCache) -> Result<()> {
+        self.save_claude_scan(provider, cache, None)
+    }
+
+    pub(crate) fn save_claude_scan(
         &self,
         provider: ProviderId,
         cache: &ClaudeUsageCache,
+        rollup: Option<&Rollup>,
     ) -> Result<()> {
         // A file is clean when its stored offset and event count match; then
         // only events appended past the stored count are written. Anything
@@ -1288,8 +1389,8 @@ impl ProviderStore {
             file.persisted != Some((file.offset, file.entries.len()))
         };
         let stale = self.stale_claude_paths(provider, cache)?;
+        let tx = self.conn.unchecked_transaction()?;
         if !stale.is_empty() || cache.files.values().any(pending) {
-            let tx = self.conn.unchecked_transaction()?;
             {
                 let mut scan = tx.prepare(
                     "INSERT INTO scan_files(provider, path, offset, meta_json)
@@ -1335,6 +1436,7 @@ impl ProviderStore {
                 for (path, file) in cache.files.iter().filter(|(_, file)| pending(file)) {
                     let meta = serde_json::to_string(&ClaudeFileMeta {
                         file_identity: file.file_identity.clone(),
+                        modified_ns: file.modified_ns,
                     })?;
                     scan.execute(params![provider.id(), path, file.offset as i64, meta])?;
                     let first_new = match file.persisted {
@@ -1371,13 +1473,14 @@ impl ProviderStore {
                     }
                 }
             }
-            delete_stale_event_rows(&tx, provider, &stale)?;
-            tx.commit()?;
-            if stale.len() + cache.files.values().filter(|file| pending(file)).count() >= 100 {
-                self.checkpoint_wal()?;
-            }
+            delete_stale_rows(
+                &tx,
+                provider,
+                &stale,
+                &["scan_files", "usage_events", "usage_source_cwd"],
+            )?;
         }
-        self.save_source_cwd(
+        self.write_source_cwd(
             provider,
             cache
                 .files
@@ -1395,6 +1498,17 @@ impl ProviderStore {
             i64::from(cache.version),
             Some(flags.to_string()),
         )?;
+        if let Some(rollup) = rollup {
+            tx.execute(
+                "DELETE FROM usage_hourly WHERE provider = ?1",
+                [provider.id()],
+            )?;
+            self.write_rollup(provider, rollup, None)?;
+        }
+        tx.commit()?;
+        if stale.len() + cache.files.values().filter(|file| pending(file)).count() >= 100 {
+            self.checkpoint_wal();
+        }
         Ok(())
     }
 
@@ -1437,7 +1551,6 @@ impl ProviderStore {
             }
         }
         total_events >= MIN_EVENTS
-            && non_empty_files > 0
             && total_events >= non_empty_files.saturating_mul(MIN_EVENTS_PER_FILE)
     }
 
@@ -1485,12 +1598,7 @@ impl ProviderStore {
     ) -> Result<()> {
         let existing_flags = self.provider_flags(provider)?;
         let flags = flags_json.unwrap_or_else(|| existing_flags.to_string());
-        let fetched = usage_fetched_at.map(|at| at.to_rfc3339()).or_else(|| {
-            self.usage_fetched_at(provider)
-                .ok()
-                .flatten()
-                .map(|at| at.to_rfc3339())
-        });
+        let fetched = usage_fetched_at.map(|at| at.to_rfc3339());
         self.conn.execute(
             "INSERT INTO provider_meta(provider, usage_fetched_at, schema_version, flags_json)
              VALUES(?1, ?2, ?3, ?4)
@@ -1572,10 +1680,20 @@ impl ProviderStore {
         start: NaiveDate,
         end: NaiveDate,
     ) -> Result<u64> {
-        match self.usage_reads(provider)? {
+        self.count_session_paths_from(provider, start, end, &self.usage_reads(provider)?)
+    }
+
+    pub(crate) fn count_session_paths_from(
+        &self,
+        provider: ProviderId,
+        start: NaiveDate,
+        end: NaiveDate,
+        reads: &UsageReads,
+    ) -> Result<u64> {
+        match reads {
             UsageReads::Nothing => return Ok(0),
             UsageReads::CodexAccount(account) => {
-                return self.account_sessions_for(&account, start, end);
+                return self.account_sessions_for(account, start, end);
             }
             UsageReads::Stored => {}
         }
@@ -1648,23 +1766,13 @@ impl ProviderStore {
         let count = query()?.max(0) as u64;
         if self.conn.is_autocommit() && self.db_change_stamp()? == before {
             let mut cache = self.session_path_cache.borrow_mut();
-            if cache.stamp != Some(before) {
-                cache.entries.clear();
-                cache.stamp = Some(before);
+            if cache.entries.len() >= SESSION_PATH_CACHE_CAPACITY {
+                cache.entries.remove(0);
             }
-            if !cache
-                .entries
-                .iter()
-                .any(|((p, s, e), _)| p == provider && s == start_ts && e == end_ts)
-            {
-                if cache.entries.len() >= SESSION_PATH_CACHE_CAPACITY {
-                    cache.entries.remove(0);
-                }
-                cache.entries.push((
-                    (provider.to_owned(), start_ts.to_owned(), end_ts.to_owned()),
-                    count,
-                ));
-            }
+            cache.entries.push((
+                (provider.to_owned(), start_ts.to_owned(), end_ts.to_owned()),
+                count,
+            ));
         } else {
             let mut cache = self.session_path_cache.borrow_mut();
             cache.entries.clear();
@@ -1693,11 +1801,21 @@ impl ProviderStore {
         start: NaiveDate,
         end: NaiveDate,
     ) -> Result<Vec<(String, TokenUsage)>> {
-        match self.usage_reads(provider)? {
+        self.load_model_breakdown_from(provider, start, end, &self.usage_reads(provider)?)
+    }
+
+    pub(crate) fn load_model_breakdown_from(
+        &self,
+        provider: ProviderId,
+        start: NaiveDate,
+        end: NaiveDate,
+        reads: &UsageReads,
+    ) -> Result<Vec<(String, TokenUsage)>> {
+        match reads {
             UsageReads::Nothing => return Ok(Vec::new()),
             UsageReads::CodexAccount(account) => {
                 let mut merged = BTreeMap::<String, TokenUsage>::new();
-                for (model, _, usage) in self.account_daily_for(&account, start, end)? {
+                for (model, _, usage) in self.account_daily_for(account, start, end)? {
                     merged.entry(model).or_default().add(&usage);
                 }
                 return Ok(merged.into_iter().collect());
@@ -1875,8 +1993,18 @@ impl ProviderStore {
             return Ok(());
         }
         let tx = self.conn.unchecked_transaction()?;
+        self.write_source_cwd(provider, rows)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_source_cwd<'a>(
+        &self,
+        provider: ProviderId,
+        rows: impl Iterator<Item = (&'a str, String, &'a str)>,
+    ) -> Result<()> {
         {
-            let mut upsert = tx.prepare(
+            let mut upsert = self.conn.prepare(
                 "INSERT INTO usage_source_cwd(provider, path, session, cwd)
                  VALUES(?1, ?2, ?3, ?4)
                  ON CONFLICT(provider, path) DO UPDATE SET
@@ -1887,7 +2015,6 @@ impl ProviderStore {
                 upsert.execute(params![provider.id(), path, session, cwd])?;
             }
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -1931,10 +2058,20 @@ impl ProviderStore {
         start: NaiveDate,
         end: NaiveDate,
     ) -> Result<Vec<(String, TokenUsage)>> {
-        match self.usage_reads(provider)? {
+        self.load_project_breakdown_from(provider, start, end, &self.usage_reads(provider)?)
+    }
+
+    pub(crate) fn load_project_breakdown_from(
+        &self,
+        provider: ProviderId,
+        start: NaiveDate,
+        end: NaiveDate,
+        reads: &UsageReads,
+    ) -> Result<Vec<(String, TokenUsage)>> {
+        match reads {
             UsageReads::Nothing => return Ok(Vec::new()),
             UsageReads::CodexAccount(account) => {
-                return self.account_projects_for(&account, start, end);
+                return self.account_projects_for(account, start, end);
             }
             UsageReads::Stored => {}
         }
@@ -2033,8 +2170,7 @@ impl ProviderStore {
             return Ok(false);
         }
         let claude = ProviderId::primary(ProviderKind::Claude);
-        self.save_claude_cache(claude, &cache)?;
-        self.save_rollup(claude, &crate::usage::claude_rollup(&cache), None)?;
+        self.save_claude_scan(claude, &cache, Some(&crate::usage::claude_rollup(&cache)))?;
         Ok(true)
     }
 
@@ -2060,7 +2196,7 @@ impl ProviderStore {
 }
 
 /// See [`ProviderStore::usage_reads`].
-enum UsageReads {
+pub(crate) enum UsageReads {
     /// Nothing trustworthy is stored yet.
     Nothing,
     /// The primary Codex instance reads the active account's events.
@@ -2077,23 +2213,6 @@ impl ProviderStore {
         days: &[DailyTokenUsage],
     ) -> Result<()> {
         self.replace_usage_daily_bounded(provider, days, None)
-    }
-
-    pub(crate) fn replace_usage_daily_since(
-        &self,
-        provider: ProviderId,
-        days: &[DailyTokenUsage],
-        since: NaiveDate,
-    ) -> Result<()> {
-        self.replace_usage_daily_bounded(provider, days, Some(since))
-    }
-
-    pub(crate) fn replace_usage_hourly(
-        &self,
-        provider: ProviderId,
-        hours: &[(DateTime<Local>, TokenUsage)],
-    ) -> Result<()> {
-        self.write_usage_hourly(provider, hours)
     }
 
     pub(crate) fn replace_usage_model_daily(
@@ -2227,18 +2346,14 @@ fn openrouter_analytics_key(provider: ProviderId) -> String {
     }
 }
 
-fn delete_stale_file_rows(
+fn delete_stale_rows(
     tx: &rusqlite::Transaction<'_>,
     provider: ProviderId,
     stale: &[String],
+    tables: &[&str],
 ) -> Result<()> {
     let provider = provider.id();
-    for table in [
-        "scan_files",
-        "usage_file_daily",
-        "usage_file_model_daily",
-        "usage_source_cwd",
-    ] {
+    for table in tables {
         let mut delete = tx.prepare(&format!(
             "DELETE FROM {table} WHERE provider = ?1 AND path = ?2"
         ))?;
@@ -2249,30 +2364,13 @@ fn delete_stale_file_rows(
     Ok(())
 }
 
-/// Files that left the cache lose their scan row and all stored events. Events
-/// of retained files are handled per file by `save_claude_cache`.
-fn delete_stale_event_rows(
-    tx: &rusqlite::Transaction<'_>,
-    provider: ProviderId,
-    stale: &[String],
-) -> Result<()> {
-    let provider = provider.id();
-    for table in ["scan_files", "usage_events", "usage_source_cwd"] {
-        let mut delete = tx.prepare(&format!(
-            "DELETE FROM {table} WHERE provider = ?1 AND path = ?2"
-        ))?;
-        for path in stale {
-            delete.execute(params![provider, path])?;
-        }
-    }
-    Ok(())
-}
-
-type ClaudeScanOffsets = BTreeMap<String, (u64, Option<String>)>;
+type ClaudeScanOffsets = BTreeMap<String, (u64, Option<String>, Option<u64>)>;
 
 #[derive(Default, Serialize, Deserialize)]
 struct ClaudeFileMeta {
     file_identity: Option<String>,
+    #[serde(default)]
+    modified_ns: Option<u64>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -2281,9 +2379,9 @@ struct CodexFileMeta {
     filter: crate::usage::RolloutFilter,
     #[serde(default)]
     file_identity: Option<String>,
-    current_model: Option<String>,
     #[serde(default)]
-    fast_service_tier: bool,
+    modified_ns: Option<u64>,
+    current_model: Option<String>,
     #[serde(default)]
     last_usage_signature: Option<String>,
     #[serde(default)]
@@ -2364,7 +2462,6 @@ pub fn with_store<R>(f: impl FnOnce(&mut ProviderStore) -> Result<R>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Timelike;
     use tempfile::tempdir;
 
     fn id(kind: ProviderKind) -> ProviderId {
@@ -2461,12 +2558,12 @@ mod tests {
         let provider = id(ProviderKind::Codex);
         let at = truncate_hour(Local::now());
         let rows = vec![(at, hour_usage(10))];
-        store.replace_usage_hourly(provider, &rows).unwrap();
+        store.write_usage_hourly(provider, &rows).unwrap();
         let before = store.conn.total_changes();
-        store.replace_usage_hourly(provider, &rows).unwrap();
+        store.write_usage_hourly(provider, &rows).unwrap();
         assert_eq!(store.conn.total_changes(), before);
         store
-            .replace_usage_hourly(provider, &[(at, hour_usage(11))])
+            .write_usage_hourly(provider, &[(at, hour_usage(11))])
             .unwrap();
         assert_eq!(store.conn.total_changes(), before + 1);
         let loaded = store.load_usage_hourly(provider, at, at).unwrap();
@@ -2491,7 +2588,7 @@ mod tests {
             )
             .unwrap();
         store
-            .replace_usage_hourly(
+            .write_usage_hourly(
                 id(ProviderKind::Cursor),
                 &[(old, hour_usage(1)), (recent, hour_usage(2))],
             )
@@ -2506,13 +2603,7 @@ mod tests {
     fn hourly_offset_rows_migrate_to_utc_and_range_is_offset_independent() {
         let dir = tempdir().unwrap();
         let store = test_store(&dir.path().join("migrate.sqlite"));
-        let at = Utc::now() - Duration::days(1);
-        let at = at
-            .with_timezone(&Local)
-            .with_minute(0)
-            .and_then(|t| t.with_second(0))
-            .and_then(|t| t.with_nanosecond(0))
-            .unwrap();
+        let at = truncate_hour(Local::now() - Duration::days(1));
         // Legacy format: arbitrary non-UTC offset text.
         let legacy = at
             .with_timezone(&chrono::FixedOffset::east_opt(3 * 3600).unwrap())
@@ -2565,7 +2656,7 @@ mod tests {
                 .replace_usage_model_daily(provider, &[("m".into(), day, hour_usage(1))])
                 .unwrap();
             store
-                .replace_usage_hourly(provider, &[(Local::now(), hour_usage(1))])
+                .write_usage_hourly(provider, &[(Local::now(), hour_usage(1))])
                 .unwrap();
             store
                 .set_meta(&openrouter_analytics_key(provider), "{}")
@@ -2927,6 +3018,17 @@ mod tests {
     }
 
     fn sample_codex_cache() -> UsageCache {
+        let day = DailyTokenUsage {
+            date: Local::now().date_naive(),
+            usage: TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                requests: 1,
+                priced_requests: 1,
+                estimated_cost_microusd: 100,
+                ..Default::default()
+            },
+        };
         UsageCache {
             version: CODEX_CACHE_VERSION,
             pricing_rebuild_needed: false,
@@ -2934,33 +3036,9 @@ mod tests {
                 "sessions/sample.jsonl".into(),
                 CachedSessionFile {
                     offset: 42,
-                    daily: vec![DailyTokenUsage {
-                        date: Local::now().date_naive(),
-                        usage: TokenUsage {
-                            input_tokens: 10,
-                            output_tokens: 5,
-                            requests: 1,
-                            priced_requests: 1,
-                            estimated_cost_microusd: 100,
-                            ..Default::default()
-                        },
-                    }],
+                    daily: vec![day.clone()],
                     current_model: Some("gpt-5".into()),
-                    fast_service_tier: false,
-                    model_daily: BTreeMap::from([(
-                        "gpt-5".into(),
-                        vec![DailyTokenUsage {
-                            date: Local::now().date_naive(),
-                            usage: TokenUsage {
-                                input_tokens: 10,
-                                output_tokens: 5,
-                                requests: 1,
-                                priced_requests: 1,
-                                estimated_cost_microusd: 100,
-                                ..Default::default()
-                            },
-                        }],
-                    )]),
+                    model_daily: BTreeMap::from([("gpt-5".into(), vec![day])]),
                     ..Default::default()
                 },
             )]),
@@ -3341,7 +3419,7 @@ mod tests {
         );
         assert_eq!(
             store.load_claude_scan_offsets(claude).unwrap().unwrap()["/p/a.jsonl"],
-            (10, Some("7:99".into()))
+            (10, Some("7:99".into()), None)
         );
         let before = store.conn.total_changes();
         store.save_claude_cache(claude, &cache).unwrap();
@@ -3428,6 +3506,69 @@ mod tests {
             entries: vec![dummy_claude_entry(); entries],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn claude_scan_commits_offsets_and_hours_together() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("atomic.sqlite"));
+        let provider = id(ProviderKind::Claude);
+        let mut cache = ClaudeUsageCache {
+            version: CLAUDE_CACHE_VERSION,
+            files: BTreeMap::from([("log".into(), cached_claude_file(1))]),
+        };
+        let mut rollup = crate::usage::claude_rollup(&cache);
+        store
+            .save_claude_scan(provider, &cache, Some(&rollup))
+            .unwrap();
+        assert_eq!(hourly_rows(&store).len(), 1);
+        cache.files.clear();
+        rollup = crate::usage::claude_rollup(&cache);
+        store.conn.execute_batch("CREATE TRIGGER fail_hour BEFORE DELETE ON usage_hourly BEGIN SELECT RAISE(ABORT,'fail'); END;").unwrap();
+        assert!(
+            store
+                .save_claude_scan(provider, &cache, Some(&rollup))
+                .is_err()
+        );
+        assert_eq!(
+            store.load_claude_cache(provider).unwrap().files["log"]
+                .entries
+                .len(),
+            1
+        );
+        store.conn.execute_batch("DROP TRIGGER fail_hour").unwrap();
+        store
+            .save_claude_scan(provider, &cache, Some(&rollup))
+            .unwrap();
+        assert!(hourly_rows(&store).is_empty());
+        assert!(store.load_claude_cache(provider).unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn malformed_claude_timestamp_forces_contiguous_rewrite() {
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir.path().join("repair.sqlite"));
+        let provider = id(ProviderKind::Claude);
+        let mut cache = ClaudeUsageCache {
+            version: CLAUDE_CACHE_VERSION,
+            files: BTreeMap::from([("log".into(), cached_claude_file(3))]),
+        };
+        store.save_claude_cache(provider, &cache).unwrap();
+        store
+            .conn
+            .execute("UPDATE usage_events SET ts='bad' WHERE event_ord=1", [])
+            .unwrap();
+        cache = store.load_claude_cache(provider).unwrap();
+        let file = cache.files.get_mut("log").unwrap();
+        assert_eq!(file.entries.len(), 2);
+        file.entries.push(dummy_claude_entry());
+        store.save_claude_cache(provider, &cache).unwrap();
+        assert_eq!(
+            store.load_claude_cache(provider).unwrap().files["log"]
+                .entries
+                .len(),
+            3
+        );
     }
 
     #[test]
@@ -3811,15 +3952,11 @@ mod tests {
 
         assert_plans("base schema");
 
-        // Simulate coexisting secondary/partial indexes from parallel PRs (#106, #118)
-        // plus populated rows + ANALYZE stats and verify both queries keep using the PK.
+        // Check the PK plans with an additional timestamp index and ANALYZE statistics.
         store
             .conn
             .execute_batch(
-                "CREATE INDEX IF NOT EXISTS usage_events_unpriced
-                     ON usage_events(priced_requests)
-                     WHERE requests > 0 AND priced_requests = 0 AND model IS NOT NULL;
-                 CREATE INDEX IF NOT EXISTS usage_events_provider_ts
+                "CREATE INDEX IF NOT EXISTS usage_events_provider_ts
                      ON usage_events(provider, ts);",
             )
             .unwrap();
@@ -4043,26 +4180,19 @@ mod tests {
         }
         e2e_times.sort_by(|a, b| a.total_cmp(b));
         let e2e_median = e2e_times[e2e_times.len() / 2];
-        let stale_before_e2e = {
-            let mut t = Vec::new();
-            for _ in 0..7 {
-                let s = Instant::now();
-                let _ = naive_stale_claude_paths(&e2e_store, claude, &loaded).unwrap();
-                t.push(s.elapsed().as_secs_f64() * 1000.0);
+        let median = |scan: &dyn Fn() -> Vec<String>| {
+            let mut times = [0.0; 7];
+            for elapsed in &mut times {
+                let start = Instant::now();
+                let _ = scan();
+                *elapsed = start.elapsed().as_secs_f64() * 1000.0;
             }
-            t.sort_by(|a, b| a.total_cmp(b));
-            t[t.len() / 2]
+            times.sort_by(f64::total_cmp);
+            times[3]
         };
-        let stale_after_e2e = {
-            let mut t = Vec::new();
-            for _ in 0..7 {
-                let s = Instant::now();
-                let _ = e2e_store.stale_claude_paths(claude, &loaded).unwrap();
-                t.push(s.elapsed().as_secs_f64() * 1000.0);
-            }
-            t.sort_by(|a, b| a.total_cmp(b));
-            t[t.len() / 2]
-        };
+        let stale_before_e2e =
+            median(&|| naive_stale_claude_paths(&e2e_store, claude, &loaded).unwrap());
+        let stale_after_e2e = median(&|| e2e_store.stale_claude_paths(claude, &loaded).unwrap());
         eprintln!(
             "e2e_append_5_of_500x200          [skip] | stale before: {stale_before_e2e:8.3}ms | stale after: {stale_after_e2e:8.3}ms ({:5.1}x) | full save_claude_cache after: {e2e_median:8.3}ms",
             stale_before_e2e / stale_after_e2e
@@ -4147,6 +4277,19 @@ mod tests {
             .unwrap();
         assert_eq!(hourly[&hour].requests, 2);
         assert_eq!(hourly[&hour].input_tokens, 20);
+        let (sessions, detail) = store
+            .hourly_breakdown(claude, hour, hour, &UsageReads::Stored)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sessions, 2);
+        assert_eq!(detail.models[0].2.requests, 2);
+        let previous = hour - Duration::hours(1);
+        let (sessions, detail) = store
+            .hourly_breakdown(claude, previous, previous, &UsageReads::Stored)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sessions, 0);
+        assert!(detail.models.is_empty());
     }
 
     #[test]
@@ -4285,19 +4428,22 @@ mod tests {
             )
             .unwrap();
         store
-            .replace_usage_daily_since(
+            .replace_usage_daily_bounded(
                 cursor,
                 &[day("2026-03-02", 4)],
-                "2026-03-01".parse().unwrap(),
+                Some("2026-03-01".parse().unwrap()),
             )
             .unwrap();
-        let dates: Vec<_> = store
-            .load_usage_daily(cursor, 20_000)
+        let dates = store
+            .conn
+            .prepare("SELECT date, requests FROM usage_daily WHERE provider=?1 ORDER BY date")
             .unwrap()
-            .daily
-            .into_iter()
-            .map(|entry| (entry.date.to_string(), entry.usage.requests))
-            .collect();
+            .query_map([cursor.id()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
         assert_eq!(
             dates,
             vec![("2026-01-01".to_owned(), 1), ("2026-03-02".to_owned(), 4)]
@@ -4351,6 +4497,19 @@ mod tests {
         );
     }
 
+    fn insert_on(conn: &Connection, provider: &str, path: &str, ord: i64, ts: DateTime<Utc>) {
+        conn.execute(
+                "INSERT INTO usage_events(
+                    provider, path, event_ord, ts, message_id, request_id,
+                    is_sidechain, has_speed, input_tokens, cached_input_tokens,
+                    output_tokens, requests, estimated_cost_microusd, priced_requests,
+                    cache_savings_microusd, model
+                 ) VALUES(?1, ?2, ?3, ?4, NULL, NULL, 0, 0, 1, 0, 1, 1, 1, 1, 0, 'claude-sonnet-4-20250514')",
+                params![provider, path, ord, ts.to_rfc3339()],
+            )
+            .unwrap();
+    }
+
     #[test]
     fn claude_count_session_paths_exact_boundaries_and_distinct() {
         let dir = tempdir().unwrap();
@@ -4369,18 +4528,7 @@ mod tests {
         );
 
         let insert_event = |provider: ProviderId, path: &str, ord: i64, ts: DateTime<Utc>| {
-            store
-                .conn
-                .execute(
-                    "INSERT INTO usage_events(
-                        provider, path, event_ord, ts, message_id, request_id,
-                        is_sidechain, has_speed, input_tokens, cached_input_tokens,
-                        output_tokens, requests, estimated_cost_microusd, priced_requests,
-                        cache_savings_microusd, model
-                     ) VALUES(?1, ?2, ?3, ?4, NULL, NULL, 0, 0, 1, 0, 1, 1, 1, 1, 0, 'claude-sonnet-4-20250514')",
-                    params![provider.id(), path, ord, ts.to_rfc3339()],
-                )
-                .unwrap();
+            insert_on(&store.conn, provider.id(), path, ord, ts);
         };
 
         let d0_start = start_of_local_day(day).with_timezone(&Utc);
@@ -4415,27 +4563,11 @@ mod tests {
         insert_event(claude, "/p/gap.jsonl", 1, d2_start + Duration::hours(1));
         // Exact upper boundary of day 0 (= start of day 1): excluded from day 0, included in day 1.
         insert_event(claude, "/p/exact-end.jsonl", 0, d1_start);
-        // Empty-string path edge case inside day 10 (also widens total span to exercise all 3 SQL branches).
+        // Empty-string path edge case inside day 10.
         insert_event(claude, "", 0, d10_start + Duration::minutes(5));
         // Another Claude instance with overlapping paths & timestamps must stay isolated.
         insert_event(claude_alt, "/p/exact-start.jsonl", 0, d0_start);
         insert_event(claude_alt, "/p/other-provider.jsonl", 0, d1_start);
-
-        let reference_count = |provider: ProviderId, start: NaiveDate, end: NaiveDate| -> u64 {
-            let start_ts = start_of_local_day(start).with_timezone(&Utc).to_rfc3339();
-            let end_ts = start_of_local_day(end + Duration::days(1))
-                .with_timezone(&Utc)
-                .to_rfc3339();
-            store
-                .conn
-                .query_row(
-                    "SELECT COUNT(DISTINCT path) FROM usage_events
-                     WHERE provider = ?1 AND +ts >= ?2 AND +ts < ?3",
-                    params![provider.id(), start_ts, end_ts],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap() as u64
-        };
 
         let cases = [
             // Disjoint before / after history
@@ -4449,9 +4581,7 @@ mod tests {
             (day + Duration::days(1), day + Duration::days(1), 1),
             (day + Duration::days(2), day + Duration::days(2), 1),
             (day + Duration::days(10), day + Duration::days(10), 1),
-            // Medium window (< 50% of 11-day span)
             (day, day + Duration::days(2), 4),
-            // Wide partial window (>= 50% of 11-day span, excludes before.jsonl or "")
             (day, day + Duration::days(9), 4),
             (day, day + Duration::days(10), 5),
             (day - Duration::days(1), day + Duration::days(9), 5),
@@ -4462,9 +4592,7 @@ mod tests {
 
         for (start, end, expected) in cases {
             let actual = store.count_session_paths(claude, start, end).unwrap();
-            let naive = reference_count(claude, start, end);
             assert_eq!(actual, expected, "range {start}..={end}");
-            assert_eq!(actual, naive, "mismatch vs naive SQL on {start}..={end}");
         }
 
         // Provider isolation checks.
@@ -4503,23 +4631,6 @@ mod tests {
         let d0_start = start_of_local_day(day).with_timezone(&Utc);
         let d1_start = start_of_local_day(day + Duration::days(1)).with_timezone(&Utc);
         let d5_start = start_of_local_day(day + Duration::days(5)).with_timezone(&Utc);
-
-        let insert_on = |conn: &Connection,
-                         provider: &str,
-                         path: &str,
-                         ord: i64,
-                         ts: DateTime<Utc>| {
-            conn.execute(
-                "INSERT INTO usage_events(
-                    provider, path, event_ord, ts, message_id, request_id,
-                    is_sidechain, has_speed, input_tokens, cached_input_tokens,
-                    output_tokens, requests, estimated_cost_microusd, priced_requests,
-                    cache_savings_microusd, model
-                 ) VALUES(?1, ?2, ?3, ?4, NULL, NULL, 0, 0, 1, 0, 1, 1, 1, 1, 0, 'claude-sonnet-4-20250514')",
-                params![provider, path, ord, ts.to_rfc3339()],
-            )
-            .unwrap();
-        };
 
         // 1. Caller already inside an open transaction: must reuse it cleanly
         // without failing on nested BEGIN or closing the caller's transaction.
@@ -4874,15 +4985,7 @@ mod tests {
         let store = test_store(&dir.path().join("plans.sqlite"));
         store.migrate().unwrap();
 
-        // Other features may index usage_events. A cold count and a cache hit
-        // must both work without changing the database schema.
-        store
-            .conn
-            .execute_batch(
-                "CREATE INDEX IF NOT EXISTS usage_events_unpriced ON usage_events(priced_requests)
-             WHERE requests > 0 AND priced_requests = 0 AND model IS NOT NULL;",
-            )
-            .unwrap();
+        // Neither a cold count nor a cache hit may change the schema.
         let schema_version = || {
             store
                 .conn
@@ -5106,10 +5209,10 @@ mod tests {
                 .join(format!("{}.sqlite", label.replace(' ', "_")));
             let store = open_wal(&db_path);
             let insert_dur = seed_events(&store, claude, num_paths, 100, anchor, dist);
-            store.checkpoint_wal().unwrap();
+            store.checkpoint_wal();
             let bytes = fs::metadata(&db_path).unwrap().len();
             println!(
-                "  DB size: {:.2} MB (+0.00 MB, 0% overhead) | bulk insert: {:.0} ms (+0 ms overhead)",
+                "  DB size: {:.2} MiB | bulk insert: {:.0} ms",
                 bytes as f64 / (1024.0 * 1024.0),
                 insert_dur.as_secs_f64() * 1000.0,
             );
@@ -5310,7 +5413,13 @@ mod tests {
                     )
                     .unwrap();
             }
-            if has_old_event {
+            for (present, ord, ts) in [
+                (has_old_event, 0, &old_ts),
+                (has_recent_event, 1, &recent_ts),
+            ] {
+                if !present {
+                    continue;
+                }
                 store
                     .conn
                     .execute(
@@ -5319,22 +5428,8 @@ mod tests {
                             is_sidechain, has_speed, input_tokens, cached_input_tokens,
                             output_tokens, requests, estimated_cost_microusd, priced_requests,
                             cache_savings_microusd, model
-                         ) VALUES(?1, '/work/recorded.jsonl', 0, ?2, 'm0', 'r0', 0, 0, 10, 0, 2, 1, 0, 0, 0, NULL)",
-                        params![claude.id(), old_ts],
-                    )
-                    .unwrap();
-            }
-            if has_recent_event {
-                store
-                    .conn
-                    .execute(
-                        "INSERT INTO usage_events(
-                            provider, path, event_ord, ts, message_id, request_id,
-                            is_sidechain, has_speed, input_tokens, cached_input_tokens,
-                            output_tokens, requests, estimated_cost_microusd, priced_requests,
-                            cache_savings_microusd, model
-                         ) VALUES(?1, '/work/recorded.jsonl', 1, ?2, 'm1', 'r1', 0, 0, 10, 0, 2, 1, 0, 0, 0, NULL)",
-                        params![claude.id(), recent_ts],
+                         ) VALUES(?1, '/work/recorded.jsonl', ?3, ?2, ?4, ?5, 0, 0, 10, 0, 2, 1, 0, 0, 0, NULL)",
+                        params![claude.id(), ts, ord, format!("m{ord}"),format!("r{ord}")],
                     )
                     .unwrap();
             }
@@ -5348,7 +5443,7 @@ mod tests {
             }
             if has_hourly {
                 store
-                    .replace_usage_hourly(claude, &[(hour, usage.clone())])
+                    .write_usage_hourly(claude, &[(hour, usage.clone())])
                     .unwrap();
             }
 
@@ -5400,10 +5495,10 @@ mod tests {
             .replace_usage_project_daily(codex, &[("/work/app".into(), today, usage.clone())])
             .unwrap();
         store
-            .replace_usage_hourly(secondary, &[(hour, usage.clone())])
+            .write_usage_hourly(secondary, &[(hour, usage.clone())])
             .unwrap();
         store
-            .replace_usage_hourly(codex, &[(hour, usage.clone())])
+            .write_usage_hourly(codex, &[(hour, usage.clone())])
             .unwrap();
 
         // Missing cwd on primary despite secondary/codex having the same path.
@@ -5453,7 +5548,7 @@ mod tests {
 
         // Adding primary's hourly clears it.
         store
-            .replace_usage_hourly(primary, &[(hour, usage.clone())])
+            .write_usage_hourly(primary, &[(hour, usage.clone())])
             .unwrap();
         assert!(!store.claude_rollup_missing(primary).unwrap());
 
@@ -5672,6 +5767,18 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_prune_unknown_providers() {
+        fn measure_prune(store: &ProviderStore, known: &[ProviderId]) -> Vec<u128> {
+            for _ in 0..2 {
+                store.prune_unknown_providers(known).unwrap();
+            }
+            (0..15)
+                .map(|_| {
+                    let start = Instant::now();
+                    store.prune_unknown_providers(known).unwrap();
+                    start.elapsed().as_micros()
+                })
+                .collect()
+        }
         use std::time::Instant;
 
         let dir = tempdir().unwrap();
@@ -5691,7 +5798,7 @@ mod tests {
                 .unwrap();
             println!("[bench] sqlite_version={sqlite_ver}");
             seed_provider_rows(&store, claude.id(), 10, 100, true);
-            store.checkpoint_wal().unwrap();
+            store.checkpoint_wal();
             for _ in 0..3 {
                 store.prune_unknown_providers(&[claude]).unwrap();
             }
@@ -5709,17 +5816,8 @@ mod tests {
         {
             let store = bench_store(&large_path);
             seed_provider_rows(&store, claude.id(), 5_000, 100, true);
-            store.checkpoint_wal().unwrap();
-            for _ in 0..2 {
-                store.prune_unknown_providers(&[claude]).unwrap();
-            }
-            let mut samples = Vec::with_capacity(15);
-            for _ in 0..15 {
-                let start = Instant::now();
-                store.prune_unknown_providers(&[claude]).unwrap();
-                samples.push(start.elapsed().as_micros());
-            }
-            report_timings("large_500k_noop", samples);
+            store.checkpoint_wal();
+            report_timings("large_500k_noop", measure_prune(&store, &[claude]));
 
             // 3. Large DB with deletion: 500k known Claude + unknown provider rows in all tables + meta
             let mut del_samples = Vec::with_capacity(11);
@@ -5767,17 +5865,8 @@ mod tests {
                 .conn
                 .execute("DELETE FROM usage_project_daily", [])
                 .unwrap();
-            store.checkpoint_wal().unwrap();
-            for _ in 0..2 {
-                store.prune_unknown_providers(&known).unwrap();
-            }
-            let mut samples = Vec::with_capacity(15);
-            for _ in 0..15 {
-                let start = Instant::now();
-                store.prune_unknown_providers(&known).unwrap();
-                samples.push(start.elapsed().as_micros());
-            }
-            report_timings("sparse_500k_5providers_noop", samples);
+            store.checkpoint_wal();
+            report_timings("sparse_500k_5providers_noop", measure_prune(&store, &known));
         }
     }
 }

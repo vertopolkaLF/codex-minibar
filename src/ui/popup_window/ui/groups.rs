@@ -28,7 +28,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Transformation, Window, div, px, radians, relative,
 };
 
-fn bar(p: &Palette, remaining: u8, pace: Option<PaceTip>) -> Div {
+pub(super) fn bar(p: &Palette, remaining: u8, pace: Option<PaceTip>) -> Div {
     let color = match remaining {
         0 => p.critical,
         1..=20 => p.caution,
@@ -43,7 +43,7 @@ fn bar(p: &Palette, remaining: u8, pace: Option<PaceTip>) -> Div {
         .child(
             div()
                 .h_full()
-                .w(relative(f32::from(remaining) / 100.))
+                .w(relative(f32::from(remaining.min(100)) / 100.))
                 .rounded(px(3.))
                 .bg(color),
         );
@@ -119,7 +119,7 @@ impl PopupRoot {
                 .cursor_pointer()
                 .on_hover(self.hover_listener(link_id, None, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.account_selection.remove(&anchor);
+                    this.account_selection.insert(anchor, None);
                     if model::provider_tabs(&this.ui).contains(&view) {
                         this.navigate(view, cx);
                     } else {
@@ -182,12 +182,11 @@ impl PopupRoot {
                 }
             }
         }
-        let mut any = false;
-        for metric in ids {
-            let visible = if home {
+        let visible_members = |brick: &str| {
+            if home {
                 if settings.popup_visibility.is_visible_for_group(
                     &group_key,
-                    &metric,
+                    brick,
                     PopupSurface::HomeTab,
                     true,
                 ) {
@@ -202,29 +201,41 @@ impl PopupRoot {
                     .filter(|id| {
                         settings.popup_visibility.is_visible_for_instance(
                             id.id(),
-                            &metric,
+                            brick,
                             surface,
                             true,
                         )
                     })
                     .collect::<Vec<_>>()
-            };
+            }
+        };
+        let wrap = |root: &mut Self,
+                    brick: String,
+                    key: String,
+                    card: AnyElement,
+                    window: &mut Window,
+                    cx: &mut Context<Self>| {
+            if home {
+                root.wrap_editable_home_card(
+                    brick_target.clone(),
+                    brick,
+                    key,
+                    card,
+                    false,
+                    window,
+                    cx,
+                )
+            } else {
+                card
+            }
+        };
+        let mut any = false;
+        for metric in ids {
+            let visible = visible_members(&metric);
             if let Some(quota) = crate::quota::groups::quota(&visible, &self.limits, &metric) {
                 let key = format!("{}-{surface:?}-{metric}", view.key());
                 let card_el = self.group_quota(key.clone(), quota, cx).into_any_element();
-                let card_el = if home {
-                    self.wrap_editable_home_card(
-                        brick_target.clone(),
-                        metric,
-                        key,
-                        card_el,
-                        false,
-                        window,
-                        cx,
-                    )
-                } else {
-                    card_el
-                };
+                let card_el = wrap(self, metric, key, card_el, window, cx);
                 column = column.child(card_el);
                 any = true;
             }
@@ -232,31 +243,7 @@ impl PopupRoot {
         let kind = anchor.kind();
         if crate::quota::history::supported(kind) {
             let history_brick = history_brick_id(kind);
-            let visible: Vec<ProviderId> = if home {
-                if settings.popup_visibility.is_visible_for_group(
-                    &group_key,
-                    &history_brick,
-                    PopupSurface::HomeTab,
-                    true,
-                ) {
-                    members.clone()
-                } else {
-                    Vec::new()
-                }
-            } else {
-                members
-                    .iter()
-                    .copied()
-                    .filter(|id| {
-                        settings.popup_visibility.is_visible_for_instance(
-                            id.id(),
-                            &history_brick,
-                            surface,
-                            true,
-                        )
-                    })
-                    .collect()
-            };
+            let visible = visible_members(&history_brick);
             let series = crate::quota::groups::history_series(&visible, &self.limits);
             if !series.is_empty() {
                 let synthetic = RateLimits {
@@ -273,19 +260,8 @@ impl PopupRoot {
                         window,
                         cx,
                     );
-                    let card_el = if home {
-                        self.wrap_editable_home_card(
-                            brick_target.clone(),
-                            history_brick.clone(),
-                            format!("{}-{surface:?}-{history_brick}", view.key()),
-                            card_el,
-                            false,
-                            window,
-                            cx,
-                        )
-                    } else {
-                        card_el
-                    };
+                    let key = format!("{}-{surface:?}-{history_brick}", view.key());
+                    let card_el = wrap(self, history_brick, key, card_el, window, cx);
                     column = column.child(card_el);
                     any = true;
                 }
@@ -293,52 +269,16 @@ impl PopupRoot {
         }
         if settings.usage_stats_enabled {
             let usage_brick = usage_brick_id(kind);
-            let visible: Vec<ProviderId> = if home {
-                if settings.popup_visibility.is_visible_for_group(
-                    &group_key,
-                    &usage_brick,
-                    PopupSurface::HomeTab,
-                    true,
-                ) {
-                    members
-                        .iter()
-                        .copied()
-                        .filter(|id| ui.usage_stats_provider_enabled(*id))
-                        .collect()
-                } else {
-                    Vec::new()
-                }
-            } else {
-                members
-                    .iter()
-                    .copied()
-                    .filter(|id| {
-                        settings.popup_visibility.is_visible_for_instance(
-                            id.id(),
-                            &usage_brick,
-                            surface,
-                            true,
-                        )
-                    })
-                    .collect()
-            };
+            let mut visible = visible_members(&usage_brick);
+            if home {
+                visible.retain(|id| ui.usage_stats_provider_enabled(*id));
+            }
             if let Some(mut combined) = crate::quota::groups::usage(&visible, &self.limits) {
                 combined.account_id = Some(format!("group:{}", anchor.id()));
                 let card_el =
-                    self.render_group_activity_card(anchor, &visible, &combined, window, cx);
-                let card_el = if home {
-                    self.wrap_editable_home_card(
-                        brick_target.clone(),
-                        usage_brick.clone(),
-                        format!("{}-{surface:?}-{usage_brick}", view.key()),
-                        card_el,
-                        false,
-                        window,
-                        cx,
-                    )
-                } else {
-                    card_el
-                };
+                    self.render_group_activity_card(anchor, Some(&visible), &combined, window, cx);
+                let key = format!("{}-{surface:?}-{usage_brick}", view.key());
+                let card_el = wrap(self, usage_brick, key, card_el, window, cx);
                 column = column.child(card_el);
                 any = true;
             }

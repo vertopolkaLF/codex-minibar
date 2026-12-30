@@ -190,27 +190,39 @@ pub fn publish_limits(limits: &crate::quota::limits::ProviderLimits) {
     }
 }
 
+fn picker_index(key: &str, len: usize, from: Option<usize>) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    let step = match key {
+        "down" => 1,
+        "up" => -1,
+        "pagedown" => 8,
+        "pageup" => -8,
+        _ => return None,
+    };
+    Some(from.map_or(0, |index| index.saturating_add_signed(step).min(last)))
+}
+
 /// Execute a [`Command`] on the GPUI thread.
 pub(crate) async fn handle(command: Command, state: &Arc<AppState>, cx: &mut AsyncApp) {
-    match command {
-        Command::Open => {
-            if focus_existing(&ONBOARDING_WINDOW, cx) || focus_existing(&SETTINGS_WINDOW, cx) {
-                return;
-            }
+    if matches!(
+        &command,
+        Command::Open | Command::SignIn(_) | Command::OpenTaskbar(_) | Command::OpenCommandPalette
+    ) {
+        if focus_existing(&ONBOARDING_WINDOW, cx) {
+            return;
+        }
+        if !focus_existing(&SETTINGS_WINDOW, cx) {
             open_settings_window(Arc::clone(state), cx).await;
         }
+    }
+    match command {
+        Command::Open => {}
         Command::SignIn(provider) => {
-            if focus_existing(&ONBOARDING_WINDOW, cx) {
-                return;
-            }
-            if !focus_existing(&SETTINGS_WINDOW, cx) {
-                open_settings_window(Arc::clone(state), cx).await;
-            }
             let Some(handle) = SETTINGS_WINDOW.with(|slot| *slot.borrow()) else {
                 return;
             };
             let _ = handle.update(cx, |root, window, cx| {
-                root.begin_sign_in(provider, window, cx)
+                root.begin_sign_in(provider, window, cx);
             });
         }
         Command::OpenOnboarding => {
@@ -235,13 +247,10 @@ pub(crate) async fn handle(command: Command, state: &Arc<AppState>, cx: &mut Asy
         #[cfg(windows)]
         Command::HotkeyStatus => with_settings_window(cx, |_, cx| cx.notify()),
         Command::OpenTaskbar(widget) => {
-            if focus_existing(&ONBOARDING_WINDOW, cx) {
-                return;
-            }
-            if !focus_existing(&SETTINGS_WINDOW, cx) {
-                open_settings_window(Arc::clone(state), cx).await;
-            }
             with_settings_window(cx, |root, cx| {
+                if !root.prepare_navigation(cx) {
+                    return;
+                }
                 root.open_tab(nav::Tab::Taskbar, cx);
                 if let Some(widget) = widget {
                     root.open_widget::<widget_list::Taskbar>(widget, cx);
@@ -249,13 +258,11 @@ pub(crate) async fn handle(command: Command, state: &Arc<AppState>, cx: &mut Asy
             });
         }
         Command::OpenCommandPalette => {
-            if focus_existing(&ONBOARDING_WINDOW, cx) {
-                return;
-            }
-            if !focus_existing(&SETTINGS_WINDOW, cx) {
-                open_settings_window(Arc::clone(state), cx).await;
-            }
-            with_settings_window(cx, |root, cx| root.open_tab(nav::Tab::Integrations, cx));
+            with_settings_window(cx, |root, cx| {
+                if root.prepare_navigation(cx) {
+                    root.open_tab(nav::Tab::Integrations, cx);
+                }
+            });
         }
     }
 }

@@ -13,7 +13,6 @@ use crate::providers::support::{ManagedChild as Child, spawn_command};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, TimeZone, Utc};
-use directories::BaseDirs;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -45,10 +44,7 @@ const WHAM_RESET_CREDITS_URL: &str =
 pub mod discovery;
 pub(crate) mod profile_oauth;
 
-/// Removes leftovers of the former temporary sign-in folders.
-pub fn cleanup_abandoned_logins() -> Result<()> {
-    profile_oauth::cleanup_abandoned_logins()
-}
+pub use profile_oauth::cleanup_abandoned_logins;
 
 /// Reads one Codex instance's quota from its own `CODEX_HOME`.
 #[derive(Clone)]
@@ -172,8 +168,8 @@ impl CodexActivator {
             .stderr(Stdio::piped());
         let mut child = spawn_command(command)
             .with_context(|| format!("launch activation through {}", self.executable.display()))?;
-        let stdout = read_activation_pipe(child.stdout.take().expect("piped stdout"));
-        let stderr = read_activation_pipe(child.stderr.take().expect("piped stderr"));
+        let stdout = read_pipe(child.stdout.take().expect("piped stdout"));
+        let stderr = read_pipe(child.stderr.take().expect("piped stderr"));
         let status = crate::providers::support::wait_with_timeout(&mut child, self.timeout)
             .context("wait for Codex activation")?;
         // A launcher can leave a descendant holding a pipe open after it exits.
@@ -194,7 +190,7 @@ impl CodexActivator {
     }
 }
 
-fn read_activation_pipe(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+fn read_pipe(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -255,14 +251,12 @@ impl CodexClient {
         self.provider.is_primary() && self.home.is_none()
     }
 
-    fn oauth_agent(&self) -> Result<ureq::Agent> {
-        if let Some(agent) = self.oauth_agent.get() {
-            return Ok(agent.clone());
-        }
-        let agent = crate::platform::net::native_tls_agent()
-            .timeout(self.timeout)
-            .build();
-        Ok(self.oauth_agent.get_or_init(|| agent).clone())
+    fn oauth_agent(&self) -> &ureq::Agent {
+        self.oauth_agent.get_or_init(|| {
+            crate::platform::net::native_tls_agent()
+                .timeout(self.timeout)
+                .build()
+        })
     }
 
     pub fn with_timeout(mut self, timeout: StdDuration) -> Self {
@@ -289,9 +283,9 @@ impl CodexClient {
     fn read_rate_limits_via_oauth(&self) -> Result<RateLimits> {
         let auth = auth_json_path(self.home.as_deref());
         let credentials = load_oauth_credentials(&auth)?;
-        let mut limits = self.read_credentials(&self.oauth_agent()?, &credentials)?;
+        let mut limits = self.read_credentials(self.oauth_agent(), &credentials)?;
         limits.quota_account = credentials.account_id;
-        limits.account_name = local_account_name(&auth);
+        limits.account_name = credentials.account_name.or(limits.account_name);
         Ok(limits)
     }
 
@@ -300,25 +294,14 @@ impl CodexClient {
         agent: &ureq::Agent,
         credentials: &OAuthCredentials,
     ) -> Result<RateLimits> {
-        let mut request = agent
-            .get(WHAM_USAGE_URL)
-            .set(
-                "Authorization",
-                &format!("Bearer {}", credentials.access_token),
-            )
-            .set("Accept", "application/json")
-            .set(
-                "User-Agent",
-                &format!("Codex-Minibar/{}", env!("CARGO_PKG_VERSION")),
-            );
-        if let Some(account_id) = credentials.account_id.as_deref() {
-            request = request.set("ChatGPT-Account-Id", account_id);
-        }
+        let request = credentials.request(agent, WHAM_USAGE_URL);
         let body = match request.call() {
             Ok(response) => response
                 .into_string()
                 .context("read Codex OAuth usage response")?,
-            Err(ureq::Error::Status(401, _)) => return Err(OAuthUnauthorized.into()),
+            Err(ureq::Error::Status(401, _)) => {
+                bail!("Codex login expired or invalid. Sign in again.")
+            }
             Err(ureq::Error::Status(429, _)) => {
                 return Err(crate::platform::net::rate_limit_error(
                     "Codex usage endpoint is rate limited. Try again in a few minutes.",
@@ -345,30 +328,32 @@ impl CodexClient {
         // `never` / `on-request` remain. Keep `-a never` so rate-limit polls
         // never block on an interactive approval prompt.
         // The app-server refreshes an expired login in CODEX_HOME by itself.
+        let auth = auth_json_path(self.home.as_deref());
+        let before = load_oauth_credentials(&auth).ok();
         let mut child = spawn_codex(
             &self.executable,
             &["-s", "read-only", "-a", "never", "app-server"],
             self.home.as_deref(),
             Stdio::piped(),
         )?;
-        let stderr = child.stderr.take();
+        let stderr = child.stderr.take().map(read_pipe);
         let result = self.exchange(&mut child);
         crate::providers::support::terminate(&mut child);
         let result = match (result, stderr) {
             (Err(error), Some(stderr)) => Err(enrich_with_stderr(error, stderr)),
             (result, _) => result,
         };
-        result.map(|mut limits| {
-            // The account name is a display-only claim from the locally
-            // authenticated Codex session. Never let a missing or malformed
-            // identity token make otherwise valid quota data unavailable.
-            let auth = auth_json_path(self.home.as_deref());
-            limits.account_name = local_account_name(&auth);
-            limits.quota_account = load_oauth_credentials(&auth)
-                .ok()
-                .and_then(|login| login.account_id);
-            limits
-        })
+        let mut limits = result?;
+        let after = load_oauth_credentials(&auth).ok();
+        anyhow::ensure!(
+            same_login(before.as_ref(), after.as_ref()),
+            "Codex account changed during the quota read"
+        );
+        if let Some(login) = after {
+            limits.account_name = login.account_name;
+            limits.quota_account = login.account_id;
+        }
+        Ok(limits)
     }
 
     fn exchange(&self, child: &mut Child) -> Result<RateLimits> {
@@ -462,18 +447,36 @@ struct AuthTokens {
     account_id: Option<String>,
 }
 
-#[derive(Debug)]
-struct OAuthUnauthorized;
-impl std::fmt::Display for OAuthUnauthorized {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Codex login expired or invalid. Sign in again.")
-    }
-}
-impl std::error::Error for OAuthUnauthorized {}
-
 struct OAuthCredentials {
     access_token: String,
     account_id: Option<String>,
+    account_name: Option<String>,
+}
+
+impl OAuthCredentials {
+    fn request(&self, agent: &ureq::Agent, url: &str) -> ureq::Request {
+        let mut request = agent
+            .get(url)
+            .set("Authorization", &format!("Bearer {}", self.access_token))
+            .set("Accept", "application/json")
+            .set(
+                "User-Agent",
+                &format!("Codex-Minibar/{}", env!("CARGO_PKG_VERSION")),
+            );
+        if let Some(account_id) = self.account_id.as_deref() {
+            request = request.set("ChatGPT-Account-Id", account_id);
+        }
+        request
+    }
+}
+
+fn same_login(before: Option<&OAuthCredentials>, after: Option<&OAuthCredentials>) -> bool {
+    match (before, after) {
+        (None, None) => true,
+        (Some(a), Some(b)) if a.account_id.is_some() => a.account_id == b.account_id,
+        (Some(a), Some(b)) => a.access_token == b.access_token,
+        _ => false,
+    }
 }
 
 #[derive(Deserialize)]
@@ -489,31 +492,21 @@ fn load_oauth_credentials(path: &Path) -> Result<OAuthCredentials> {
     let tokens = auth
         .tokens
         .context("Codex auth.json has no OAuth tokens; run `codex login`")?;
-    let access_token = tokens
-        .access_token
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+    let access_token = non_empty(tokens.access_token)
         .context("Codex auth.json has no access token; run `codex login`")?;
-    let account_id = tokens
-        .account_id
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
     Ok(OAuthCredentials {
         access_token,
-        account_id,
+        account_id: non_empty(tokens.account_id),
+        account_name: tokens
+            .id_token
+            .as_deref()
+            .and_then(account_name_from_id_token),
     })
 }
 
 fn auth_json_path(home: Option<&Path>) -> PathBuf {
     home.map_or_else(crate::usage::codex_home, Path::to_path_buf)
         .join("auth.json")
-}
-
-fn local_account_name(auth: &Path) -> Option<String> {
-    let contents = fs::read(auth).ok()?;
-    let auth: AuthFile = serde_json::from_slice(&contents).ok()?;
-    let token = auth.tokens?.id_token?;
-    account_name_from_id_token(&token)
 }
 
 fn account_name_from_id_token(token: &str) -> Option<String> {
@@ -534,21 +527,8 @@ fn fetch_wham_reset_credits(
     agent: &ureq::Agent,
     credentials: &OAuthCredentials,
 ) -> Result<Option<RateLimitResetCreditsSummary>> {
-    let mut request = agent
-        .get(WHAM_RESET_CREDITS_URL)
-        .set(
-            "Authorization",
-            &format!("Bearer {}", credentials.access_token),
-        )
-        .set("Accept", "application/json")
-        .set(
-            "User-Agent",
-            &format!("Codex-Minibar/{}", env!("CARGO_PKG_VERSION")),
-        );
-    if let Some(account_id) = credentials.account_id.as_deref() {
-        request = request.set("ChatGPT-Account-Id", account_id);
-    }
-    let body = request
+    let body = credentials
+        .request(agent, WHAM_RESET_CREDITS_URL)
         .call()
         .context("request Codex reset credits")?
         .into_string()
@@ -572,30 +552,17 @@ pub fn parse_wham_usage(response: &Value, sampled_at: DateTime<Utc>) -> Result<R
     Ok(RateLimits {
         primary,
         secondary: parse_wham_window(rate_limit.get("secondary_window")),
-        primary_usage_amount: None,
-        secondary_usage_amount: None,
         sampled_at,
         primary_window_is_unactivated,
-        secondary_window_is_unactivated: false,
         account_name,
-        login_expires_at: None,
         plan_type: response
             .get("plan_type")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        limit_name: None,
-        secondary_limit_name: None,
         credits: parse_wham_credits(response.get("credits")),
         reset_credits: parse_wham_reset_credits(response.get("rate_limit_reset_credits")),
-        cloud_session_credits: None,
         additional_limits: parse_wham_additional_limits(response.get("additional_rate_limits")),
-        spending: None,
-        openrouter_accounts: Default::default(),
-        opencode_go_keys: Default::default(),
-        quota_account: None,
-        quota_history: Default::default(),
-        legacy_accounts: Default::default(),
-        usage: Default::default(),
+        ..RateLimits::default()
     }
     .normalized(sampled_at))
 }
@@ -639,7 +606,6 @@ fn parse_wham_credits(value: Option<&Value>) -> Credits {
                 .as_str()
                 .map(str::to_owned)
                 .or_else(|| balance.as_f64().map(|value| value.to_string()))
-                .or_else(|| balance.as_i64().map(|value| value.to_string()))
         }),
     }
 }
@@ -729,20 +695,16 @@ fn additional_limit_title(id: &str) -> String {
 }
 
 fn json_u64(value: &Value) -> Option<u64> {
-    value
-        .as_u64()
-        .or_else(|| value.as_i64().and_then(|value| u64::try_from(value).ok()))
-        .or_else(|| {
-            value
-                .as_f64()
-                .and_then(|value| (value >= 0.0).then_some(value as u64))
-        })
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .and_then(|value| (value >= 0.0).then_some(value as u64))
+    })
 }
 
 fn json_i64(value: &Value) -> Option<i64> {
     value
         .as_i64()
-        .or_else(|| value.as_u64().and_then(|value| i64::try_from(value).ok()))
         .or_else(|| value.as_f64().map(|value| value as i64))
 }
 
@@ -774,9 +736,10 @@ fn send_notification(stdin: &mut impl Write, method: &str, params: Value) -> Res
     Ok(())
 }
 
-fn enrich_with_stderr(error: anyhow::Error, mut stderr: impl std::io::Read) -> anyhow::Error {
-    let mut message = String::new();
-    let _ = stderr.read_to_string(&mut message);
+fn enrich_with_stderr(error: anyhow::Error, stderr: mpsc::Receiver<String>) -> anyhow::Error {
+    let message = stderr
+        .recv_timeout(StdDuration::from_secs(1))
+        .unwrap_or_default();
     let message = message.trim();
     if message.is_empty() {
         error
@@ -793,6 +756,7 @@ fn wait_for_response(
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        anyhow::ensure!(!remaining.is_zero(), "Codex app-server response timed out");
         let line = match receiver.recv_timeout(remaining) {
             Ok(line) => line,
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -828,13 +792,8 @@ pub fn parse_rate_limits(
     Ok(RateLimits {
         primary,
         secondary: parse_window(limits.get("secondary")),
-        primary_usage_amount: None,
-        secondary_usage_amount: None,
         sampled_at,
         primary_window_is_unactivated,
-        secondary_window_is_unactivated: false,
-        account_name: None,
-        login_expires_at: None,
         plan_type: limits
             .get("planType")
             .and_then(Value::as_str)
@@ -843,18 +802,9 @@ pub fn parse_rate_limits(
             .get("limitName")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        secondary_limit_name: None,
         credits: parse_credits(limits.get("credits")),
         reset_credits: parse_reset_credits(response.pointer("/result/rateLimitResetCredits")),
-        cloud_session_credits: None,
-        additional_limits: Default::default(),
-        spending: None,
-        openrouter_accounts: Default::default(),
-        opencode_go_keys: Default::default(),
-        quota_account: None,
-        quota_history: Default::default(),
-        legacy_accounts: Default::default(),
-        usage: Default::default(),
+        ..RateLimits::default()
     }
     .normalized(sampled_at))
 }
@@ -944,21 +894,14 @@ fn parse_timestamp(value: Option<&Value>) -> Option<chrono::DateTime<Utc>> {
 }
 
 fn activation_workspace_dir(home: Option<&Path>) -> Result<PathBuf> {
-    let home = match home {
-        Some(home) => home.to_path_buf(),
-        None => BaseDirs::new()
-            .context("resolve home directory")?
-            .home_dir()
-            .join(".codex"),
-    };
+    let home = home.map_or_else(crate::usage::codex_home, Path::to_path_buf);
     let dir = home.join("minibar-activation");
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     Ok(dir)
 }
 
 fn activation_args(workspace: &Path, legacy_effort: bool) -> Vec<String> {
-    // Keep quota activation deterministic and cheap. Do not inherit the
-    // user's interactive model or service tier from ~/.codex/config.toml.
+    // Pin the activation model and effort independently of the interactive defaults.
     let mut args = vec![
         "exec".into(),
         ACTIVATION_PROMPT.into(),
@@ -1117,8 +1060,16 @@ fn settings_copy() -> SettingsCopy {
         cli: crate::i18n::tr("codex-cli"),
         folders: vec![FolderField::binary(
             crate::i18n::tr("codex-cli-folder"),
-            crate::i18n::tr("folder-with-codex-exe-codex-cmd-or-codex-ps1-leave-empty-to-find"),
-            r"C:\Users\you\AppData\Roaming\npm",
+            crate::i18n::tr(if cfg!(windows) {
+                "folder-with-codex-exe-codex-cmd-or-codex-ps1-leave-empty-to-find"
+            } else {
+                "linux-codex-folder-hint"
+            }),
+            if cfg!(windows) {
+                r"C:\Users\you\AppData\Roaming\npm"
+            } else {
+                "/home/you/.local/bin"
+            },
         )],
         config_env: "CODEX_HOME",
         ..SettingsCopy::new(crate::i18n::tr(
@@ -1171,6 +1122,36 @@ mod tests {
         // were killed. Its inherited stderr also must close immediately.
         thread::sleep(StdDuration::from_millis(1100));
         assert!(!shim.with_extension("survived").exists());
+    }
+
+    #[test]
+    fn expired_deadline_rejects_queued_late_response() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(r#"{"method":"ping"}"#.into()).unwrap();
+        tx.send(r#"{"id":1}"#.into()).unwrap();
+        assert!(
+            wait_for_response(&rx, 1, StdDuration::ZERO)
+                .unwrap_err()
+                .to_string()
+                .contains("timed out")
+        );
+    }
+
+    #[test]
+    fn account_switch_cannot_relabel_an_in_flight_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = dir.path().join("auth.json");
+        let read = |id: &str, token: &str| {
+            fs::write(
+                &auth,
+                json!({"tokens":{"account_id":id, "access_token":token}}).to_string(),
+            )
+            .unwrap();
+            load_oauth_credentials(&auth).unwrap()
+        };
+        let a = read("a", "old");
+        assert!(same_login(Some(&a), Some(&read("a", "new"))));
+        assert!(!same_login(Some(&a), Some(&read("b", "new"))));
     }
 
     #[test]

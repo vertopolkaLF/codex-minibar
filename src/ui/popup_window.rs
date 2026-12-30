@@ -88,8 +88,7 @@ pub(crate) enum PopupCommand {
         /// Floating top-edge resizing preserves the original visible bottom.
         fixed_bottom: Option<i32>,
     },
-    /// Another window took the foreground; restore the popup to the top of
-    /// the topmost band if it is visible.
+    /// Apply the current pin or restore the pinned popup above other windows.
     #[cfg(windows)]
     Raise,
     /// Settings/onboarding window requests, executed on the GPUI thread.
@@ -111,7 +110,9 @@ static COMMANDS: LazyLock<CommandChannel> = LazyLock::new(|| {
 });
 
 pub(crate) fn send_command(command: PopupCommand) {
-    let _ = COMMANDS.0.unbounded_send(command);
+    if COMMANDS.0.unbounded_send(command).is_err() {
+        popup::set_lifecycle(false, false);
+    }
 }
 
 /// Publish the latest view state to the renderer. Hidden popups only store
@@ -120,13 +121,12 @@ pub(crate) fn publish_ui(ui: &UiState) {
     send_command(PopupCommand::Publish(Box::new(ui.clone())));
 }
 
-/// Start the GPUI renderer thread. Returns false when it already runs.
+/// Start the GPUI renderer thread. Returns false on failure or a duplicate start.
 pub(crate) fn start(state: Arc<AppState>) -> bool {
     let Some(receiver) = COMMANDS.1.lock().ok().and_then(|mut slot| slot.take()) else {
         return false;
     };
-    ui::start(state, receiver);
-    true
+    ui::start(state, receiver)
 }
 
 /// What a tray click, a taskbar widget, the shortcut and a Stream Deck key

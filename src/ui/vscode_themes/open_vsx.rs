@@ -37,9 +37,14 @@ pub struct Extension {
     /// Extension logo, when the package ships one.
     pub icon_url: Option<String>,
     download_url: String,
+    pub(crate) theme_count: Option<usize>,
 }
 
 impl Extension {
+    pub(crate) fn version_key(&self) -> String {
+        format!("{}@{}", self.key(), self.version)
+    }
+
     /// `namespace.name`, the prefix of every theme id it installs.
     pub fn key(&self) -> String {
         format!("{}.{}", self.namespace, self.name).to_lowercase()
@@ -171,7 +176,6 @@ pub fn search(query: &str) -> Result<Vec<Extension>> {
             let download_url = raw
                 .files
                 .download
-                .clone()
                 .filter(|url| url.starts_with("https://"))?;
             Some(Extension {
                 display_name: raw
@@ -186,6 +190,7 @@ pub fn search(query: &str) -> Result<Vec<Extension>> {
                 verified: raw.verified,
                 icon_url: raw.files.icon.filter(|url| url.starts_with("https://")),
                 download_url,
+                theme_count: None,
             })
         })
         .collect::<Vec<_>>();
@@ -216,20 +221,24 @@ fn color_theme_extensions(extensions: Vec<Extension>) -> Vec<Extension> {
     });
     extensions
         .into_iter()
-        .zip(verdicts.into_iter().chain(std::iter::repeat(true)))
-        .filter_map(|(extension, keep)| keep.then_some(extension))
+        .zip(verdicts.into_iter().chain(std::iter::repeat((true, None))))
+        .filter_map(|(mut extension, (keep, count))| {
+            extension.theme_count = count;
+            keep.then_some(extension)
+        })
         .take(PAGE_SIZE)
         .collect()
 }
 
 /// Verdicts per package version; manifests never change once published.
-fn manifest_verdicts() -> &'static Mutex<HashMap<String, bool>> {
-    static VERDICTS: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+type ManifestVerdicts = Mutex<HashMap<String, (bool, Option<usize>)>>;
+fn manifest_verdicts() -> &'static ManifestVerdicts {
+    static VERDICTS: OnceLock<ManifestVerdicts> = OnceLock::new();
     VERDICTS.get_or_init(Default::default)
 }
 
-fn contributes_color_themes(extension: &Extension) -> bool {
-    let key = extension.download_url.clone();
+fn contributes_color_themes(extension: &Extension) -> (bool, Option<usize>) {
+    let key = extension.version_key();
     let known = manifest_verdicts()
         .lock()
         .ok()
@@ -239,13 +248,16 @@ fn contributes_color_themes(extension: &Extension) -> bool {
     }
     // The manifest sits beside the package: `.../<version>/file/package.json`.
     let Some((base, _)) = extension.download_url.rsplit_once('/') else {
-        return true;
+        return (true, None);
     };
     let url = format!("{base}/package.json");
     // One retry: a flaky connection drops the odd request out of the burst.
-    let verdict = (0..2)
-        .find_map(|_| fetch_manifest(&url))
-        .map(|manifest| manifest.contributes.is_color_theme());
+    let verdict = (0..2).find_map(|_| fetch_manifest(&url)).map(|manifest| {
+        (
+            manifest.contributes.is_color_theme(),
+            Some(manifest.contributes.themes.len()),
+        )
+    });
     match verdict {
         Some(verdict) => {
             if let Ok(mut verdicts) = manifest_verdicts().lock() {
@@ -253,7 +265,7 @@ fn contributes_color_themes(extension: &Extension) -> bool {
             }
             verdict
         }
-        None => !looks_like_icon_pack(extension),
+        None => (!looks_like_icon_pack(extension), None),
     }
 }
 
@@ -312,9 +324,27 @@ pub fn fetch_icon(url: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
-
     use super::*;
+
+    #[test]
+    fn preview_identity_changes_when_the_package_is_updated() {
+        let mut extension = Extension {
+            namespace: "Publisher".into(),
+            name: "Example".into(),
+            version: "1".into(),
+            display_name: "Example".into(),
+            description: String::new(),
+            download_count: 0,
+            verified: false,
+            icon_url: None,
+            download_url: String::new(),
+            theme_count: Some(2),
+        };
+        let v1 = extension.version_key();
+        extension.version = "2".into();
+        assert_eq!(extension.key(), "publisher.example");
+        assert_ne!(extension.version_key(), v1);
+    }
 
     /// Live registry round trip without touching the installed library:
     /// `cargo test --lib open_vsx -- --ignored`.
@@ -326,18 +356,7 @@ mod tests {
             .iter()
             .find(|extension| extension.key() == "zhuangtongfa.material-theme")
             .expect("One Dark Pro is listed");
-        let response = agent().get(&extension.download_url).call().unwrap();
-        let mut bytes = Vec::new();
-        response.into_reader().read_to_end(&mut bytes).unwrap();
-        let themes = super::super::themes_from_vsix(
-            &bytes,
-            ThemeSource::OpenVsx {
-                namespace: extension.namespace.clone(),
-                name: extension.name.clone(),
-                version: extension.version.clone(),
-            },
-        )
-        .unwrap();
+        let themes = download(extension).unwrap();
         assert!(themes.len() >= 3);
         assert!(themes.iter().all(|theme| theme.kind.is_dark()));
         assert!(themes[0].color("editor.background").is_some());

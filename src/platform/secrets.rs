@@ -1,8 +1,5 @@
-//! Small Windows-user-scoped secret store for values entered in Settings.
-//!
-//! Secrets are kept outside the TOML settings file and are protected with
-//! DPAPI. The plaintext only exists for the duration of a provider request or
-//! an explicit save operation.
+//! User-scoped provider secrets, kept outside TOML settings and protected
+//! by DPAPI on Windows or the Linux keyring module.
 
 use std::{
     collections::BTreeMap,
@@ -67,11 +64,7 @@ pub fn load(name: &str) -> Result<Option<String>> {
         let _guard = operation_guard()?;
         read_encoded(&crate::platform::paths::secrets()?, name)?
     };
-    encoded
-        .as_deref()
-        .map(decode)
-        .transpose()
-        .map(Option::flatten)
+    encoded.as_deref().map(decode).transpose()
 }
 
 /// Whether `name` holds a readable, non-blank value.
@@ -96,18 +89,14 @@ pub(crate) fn prepare_save(changes: &[(String, Option<String>)]) -> Result<()> {
 
 #[cfg(all(test, windows))]
 fn load_from(path: &Path, name: &str) -> Result<Option<String>> {
-    read_encoded(path, name)?
-        .as_deref()
-        .map(decode)
-        .transpose()
-        .map(Option::flatten)
+    read_encoded(path, name)?.as_deref().map(decode).transpose()
 }
 
 fn read_encoded(path: &Path, name: &str) -> Result<Option<String>> {
     Ok(read_secret_file(path)?.and_then(|mut file| file.values.remove(name)))
 }
 
-fn decode(encoded: &str) -> Result<Option<String>> {
+fn decode(encoded: &str) -> Result<String> {
     let protected = STANDARD
         .decode(encoded)
         .context("decode protected provider secret")?;
@@ -116,7 +105,6 @@ fn decode(encoded: &str) -> Result<Option<String>> {
     (!value.trim().is_empty())
         .then_some(value)
         .ok_or_else(|| anyhow::anyhow!("provider secret is empty"))
-        .map(Some)
 }
 
 /// Previous ciphertext for a set of secret names. Restores the exact stored
@@ -140,9 +128,13 @@ impl EncodedRollback {
             Ok(()) => Ok(()),
             Err(error) => match self.restore() {
                 Ok(()) => Err(error),
-                Err(rollback_error) => Err(anyhow::anyhow!(
-                    "could not save settings ({error:#}); restoring the protected key also failed ({rollback_error:#})"
-                )),
+                Err(rollback_error) => Err(anyhow::Error::msg(crate::i18n::format(
+                    "could-not-save-provider-settings-error-restoring-its-previous-cre",
+                    &[
+                        ("error", format!("{error:#}")),
+                        ("rollback_error", format!("{rollback_error:#}")),
+                    ],
+                ))),
             },
         }
     }
@@ -189,7 +181,7 @@ pub fn save(name: &str, value: Option<&str>) -> Result<()> {
 }
 
 /// Applies several secret changes through one protected-file replacement.
-/// Validation and DPAPI encryption happen before the existing file changes,
+/// Validation and encryption happen before the existing file changes,
 /// so account-level edits cannot leave only part of their keys updated.
 pub fn save_many(changes: &[(String, Option<String>)]) -> Result<()> {
     prepare_save(changes)?;
@@ -253,7 +245,6 @@ fn read_secret_file(path: &Path) -> Result<Option<SecretFile>> {
 fn restore_encoded_to(path: &Path, rollback: &EncodedRollback) -> Result<()> {
     let mut file = read_secret_file(path)?.unwrap_or_default();
     let mut conflict = false;
-    let mut changed = false;
     let mut restored = Vec::new();
     for (((name, encoded), (_, applied)), expected_generation) in rollback
         .entries
@@ -267,7 +258,6 @@ fn restore_encoded_to(path: &Path, rollback: &EncodedRollback) -> Result<()> {
             conflict = true;
             continue;
         }
-        changed = true;
         restored.push(name);
         match encoded {
             Some(encoded) => {
@@ -278,7 +268,7 @@ fn restore_encoded_to(path: &Path, rollback: &EncodedRollback) -> Result<()> {
             }
         }
     }
-    if changed {
+    if !restored.is_empty() {
         commit_secret_file(path, &file)?;
         advance_generations(path, restored);
     }
@@ -299,13 +289,11 @@ fn commit_secret_file(path: &Path, file: &SecretFile) -> Result<()> {
         return Ok(());
     }
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("create provider secrets directory {}", parent.display()))?;
-    }
     let parent = path
         .parent()
         .context("provider secrets path has no parent directory")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("create provider secrets directory {}", parent.display()))?;
     let encoded = serde_json::to_vec_pretty(file).context("serialize provider secrets")?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent).with_context(|| {
         format!(
@@ -330,15 +318,30 @@ fn commit_secret_file(path: &Path, file: &SecretFile) -> Result<()> {
 /// characters, e.g. `sk-or-v1-…7c1e`. Never reveals the rest of the value.
 pub fn masked_hint(value: &str) -> String {
     let value = value.trim();
-    let tail: String = {
-        let chars: Vec<char> = value.chars().collect();
-        chars[chars.len().saturating_sub(4)..].iter().collect()
-    };
     let prefix = ["sk-or-v1-", "sk-or-", "sk-"]
         .into_iter()
-        .find(|prefix| value.starts_with(prefix) && value.len() > prefix.len() + 4)
+        .find(|prefix| value.starts_with(prefix))
         .unwrap_or("");
-    format!("{prefix}…{tail}")
+    let mut suffix = value[prefix.len()..].char_indices().rev();
+    let Some((start, _)) = suffix.nth(3).filter(|_| suffix.next().is_some()) else {
+        return "\u{2026}".to_owned();
+    };
+    format!("{prefix}\u{2026}{}", &value[prefix.len() + start..])
+}
+
+#[test]
+fn hints_never_show_an_entire_short_secret_or_suffix() {
+    for value in [
+        "",
+        "abcd",
+        "sk-abcd",
+        "sk-or-v1-1234",
+        "sk-\u{430}\u{431}\u{432}\u{433}",
+    ] {
+        assert_eq!(masked_hint(value), "\u{2026}");
+    }
+    assert_eq!(masked_hint(" sk-or-v1-abcde "), "sk-or-v1-\u{2026}bcde");
+    assert_eq!(masked_hint("abcde"), "\u{2026}bcde");
 }
 
 /// Checks whether a protected secret with the given logical-name prefix is
@@ -347,11 +350,9 @@ pub fn contains_prefix(prefix: &str) -> bool {
     let Ok(path) = crate::platform::paths::secrets() else {
         return false;
     };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return false;
-    };
-    serde_json::from_str::<SecretFile>(&raw)
+    read_secret_file(&path)
         .ok()
+        .flatten()
         .is_some_and(|file| file.values.keys().any(|name| name.starts_with(prefix)))
 }
 
@@ -394,12 +395,10 @@ fn protect(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(not(windows))]
-fn protect(data: &[u8]) -> Result<Vec<u8>> {
-    crate::platform::linux::keyring::protect(data)
-}
+use crate::platform::linux::keyring::{protect, unprotect};
 
 #[cfg(windows)]
-fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptUnprotectData},
@@ -413,6 +412,7 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
         cbData: 0,
         pbData: std::ptr::null_mut(),
     };
+    // SAFETY: both blobs are initialized, with input borrowed across the call.
     let succeeded = unsafe {
         CryptUnprotectData(
             &input,
@@ -430,15 +430,15 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
             std::io::Error::last_os_error()
         );
     }
-    let plaintext =
-        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    // SAFETY: DPAPI returned cbData readable bytes on success.
+    let plaintext = if output.cbData == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() }
+    };
+    // SAFETY: DPAPI transfers ownership of this LocalAlloc buffer to the caller.
     unsafe { LocalFree(output.pbData.cast()) };
     Ok(plaintext)
-}
-
-#[cfg(not(windows))]
-fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
-    crate::platform::linux::keyring::unprotect(data)
 }
 
 #[cfg(all(test, windows))]

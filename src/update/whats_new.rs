@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ureq::Agent;
 
-use crate::i18n::Language;
+use crate::i18n::{Language, locale_tag};
 use crate::settings::Settings;
 use crate::surfaces::notifications::{Notification, NotificationAction, NotificationKind, notify};
 use crate::update::release_summary::{Block, Content, is_release_relative, parse};
@@ -52,23 +52,6 @@ pub enum Fetched {
 // ---------------------------------------------------------------------------
 // Fetching
 // ---------------------------------------------------------------------------
-
-/// Content file name for a language; every language falls back to English.
-fn locale_tag(language: Language) -> &'static str {
-    match language.resolved() {
-        Language::Russian => "ru",
-        Language::BrazilianPortuguese => "pt-BR",
-        Language::Spanish => "es",
-        Language::SimplifiedChinese => "zh-CN",
-        Language::TraditionalChinese => "zh-TW",
-        Language::Japanese => "ja",
-        Language::German => "de",
-        Language::French => "fr",
-        Language::Korean => "ko-KR",
-        Language::Turkish => "tr",
-        Language::English | Language::Auto => "en",
-    }
-}
 
 pub fn release_url(version: &str) -> String {
     format!("{}/tag/v{version}", crate::update::RELEASES_URL)
@@ -196,6 +179,7 @@ fn decode_image(bytes: &[u8]) -> Option<gpui::RenderImage> {
 struct State {
     seen_version: Option<String>,
     /// When the current version's summary first went unseen.
+    pending_version: Option<String>,
     pending_since: Option<DateTime<Utc>>,
 }
 
@@ -219,7 +203,7 @@ pub fn mark_seen(version: &str) {
             &path,
             &State {
                 seen_version: Some(version.to_string()),
-                pending_since: None,
+                ..Default::default()
             },
         )
     });
@@ -275,34 +259,25 @@ fn notification(content: Content) -> Notification {
 pub fn show_on_demand() {
     let spawned = thread::Builder::new().name("whats-new".into()).spawn(|| {
         let version = crate::update::current_version().to_string();
-        match fetch(&version, crate::i18n::current_language()) {
-            Ok(Fetched::Ready(content)) => notify(notification(content)),
-            Ok(Fetched::Missing) => notify(
-                Notification::new(
-                    NotificationKind::Info,
-                    crate::i18n::tr("what-s-new"),
-                    crate::i18n::tr("no-summary-for-this-version"),
-                )
-                .with_action(
-                    crate::i18n::tr("full-release-notes"),
-                    NotificationAction::OpenUrl(release_url(&version)),
-                ),
-            ),
+        let (kind, message) = match fetch(&version, crate::i18n::current_language()) {
+            Ok(Fetched::Ready(content)) => return notify(notification(content)),
+            Ok(Fetched::Missing) => (NotificationKind::Info, "no-summary-for-this-version"),
             Err(error) => {
                 crate::platform::logger::info(format!("What's new fetch failed: {error:#}"));
-                notify(
-                    Notification::new(
-                        NotificationKind::Warning,
-                        crate::i18n::tr("what-s-new"),
-                        crate::i18n::tr("couldn-t-load-what-s-new"),
-                    )
-                    .with_action(
-                        crate::i18n::tr("full-release-notes"),
-                        NotificationAction::OpenUrl(release_url(&version)),
-                    ),
-                );
+                (NotificationKind::Warning, "couldn-t-load-what-s-new")
             }
-        }
+        };
+        notify(
+            Notification::new(
+                kind,
+                crate::i18n::tr("what-s-new"),
+                crate::i18n::tr(message),
+            )
+            .with_action(
+                crate::i18n::tr("full-release-notes"),
+                NotificationAction::OpenUrl(release_url(&version)),
+            ),
+        );
     });
     if let Err(error) = spawned {
         eprintln!("could not load what's new: {error}");
@@ -340,11 +315,16 @@ fn run(onboarding_completed: bool) {
         }
         Decision::Show => {}
     }
-    let pending_since = match state.as_ref().and_then(|state| state.pending_since) {
+    let pending_since = match state
+        .as_ref()
+        .filter(|s| s.pending_version.as_deref() == Some(version.as_str()))
+        .and_then(|s| s.pending_since)
+    {
         Some(since) => since,
         None => {
             let since = Utc::now();
             let state = state.get_or_insert_with(State::default);
+            state.pending_version = Some(version.clone());
             state.pending_since = Some(since);
             if let Err(error) = save_state(&path, state) {
                 eprintln!("failed to save what's new state: {error:#}");
@@ -393,7 +373,7 @@ mod tests {
         let current = semver::Version::new(1, 2, 0);
         let seen = |version: &str| State {
             seen_version: Some(version.into()),
-            pending_since: None,
+            ..Default::default()
         };
         assert_eq!(decide(None, false, &current), Decision::Skip);
         assert_eq!(decide(None, true, &current), Decision::Show);
@@ -413,6 +393,7 @@ mod tests {
         let path = directory.path().join("whats-new.json");
         let state = State {
             seen_version: Some("1.2.0".into()),
+            pending_version: Some("1.3.0".into()),
             pending_since: Some(Utc::now()),
         };
         save_state(&path, &state).unwrap();

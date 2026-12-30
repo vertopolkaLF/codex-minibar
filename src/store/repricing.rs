@@ -378,15 +378,10 @@ impl ProviderStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::Connection;
     use serde_json::json;
     use std::fs;
 
-    fn store() -> ProviderStore {
-        let store = ProviderStore::from_conn(Connection::open_in_memory().unwrap());
-        store.migrate().unwrap();
-        store
-    }
+    use crate::store::memory_store as store;
 
     fn pricer() -> impl Fn(ProviderKind, &str, RequestTokens) -> Option<(u64, u64)> {
         pricing::test_pricer(&json!({

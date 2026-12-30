@@ -52,12 +52,8 @@ struct LegacyProviders {
 struct LegacyProfile {
     id: String,
     name: String,
-    #[serde(default = "enabled_by_default")]
+    #[serde(default = "super::default_true")]
     enabled: bool,
-}
-
-fn enabled_by_default() -> bool {
-    true
 }
 
 #[derive(Clone, Deserialize)]
@@ -78,11 +74,10 @@ struct LegacyPopupVisibility {
 struct LegacyV38 {
     providers: LegacyProviders,
     popup_order: Vec<String>,
-    popup_right_column: Option<Vec<String>>,
     popup_home_order: Vec<LegacyHomeWidget>,
     popup_home_right_column: Option<Vec<LegacyHomeWidget>>,
     popup_visibility: LegacyPopupVisibility,
-    show_accounts_as_tabs: bool,
+    popup_right_column: Option<Vec<String>>,
     automatic_activation: bool,
     usage_stats_excluded_providers: Vec<String>,
     codex_path: Option<PathBuf>,
@@ -101,7 +96,7 @@ struct LegacyV38 {
 }
 
 /// Keys that only existed before instances.
-const LEGACY_KEYS: &[&str] = &[
+pub(super) const LEGACY_KEYS: &[&str] = &[
     "providers",
     "popup_order",
     "popup_right_column",
@@ -144,7 +139,22 @@ fn to_value<T: Serialize>(value: &T) -> Result<toml::Value> {
 }
 
 pub(super) fn migrate_to_instances(document: &mut toml::Value) -> Result<()> {
-    let legacy: LegacyV38 = document.clone().try_into().unwrap_or_default();
+    let legacy: LegacyV38 = match document.clone().try_into() {
+        Ok(legacy) => legacy,
+        Err(_) => {
+            // Isolate malformed sections so unrelated preferences cannot erase accounts.
+            let mut fields = document
+                .as_table()
+                .context("settings root must be a table")?
+                .clone();
+            fields.retain(|key, value| {
+                let mut probe = toml::map::Map::new();
+                probe.insert(key.to_owned(), value.clone());
+                toml::Value::Table(probe).try_into::<LegacyV38>().is_ok()
+            });
+            toml::Value::Table(fields).try_into()?
+        }
+    };
     let root = document
         .as_table_mut()
         .context("settings root must be a TOML table")?;
@@ -288,13 +298,13 @@ fn instances_from_legacy(legacy: &LegacyV38) -> Migrated {
             }
             ProviderKind::OpenRouter => {
                 let mut accounts = legacy.openrouter_accounts.iter();
+                let first = accounts
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(OpenRouterAccount::legacy);
                 instances.push(ProviderInstance {
-                    openrouter: Some(
-                        accounts
-                            .next()
-                            .cloned()
-                            .unwrap_or_else(OpenRouterAccount::legacy),
-                    ),
+                    name: first.name.clone(),
+                    openrouter: Some(first),
                     ..base.clone()
                 });
                 for account in accounts {
@@ -440,62 +450,62 @@ fn codex_secret(id: &str) -> String {
 
 /// Moves saved sign-in sessions into the instances' config folders, where the
 /// CLI keeps and refreshes them from now on. Pasted Claude credentials stay in
-/// protected storage as manual credentials. `load` and `forget` reach the
+/// protected storage as manual credentials. `load` and `defer_removal` reach the
 /// former secrets, `legacy_openrouter_key` says whether a pre-accounts key is
 /// stored, and `folder` names an instance's managed folder. Returns whether
 /// settings changed.
 pub(crate) fn finish_instance_migration(
     settings: &mut Settings,
-    load: impl Fn(&str) -> Option<String>,
-    forget: impl Fn(&str),
+    load: impl Fn(&str) -> Result<Option<String>>,
+    mut defer_removal: impl FnMut(&str),
     legacy_openrouter_key: bool,
     folder: impl Fn(&ProviderInstance) -> Result<PathBuf>,
 ) -> bool {
-    let mut changed = false;
+    let retries = std::mem::take(&mut settings.pending_session_migrations);
+    let mut changed = !retries.is_empty();
     for instance in &mut settings.instances {
-        if instance.is_primary() {
+        if instance.is_primary() || (!retries.is_empty() && !retries.contains(&instance.id)) {
             continue;
         }
-        let exported = match instance.driver {
-            ProviderKind::Claude => {
-                let secret = claude_secret(&instance.id);
-                let Some(raw) = load(&secret) else {
-                    continue;
-                };
-                // Sign-in sessions are JSON; pasted tokens and cookies are not.
-                if !raw.trim_start().starts_with('{') {
-                    continue;
-                }
-                folder(instance)
-                    .and_then(|folder| export_claude_session(&folder, &raw))
-                    .map(|()| secret)
-            }
-            ProviderKind::Codex => {
-                let secret = codex_secret(&instance.id);
-                let Some(raw) = load(&secret) else {
-                    continue;
-                };
-                folder(instance)
-                    .and_then(|folder| export_codex_session(&folder, &raw))
-                    .map(|()| secret)
-            }
+        let secret = match instance.driver {
+            ProviderKind::Claude => claude_secret(&instance.id),
+            ProviderKind::Codex => codex_secret(&instance.id),
             _ => continue,
         };
-        match exported {
-            Ok(secret) => {
+        let result = load(&secret).and_then(|raw| {
+            let Some(raw) = raw else { return Ok(false) };
+            if instance.driver == ProviderKind::Claude {
+                if !raw.trim_start().starts_with('{') {
+                    return Ok(false);
+                }
+                export_claude_session(&folder(instance)?, &raw)?;
+            } else {
+                export_codex_session(&folder(instance)?, &raw)?;
+            }
+            Ok(true)
+        });
+        match result {
+            Ok(true) => {
                 instance.source = InstanceSource::ConfigFolder { path: None };
-                forget(&secret);
+                defer_removal(&secret);
                 changed = true;
             }
-            Err(error) => crate::platform::logger::info(format!(
-                "Could not move the {} login for {} into its folder: {error:#}",
-                instance.driver.display_name(),
-                instance.display_name()
-            )),
+            Ok(false) => {}
+            Err(error) => {
+                settings
+                    .pending_session_migrations
+                    .push(instance.id.clone());
+                changed = true;
+                crate::platform::logger::info(format!(
+                    "Will retry login migration for {}: {error:#}",
+                    instance.id
+                ));
+            }
         }
     }
     // Before accounts existed, a lone OpenRouter key was implied; keep it.
-    if legacy_openrouter_key
+    if retries.is_empty()
+        && legacy_openrouter_key
         && !settings.instances.iter().any(|instance| {
             instance
                 .openrouter
@@ -518,18 +528,19 @@ pub(crate) fn finish_instance_migration(
 fn write_private(folder: &std::path::Path, file: &str, contents: &[u8]) -> Result<()> {
     std::fs::create_dir_all(folder).with_context(|| format!("create {}", folder.display()))?;
     let target = folder.join(file);
-    if target.exists() {
-        // Never overwrite a login the CLI already keeps there.
-        return Ok(());
-    }
     let mut temporary =
         tempfile::NamedTempFile::new_in(folder).context("create temporary login file")?;
     use std::io::Write;
     temporary.write_all(contents)?;
     temporary.as_file().sync_all()?;
-    temporary
-        .persist(&target)
-        .with_context(|| format!("write {}", target.display()))?;
+    if let Err(error) = temporary.persist_noclobber(&target) {
+        // An identical file is a retry after a failed settings commit.
+        if error.error.kind() != std::io::ErrorKind::AlreadyExists
+            || std::fs::read(&target)? != contents
+        {
+            return Err(error).with_context(|| format!("write {}", target.display()));
+        }
+    }
     Ok(())
 }
 
@@ -572,7 +583,6 @@ pub(super) fn heal_legacy_tray_widgets(document: &mut toml::Value) -> bool {
         return false;
     };
     let mut changed = false;
-    let mut healed = Vec::with_capacity(widgets.len());
     for (index, value) in widgets.iter_mut().enumerate() {
         let Some(widget) = value.as_table_mut() else {
             changed = true;
@@ -595,10 +605,9 @@ pub(super) fn heal_legacy_tray_widgets(document: &mut toml::Value) -> bool {
             widget.remove("metric");
             changed = true;
         }
-        healed.push(value.clone());
     }
     if changed {
-        *widgets = healed;
+        widgets.retain(toml::Value::is_table);
     }
     changed
 }
@@ -621,21 +630,15 @@ fn convert_legacy_tray_widget(widget: &mut toml::map::Map<String, toml::Value>, 
         .unwrap_or_else(|| toml::Value::String("status".into()));
     let fixed_color = widget.remove("fixed_color");
     widget.remove("metric");
-    let primary = match provider.as_str() {
-        "claude" => "claude.session",
-        "cursor" => "cursor.auto",
-        "openrouter" => "openrouter.limit",
-        _ => "codex.session",
-    };
-    let secondary = match provider.as_str() {
-        "claude" => "claude.weekly",
-        "cursor" => "cursor.auto",
-        "openrouter" => "openrouter.limit",
-        _ => "codex.weekly",
+    let (primary, secondary) = match provider.as_str() {
+        "claude" => ("claude.session", "claude.weekly"),
+        "cursor" => ("cursor.auto", "cursor.auto"),
+        "openrouter" => ("openrouter.limit", "openrouter.limit"),
+        _ => ("codex.session", "codex.weekly"),
     };
     let metric_ids: Vec<&str> = match source.as_str() {
         "primary" | "primary_reset" => vec![primary],
-        "secondary" => vec![secondary],
+        "secondary" | "secondary_reset" => vec![secondary],
         _ if primary == secondary => vec![primary],
         _ => vec![primary, secondary],
     };
@@ -665,7 +668,7 @@ fn convert_legacy_tray_widget(widget: &mut toml::map::Map<String, toml::Value>, 
     widget.insert("indicators".into(), toml::Value::Array(indicators));
     if !widget.contains_key("presentation") {
         let presentation = match source.as_str() {
-            "primary_reset" => "reset_time",
+            "primary_reset" | "secondary_reset" => "reset_time",
             "primary" | "secondary" => "number",
             _ => "stacked_numbers",
         };
@@ -678,20 +681,16 @@ fn convert_legacy_tray_widget(widget: &mut toml::map::Map<String, toml::Value>, 
 
 pub(super) fn migrate(document: &mut toml::Value, mut version: u32) -> Result<()> {
     while version < SETTINGS_VERSION {
+        let root = document
+            .as_table_mut()
+            .context("settings root must be a TOML table")?;
         match version {
+            // These historical defaults are supplied by later steps or serde.
+            3 | 5 | 6 | 13 | 16 | 26 | 27 | 36 => {}
             // Version 0 was the pre-versioned format. All its property names remain
             // compatible; serde defaults fill newly introduced notification/update fields.
-            0 => {
-                document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?
-                    .insert("version".into(), toml::Value::Integer(1));
-                version = 1;
-            }
+            0 => {}
             1 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 if let Some(toml::Value::Array(widgets)) = root.get_mut("tray_widgets") {
                     for widget in widgets {
                         let Some(widget) = widget.as_table_mut() else {
@@ -704,7 +703,7 @@ pub(super) fn migrate(document: &mut toml::Value, mut version: u32) -> Result<()
                             Some("primary_remaining") => ("primary", "number"),
                             Some("secondary_remaining") => ("secondary", "number"),
                             Some("primary_reset") => ("primary_reset", "reset_time"),
-                            Some("secondary_reset") => ("primary_reset", "reset_time"),
+                            Some("secondary_reset") => ("secondary", "reset_time"),
                             _ => ("combined", "stacked_numbers"),
                         };
                         widget.insert("source".into(), toml::Value::String(source.into()));
@@ -718,13 +717,8 @@ pub(super) fn migrate(document: &mut toml::Value, mut version: u32) -> Result<()
                         );
                     }
                 }
-                root.insert("version".into(), toml::Value::Integer(2));
-                version = 2;
             }
             2 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 let notifications = root
                     .entry("notifications")
                     .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
@@ -733,55 +727,17 @@ pub(super) fn migrate(document: &mut toml::Value, mut version: u32) -> Result<()
                         .entry("update_available")
                         .or_insert(toml::Value::Boolean(true));
                 }
-                root.insert("version".into(), toml::Value::Integer(3));
-                version = 3;
             }
-            3 => {
-                document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?
-                    .entry("show_usage_stats")
-                    .or_insert(toml::Value::Boolean(true));
-                document
-                    .as_table_mut()
-                    .expect("settings root was checked above")
-                    .insert("version".into(), toml::Value::Integer(4));
-                version = 4;
-            }
+
             4 => {
                 // Usage activity is intentionally a compact recent view. This
                 // setting was previously informational-only, so migrate the
                 // former default rather than preserving an inaccessible 90-day
                 // value.
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 root.insert("history_retention_days".into(), toml::Value::Integer(30));
-                root.insert("version".into(), toml::Value::Integer(5));
-                version = 5;
             }
-            5 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
-                root.entry("show_banked_resets")
-                    .or_insert(toml::Value::Boolean(true));
-                root.insert("version".into(), toml::Value::Integer(6));
-                version = 6;
-            }
-            6 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
-                root.entry("provider")
-                    .or_insert(toml::Value::String("codex".into()));
-                root.insert("version".into(), toml::Value::Integer(7));
-                version = 7;
-            }
+
             7 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 let selected = root
                     .remove("provider")
                     .and_then(|value| value.as_str().map(str::to_owned));
@@ -796,31 +752,16 @@ pub(super) fn migrate(document: &mut toml::Value, mut version: u32) -> Result<()
                     toml::Value::Boolean(claude_enabled),
                 );
                 root.insert("providers".into(), toml::Value::Table(providers));
-                root.insert("version".into(), toml::Value::Integer(8));
-                version = 8;
             }
             8 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 root.entry("limit_refresh_interval")
                     .or_insert(toml::Value::String("minute1".into()));
-                root.insert("version".into(), toml::Value::Integer(9));
-                version = 9;
             }
             9 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 root.entry("show_account_name")
                     .or_insert(toml::Value::Boolean(false));
-                root.insert("version".into(), toml::Value::Integer(10));
-                version = 10;
             }
             10 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 let providers = root
                     .entry("providers")
                     .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
@@ -829,93 +770,32 @@ pub(super) fn migrate(document: &mut toml::Value, mut version: u32) -> Result<()
                         .entry("cursor_enabled")
                         .or_insert(toml::Value::Boolean(false));
                 }
-                root.insert("version".into(), toml::Value::Integer(11));
-                version = 11;
             }
             11 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 root.remove("hide_plan_credits");
-                root.insert("version".into(), toml::Value::Integer(12));
-                version = 12;
             }
             12 => {
                 // Do not surprise existing users with onboarding after an
                 // update. Only settings files created by this version start
                 // with onboarding incomplete.
-                document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?
-                    .insert("onboarding_completed".into(), toml::Value::Boolean(true));
-                document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?
-                    .insert("version".into(), toml::Value::Integer(13));
-                version = 13;
+                root.insert("onboarding_completed".into(), toml::Value::Boolean(true));
             }
-            13 => {
-                // The Home tab previously had no usage summary at all, so
-                // preserve the new feature's default when existing settings
-                // files are upgraded.
-                document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?
-                    .entry("show_combined_usage_on_all_tab")
-                    .or_insert(toml::Value::Boolean(true));
-                document
-                    .as_table_mut()
-                    .expect("settings root was checked above")
-                    .insert("version".into(), toml::Value::Integer(14));
-                version = 14;
-            }
+
             14 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 let previous = root
                     .remove("show_combined_usage_on_all_tab")
                     .unwrap_or(toml::Value::Boolean(true));
                 root.entry("show_total_spend_on_all_tab")
                     .or_insert(previous);
-                root.insert("version".into(), toml::Value::Integer(15));
-                version = 15;
             }
             15 => {
-                document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?
-                    .entry("total_spend_presentation")
+                root.entry("total_spend_presentation")
                     .or_insert(toml::Value::String("donut".into()));
-                document
-                    .as_table_mut()
-                    .expect("settings root was checked above")
-                    .insert("version".into(), toml::Value::Integer(16));
-                version = 16;
             }
-            16 => {
-                // Preserve the historical Codex → Claude → Cursor presentation
-                // order for existing installs when provider reordering lands.
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
-                root.entry("provider_order").or_insert_with(|| {
-                    toml::Value::Array(
-                        MIGRATED_DRIVERS
-                            .iter()
-                            .map(|provider| toml::Value::String(provider.id().into()))
-                            .collect(),
-                    )
-                });
-                root.insert("version".into(), toml::Value::Integer(17));
-                version = 17;
-            }
+
             17 => {
                 // Promote provider_order into popup_order and pin Usage Stats
                 // above the historical provider stack.
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 let providers = root
                     .remove("provider_order")
                     .and_then(|value| value.as_array().cloned())
@@ -945,26 +825,16 @@ pub(super) fn migrate(document: &mut toml::Value, mut version: u32) -> Result<()
                     }
                 }
                 root.insert("popup_order".into(), toml::Value::Array(popup_order));
-                root.insert("version".into(), toml::Value::Integer(18));
-                version = 18;
             }
             18 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 root.entry("theme")
                     .or_insert(toml::Value::String("auto".into()));
                 root.entry("accent_color")
                     .or_insert(toml::Value::String("windows".into()));
                 root.entry("animations_enabled")
                     .or_insert(toml::Value::Boolean(true));
-                root.insert("version".into(), toml::Value::Integer(19));
-                version = 19;
             }
             19 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 let provider_flags = root
                     .get("providers")
                     .and_then(toml::Value::as_table)
@@ -1015,13 +885,8 @@ pub(super) fn migrate(document: &mut toml::Value, mut version: u32) -> Result<()
                         convert_legacy_tray_widget(widget, index);
                     }
                 }
-                root.insert("version".into(), toml::Value::Integer(20));
-                version = 20;
             }
             20 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 if let Some(toml::Value::Array(widgets)) = root.get_mut("tray_widgets") {
                     for value in widgets.iter_mut() {
                         let Some(widget) = value.as_table_mut() else {
@@ -1046,77 +911,26 @@ pub(super) fn migrate(document: &mut toml::Value, mut version: u32) -> Result<()
                         }
                     }
                 }
-                root.insert("version".into(), toml::Value::Integer(21));
-                version = 21;
             }
             21 => {
                 // Preserve the historical Thirty Days default for existing installs.
-                document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?
-                    .entry("total_spend_period")
+                root.entry("total_spend_period")
                     .or_insert(toml::Value::String("thirty_days".into()));
-                document
-                    .as_table_mut()
-                    .expect("settings root was checked above")
-                    .insert("version".into(), toml::Value::Integer(22));
-                version = 22;
             }
             22 => {
                 // `codex_path` remains optional: absent means automatic
                 // discovery, which preserves existing installations exactly.
-                document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?
-                    .insert("version".into(), toml::Value::Integer(23));
-                version = 23;
             }
             23 => {
                 // The new provider paths are optional. Missing values retain
                 // automatic discovery for Claude and Cursor.
-                document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?
-                    .insert("version".into(), toml::Value::Integer(24));
-                version = 24;
             }
             24 | 25 => {
                 // No released build wrote these versions. Step through them
                 // so the instance migration still runs for older files.
-                document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?
-                    .insert("version".into(), toml::Value::Integer(26));
-                version = 26;
             }
-            26 => {
-                // Manual OpenCode keys are stored outside settings. These
-                // non-secret revisions only wake already-running workers.
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
-                root.entry("opencode_zen_credentials_revision")
-                    .or_insert(toml::Value::Integer(0));
-                root.entry("opencode_go_credentials_revision")
-                    .or_insert(toml::Value::Integer(0));
-                root.entry("openrouter_credentials_revision")
-                    .or_insert(toml::Value::Integer(0));
-                root.insert("version".into(), toml::Value::Integer(27));
-                version = 27;
-            }
-            27 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
-                root.entry("openrouter_accounts")
-                    .or_insert_with(|| toml::Value::Array(Vec::new()));
-                root.insert("version".into(), toml::Value::Integer(28));
-                version = 28;
-            }
+
             28 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 let show_banked_resets = root
                     .get("show_banked_resets")
                     .and_then(toml::Value::as_bool)
@@ -1150,73 +964,38 @@ pub(super) fn migrate(document: &mut toml::Value, mut version: u32) -> Result<()
                 );
                 root.remove("show_banked_resets");
                 root.remove("show_usage_stats");
-                root.insert("version".into(), toml::Value::Integer(29));
-                version = 29;
             }
             29 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 if !root.contains_key("time_format") {
                     root.insert(
                         "time_format".into(),
                         toml::Value::String(TimeFormat::from_windows().as_str().into()),
                     );
                 }
-                root.insert("version".into(), toml::Value::Integer(30));
-                version = 30;
             }
             30 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 root.entry("auto_activation_pauses")
                     .or_insert_with(|| toml::Value::Array(Vec::new()));
-                root.insert("version".into(), toml::Value::Integer(31));
-                version = 31;
             }
             31 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 root.entry("bottom_bar_size")
                     .or_insert_with(|| toml::Value::String("comfortable".into()));
                 root.entry("popup_corner_radius")
                     .or_insert_with(|| toml::Value::String("small".into()));
-                root.insert("version".into(), toml::Value::Integer(32));
-                version = 32;
             }
             32 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 root.entry("popup_background_material")
                     .or_insert_with(|| toml::Value::String("acrylic".into()));
-                root.insert("version".into(), toml::Value::Integer(33));
-                version = 33;
             }
             33 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 root.entry("usage_refresh_interval")
                     .or_insert_with(|| toml::Value::String("minutes15".into()));
-                root.insert("version".into(), toml::Value::Integer(34));
-                version = 34;
             }
             34 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 root.entry("usage_stats_enabled")
                     .or_insert(toml::Value::Boolean(true));
-                root.insert("version".into(), toml::Value::Integer(35));
-                version = 35;
             }
             35 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 root.entry("reset_announcement_refresh_interval")
                     .or_insert_with(|| toml::Value::String("hour1".into()));
                 let notifications = root
@@ -1230,37 +1009,18 @@ pub(super) fn migrate(document: &mut toml::Value, mut version: u32) -> Result<()
                         .entry("forced_reset_notifications")
                         .or_insert(toml::Value::Boolean(true));
                 }
-                root.insert("version".into(), toml::Value::Integer(36));
-                version = 36;
             }
-            36 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
-                root.entry("usage_stats_excluded_providers")
-                    .or_insert_with(|| toml::Value::Array(Vec::new()));
-                root.insert("version".into(), toml::Value::Integer(37));
-                version = 37;
-            }
+
             37 => {
                 // Antigravity and Grok CLI folders are optional. Missing values
                 // retain automatic discovery for existing installations.
-                document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?
-                    .insert("version".into(), toml::Value::Integer(38));
-                version = 38;
             }
             38 => {
                 migrate_to_instances(document)?;
-                version = INSTANCES_VERSION;
             }
             39 => {
                 // The global legacy-cards switch became the Classic layout of
                 // each Home provider widget that still used ordinary cards.
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
                 let legacy_cards = root
                     .remove("compact_usage_cards")
                     .and_then(|value| value.as_bool())
@@ -1284,68 +1044,29 @@ pub(super) fn migrate(document: &mut toml::Value, mut version: u32) -> Result<()
                         }
                     }
                 }
-                root.insert("version".into(), toml::Value::Integer(40));
-                version = 40;
             }
             40 => {
                 // The taskbar widget is switched on after decoding, where its
                 // default widget can be built from the enabled providers.
-                document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?
-                    .insert("version".into(), toml::Value::Integer(41));
-                version = 41;
             }
-            41 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
-                if let Some(instances) = root
-                    .get_mut("instances")
-                    .and_then(toml::Value::as_array_mut)
-                    && !instances.iter().any(|instance| {
-                        instance.get("driver").and_then(toml::Value::as_str) == Some("freebuff")
-                    })
-                {
-                    instances.push(to_value(&ProviderInstance::primary(
-                        ProviderKind::Freebuff,
-                    ))?);
-                }
-                root.insert("version".into(), toml::Value::Integer(42));
-                version = 42;
-            }
-            42 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
-                if let Some(instances) = root
-                    .get_mut("instances")
-                    .and_then(toml::Value::as_array_mut)
-                    && !instances.iter().any(|instance| {
-                        instance.get("driver").and_then(toml::Value::as_str) == Some("muse")
-                    })
-                {
-                    instances.push(to_value(&ProviderInstance::primary(ProviderKind::Muse))?);
-                }
-                root.insert("version".into(), toml::Value::Integer(43));
-                version = 43;
-            }
-            43 => {
-                let root = document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?;
-                if let Some(instances) = root
-                    .get_mut("instances")
-                    .and_then(toml::Value::as_array_mut)
-                {
-                    for kind in [
+            41..=43 => {
+                let drivers: &[ProviderKind] = match version {
+                    41 => &[ProviderKind::Freebuff],
+                    42 => &[ProviderKind::Muse],
+                    _ => &[
                         ProviderKind::Copilot,
                         ProviderKind::Zai,
                         ProviderKind::Kimi,
                         ProviderKind::DeepSeek,
                         ProviderKind::Zed,
                         ProviderKind::Groq,
-                    ] {
+                    ],
+                };
+                if let Some(instances) = root
+                    .get_mut("instances")
+                    .and_then(toml::Value::as_array_mut)
+                {
+                    for &kind in drivers {
                         if !instances.iter().any(|instance| {
                             instance.get("driver").and_then(toml::Value::as_str) == Some(kind.id())
                         }) {
@@ -1353,22 +1074,14 @@ pub(super) fn migrate(document: &mut toml::Value, mut version: u32) -> Result<()
                         }
                     }
                 }
-                root.insert("version".into(), toml::Value::Integer(44));
-                version = 44;
             }
-            // Unknown future/gap versions: stamp current and keep decoding with
-            // serde defaults rather than refusing to start.
-            _ => {
-                document
-                    .as_table_mut()
-                    .context("settings root must be a TOML table")?
-                    .insert(
-                        "version".into(),
-                        toml::Value::Integer(i64::from(SETTINGS_VERSION)),
-                    );
-                version = SETTINGS_VERSION;
-            }
+            _ => anyhow::bail!("missing settings migration for version {version}"),
         }
+        version += 1;
+        document
+            .as_table_mut()
+            .context("settings root must be a TOML table")?
+            .insert("version".into(), toml::Value::Integer(i64::from(version)));
     }
     Ok(())
 }
@@ -1378,108 +1091,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adds_freebuff_disabled_on_upgrade_and_respects_removal_afterward() {
-        let mut document: toml::Value = toml::from_str(
-            r#"
-version = 41
-[[instances]]
-id = "claude-work"
-driver = "claude"
-name = "Work"
-enabled = true
-"#,
-        )
-        .unwrap();
-        super::migrate(&mut document, 41).unwrap();
-        let mut settings: Settings = document.try_into().unwrap();
-        assert_eq!(settings.enabled_providers().len(), 1);
-        let freebuff = settings.instance_by_id("freebuff").unwrap();
-        assert_eq!(freebuff.driver, ProviderKind::Freebuff);
-        assert!(!freebuff.enabled);
-
-        settings
-            .instances
-            .retain(|instance| instance.driver != ProviderKind::Freebuff);
-        let mut document = to_value(&settings).unwrap();
-        super::migrate(&mut document, SETTINGS_VERSION).unwrap();
-        let settings: Settings = document.try_into().unwrap();
-        assert!(settings.instance_by_id("freebuff").is_none());
-    }
-
-    #[test]
-    fn adds_muse_disabled_on_upgrade_and_respects_removal_afterward() {
-        let mut document: toml::Value = toml::from_str(
-            r#"
-version = 42
-[[instances]]
-id = "codex"
-driver = "codex"
-name = "Codex"
-enabled = true
-"#,
-        )
-        .unwrap();
-        super::migrate(&mut document, 42).unwrap();
-        let mut settings: Settings = document.try_into().unwrap();
-        assert_eq!(settings.enabled_providers().len(), 1);
-        let muse = settings.instance_by_id("muse").unwrap();
-        assert_eq!(muse.driver, ProviderKind::Muse);
-        assert!(!muse.enabled);
-
-        settings
-            .instances
-            .retain(|instance| instance.driver != ProviderKind::Muse);
-        let mut document = to_value(&settings).unwrap();
-        super::migrate(&mut document, SETTINGS_VERSION).unwrap();
-        let settings: Settings = document.try_into().unwrap();
-        assert!(settings.instance_by_id("muse").is_none());
-    }
-
-    #[test]
-    fn adds_beta_providers_disabled_on_upgrade_and_respects_removal_afterward() {
-        let mut document: toml::Value = toml::from_str(
-            r#"
-version = 43
-[[instances]]
-id = "codex"
-driver = "codex"
-name = "Codex"
-enabled = true
-"#,
-        )
-        .unwrap();
-        super::migrate(&mut document, 43).unwrap();
-        let mut settings: Settings = document.try_into().unwrap();
-        assert_eq!(settings.enabled_providers().len(), 1);
-        let added = [
-            ProviderKind::Copilot,
-            ProviderKind::Zai,
-            ProviderKind::Kimi,
-            ProviderKind::DeepSeek,
-            ProviderKind::Zed,
-            ProviderKind::Groq,
-        ];
-        for kind in added {
-            let instance = settings.instance_by_id(kind.id()).unwrap();
-            assert_eq!(instance.driver, kind);
-            assert!(!instance.enabled);
-        }
-
-        settings
-            .instances
-            .retain(|instance| !added.contains(&instance.driver));
-        let mut document = to_value(&settings).unwrap();
-        super::migrate(&mut document, SETTINGS_VERSION).unwrap();
-        let settings: Settings = document.try_into().unwrap();
-        for kind in added {
-            assert!(settings.instance_by_id(kind.id()).is_none());
+    fn upgrades_add_disabled_providers_only_once() {
+        for (version, id, driver, added) in [
+            (41, "claude-work", "claude", &[ProviderKind::Freebuff][..]),
+            (42, "codex", "codex", &[ProviderKind::Muse][..]),
+            (
+                43,
+                "codex",
+                "codex",
+                &[
+                    ProviderKind::Copilot,
+                    ProviderKind::Zai,
+                    ProviderKind::Kimi,
+                    ProviderKind::DeepSeek,
+                    ProviderKind::Zed,
+                    ProviderKind::Groq,
+                ][..],
+            ),
+        ] {
+            let raw = format!(
+                "version = {version}\n[[instances]]\nid='{id}'\ndriver='{driver}'\nname='Work'\nenabled=true"
+            );
+            let (mut settings, dirty) = Settings::decode_raw(&raw).unwrap();
+            assert!(dirty);
+            assert_eq!(settings.version, SETTINGS_VERSION);
+            assert_eq!(settings.enabled_providers().len(), 1);
+            assert!(settings.instance_by_id(id).unwrap().enabled);
+            for &kind in added {
+                let instance = settings.instance_by_id(kind.id()).unwrap();
+                assert_eq!(instance.driver, kind);
+                assert!(!instance.enabled);
+            }
+            settings
+                .instances
+                .retain(|instance| !added.contains(&instance.driver));
+            let (reloaded, dirty) =
+                Settings::decode_raw(&toml::to_string(&settings).unwrap()).unwrap();
+            assert!(!dirty);
+            assert!(
+                reloaded
+                    .instances
+                    .iter()
+                    .all(|instance| !added.contains(&instance.driver))
+            );
         }
     }
 
     fn migrate(raw: &str) -> Settings {
         let mut document: toml::Value = toml::from_str(raw).unwrap();
         migrate_to_instances(&mut document).unwrap();
-        document.try_into().unwrap()
+        let mut settings: Settings = document.try_into().unwrap();
+        settings.normalize_all();
+        settings
     }
 
     #[test]
@@ -1613,9 +1276,62 @@ profile_id = "acct"
         assert_eq!(settings.tray_widgets[0].indicators[0].provider_id, "acct");
         let primary = settings.instance_by_id("openrouter").unwrap();
         assert_eq!(primary.openrouter.as_ref().unwrap().id, "first");
+        assert_eq!(primary.name, "Main");
         let side = settings.instance_by_id("second").unwrap();
         assert_eq!(side.name, "Side");
         assert_eq!(side.openrouter.as_ref().unwrap().api_key_ids, ["k2"]);
+    }
+
+    #[test]
+    fn malformed_layout_does_not_discard_legacy_accounts() {
+        let settings = migrate(
+            r#"version = 38
+popup_right_column = 1
+[[claude_profiles]]
+id = "work"
+name = "Work"
+enabled = true
+"#,
+        );
+        assert!(
+            settings
+                .instances
+                .iter()
+                .any(|instance| instance.name == "Work")
+        );
+    }
+
+    #[test]
+    fn migration_retries_after_conflict_without_forgetting_the_login() {
+        let mut settings = Settings::default();
+        let mut instance = ProviderInstance::new(ProviderKind::Claude, "Session");
+        instance.source = InstanceSource::Manual;
+        let id = instance.id.clone();
+        settings.add_instance(instance);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".credentials.json");
+        std::fs::write(&file, "existing").unwrap();
+        let mut removed = Vec::new();
+        let transfer = |settings: &mut Settings, removed: &mut Vec<String>| {
+            finish_instance_migration(
+                settings,
+                |_| Ok(Some(r#"{"accessToken":"fixture"}"#.into())),
+                |name| removed.push(name.to_owned()),
+                false,
+                |_| Ok(dir.path().to_owned()),
+            )
+        };
+        assert!(transfer(&mut settings, &mut removed));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "existing");
+        assert!(removed.is_empty());
+        assert_eq!(
+            settings.pending_session_migrations,
+            std::slice::from_ref(&id)
+        );
+        std::fs::remove_file(file).unwrap();
+        assert!(transfer(&mut settings, &mut removed));
+        assert!(settings.pending_session_migrations.is_empty());
+        assert_eq!(removed, [claude_secret(&id)]);
     }
 
     #[test]
@@ -1637,7 +1353,7 @@ profile_id = "acct"
         let changed = finish_instance_migration(
             &mut settings,
             |name| {
-                if name == claude_secret(&session_id) {
+                Ok(if name == claude_secret(&session_id) {
                     Some(r#"{"accessToken":"sk-ant-oat-x","refreshToken":"r","expiresAt":1,"scopes":["user:profile"]}"#.into())
                 } else if name == claude_secret(&pasted_id) {
                     Some("sk-ant-oat-pasted".into())
@@ -1645,7 +1361,7 @@ profile_id = "acct"
                     Some(r#"{"access_token":"a","refresh_token":"r","id_token":"i","account_id":"acc","last_refresh":null}"#.into())
                 } else {
                     None
-                }
+                })
             },
             |name| forgotten.borrow_mut().push(name.to_owned()),
             false,

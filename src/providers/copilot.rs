@@ -28,6 +28,10 @@ const EDITOR_VERSION: &str = "vscode/1.96.2";
 const PLUGIN_VERSION: &str = "copilot-chat/0.26.7";
 const USER_AGENT: &str = "GitHubCopilotChat/0.26.7";
 const API_VERSION: &str = "2025-04-01";
+const REQUEST: Request<'static> = Request {
+    provider: "Copilot",
+    unauthorized: "GitHub rejected the Copilot token; sign in to Copilot again or replace the token",
+};
 const GH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const GH_CLI_NAMES: &[&str] = if cfg!(windows) {
     &["gh.exe", "gh"]
@@ -81,6 +85,7 @@ struct CopilotClient {
     provider: ProviderId,
     /// Login fetched from `/user` when the token source does not include one,
     /// bound to the token it was resolved for.
+    rate_limited: bool,
     cached_user: Option<(String, String)>,
 }
 
@@ -90,32 +95,34 @@ impl CopilotClient {
             agent: http::agent(),
             provider,
             cached_user: None,
+            rate_limited: false,
         }
     }
 
     fn fetch_login(&mut self, token: &str) -> Option<String> {
         let agent = self.agent.clone();
-        self.fetch_login_with(token, || {
-            let body = Request {
-                provider: "Copilot",
-                unauthorized: "GitHub rejected the Copilot token; sign in to Copilot again or replace the token",
-            }
-            .get_json(
-                &agent,
-                USER_URL,
-                &[
-                    ("Authorization", &format!("token {token}")),
-                    ("User-Agent", USER_AGENT),
-                    ("X-Github-Api-Version", API_VERSION),
-                ],
-            )
-            .ok()?;
+        let mut limited = false;
+        let login = self.fetch_login_with(token, || {
+            let body = REQUEST
+                .get_json(
+                    &agent,
+                    USER_URL,
+                    &[
+                        ("Authorization", &format!("token {token}")),
+                        ("User-Agent", USER_AGENT),
+                        ("X-Github-Api-Version", API_VERSION),
+                    ],
+                )
+                .inspect_err(|err| limited = crate::platform::net::is_rate_limited_error(err))
+                .ok()?;
             body.get("login")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|login| !login.is_empty())
                 .map(str::to_owned)
-        })
+        });
+        self.rate_limited |= limited;
+        login
     }
 
     fn fetch_login_with(
@@ -163,13 +170,13 @@ fn token(provider: ProviderId) -> Result<Token> {
 }
 
 impl LimitProvider for CopilotClient {
+    fn take_rate_limit_response(&mut self) -> bool {
+        std::mem::take(&mut self.rate_limited)
+    }
+
     fn read_limits(&mut self) -> Result<RateLimits> {
         let token = token(self.provider)?;
-        let body = Request {
-            provider: "Copilot",
-            unauthorized: "GitHub rejected the Copilot token; sign in to Copilot again or replace the token",
-        }
-        .get_json(
+        let body = REQUEST.get_json(
             &self.agent,
             USAGE_URL,
             &[
@@ -212,11 +219,14 @@ fn config_dir() -> Option<PathBuf> {
         return std::env::var_os("LOCALAPPDATA")
             .map(|dir| PathBuf::from(dir).join("github-copilot"));
     }
+    xdg_config_home().map(|dir| dir.join("github-copilot"))
+}
+
+fn xdg_config_home() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".config")))
-        .map(|dir| dir.join("github-copilot"))
 }
 
 fn editor_token() -> Option<Token> {
@@ -256,11 +266,7 @@ fn gh_hosts_path() -> Option<PathBuf> {
         return std::env::var_os("APPDATA")
             .map(|dir| PathBuf::from(dir).join("GitHub CLI").join("hosts.yml"));
     }
-    std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".config")))
-        .map(|dir| dir.join("gh").join("hosts.yml"))
+    xdg_config_home().map(|dir| dir.join("gh").join("hosts.yml"))
 }
 
 struct GhHostEntry {
@@ -278,7 +284,10 @@ fn parse_gh_hosts(raw: &str) -> Option<GhHostEntry> {
     let mut in_github = false;
     let mut user = None;
     let mut oauth_token = None;
-    let mut saw_key = false;
+    let mut host_indent = None;
+    let mut in_users = false;
+    let mut account = None;
+    let mut tokens = std::collections::HashMap::new();
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -297,21 +306,36 @@ fn parse_gh_hosts(raw: &str) -> Option<GhHostEntry> {
         if !in_github {
             continue;
         }
-        saw_key = true;
-        if let Some((key, value)) = trimmed.split_once(':') {
-            let value = value.trim().trim_matches(|ch| ch == '"' || ch == '\'');
-            if value.is_empty() {
-                continue;
-            }
-            match key.trim() {
-                "user" => user = Some(value.to_owned()),
-                "oauth_token" => oauth_token = Some(value.to_owned()),
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().trim_matches(['"', '\'']);
+        let value = value.trim().trim_matches(['"', '\'']);
+        if indent == *host_indent.get_or_insert(indent) {
+            in_users = key == "users" && value.is_empty();
+            account = None;
+            match key {
+                "user" if !value.is_empty() => user = Some(value.to_owned()),
+                "oauth_token" if !value.is_empty() => oauth_token = Some(value.to_owned()),
                 _ => {}
+            }
+        } else if in_users {
+            if account.is_none_or(|(depth, _)| indent <= depth) {
+                account = Some((indent, key));
+            } else if let Some((_, login)) = account
+                && key == "oauth_token"
+                && !value.is_empty()
+            {
+                tokens.insert(login, value);
             }
         }
     }
-    (in_github && (saw_key || user.is_some() || oauth_token.is_some()))
-        .then_some(GhHostEntry { user, oauth_token })
+    let oauth_token = oauth_token.or_else(|| {
+        tokens
+            .get(user.as_deref()?)
+            .map(|token| (*token).to_owned())
+    });
+    host_indent.map(|_| GhHostEntry { user, oauth_token })
 }
 
 fn gh_cli_token() -> Option<Token> {
@@ -537,14 +561,8 @@ fn parse_usage(body: &Value, now: DateTime<Utc>) -> Result<RateLimits> {
     if !metered && !token_based_billing && !unlimited {
         bail!("Copilot returned no quota for this account")
     }
-    let (primary, primary_usage_amount) = match premium {
-        Some((window, amount)) => (window, amount),
-        None => (LimitWindow::default(), None),
-    };
-    let (secondary, secondary_usage_amount) = match chat {
-        Some((window, amount)) => (window, amount),
-        None => (LimitWindow::default(), None),
-    };
+    let (primary, primary_usage_amount) = premium.unwrap_or_default();
+    let (secondary, secondary_usage_amount) = chat.unwrap_or_default();
     Ok(RateLimits {
         primary,
         secondary,
@@ -706,6 +724,30 @@ mod tests {
         assert_eq!(entry.user.as_deref(), Some("octocat"));
         assert_eq!(entry.oauth_token.as_deref(), Some("gho_cli"));
         assert!(parse_gh_hosts("ghe.example.com:\n  user: other\n").is_none());
+    }
+
+    #[test]
+    fn gh_nested_tokens_follow_only_the_active_login() {
+        let accounts = "github.com:\n  users:\n    alice:\n      oauth_token: first\n    bob:\n      oauth_token: second\n";
+        for (fields, expected) in [
+            ("  user: alice\n", Some("first")),
+            ("  user: alice\n  oauth_token: primary\n", Some("primary")),
+            ("  user: carol\n", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                parse_gh_hosts(&format!("{accounts}{fields}"))
+                    .unwrap()
+                    .oauth_token
+                    .as_deref(),
+                expected
+            );
+        }
+        let raw = "github.com:\n  user: alice\n  oauth_token: primary\n  users:\n    bob:\n      oauth_token: second\n";
+        assert_eq!(
+            parse_gh_hosts(raw).unwrap().oauth_token.as_deref(),
+            Some("primary")
+        );
     }
 
     #[test]

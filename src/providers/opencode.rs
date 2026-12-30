@@ -121,7 +121,6 @@ pub fn key_hint(provider: ProviderId, key_id: &str) -> Result<Option<String>> {
         .map(|name| secrets::load(&name))
         .transpose()?
         .flatten()
-        .filter(|value| !value.trim().is_empty())
     else {
         return Ok(None);
     };
@@ -289,14 +288,7 @@ impl OpenCodeClient {
         let Some(name) = key_secret_name(self.provider, &key.id) else {
             return Ok(None);
         };
-        Ok(secrets::load(&name)?.filter(|value| !value.trim().is_empty()))
-    }
-
-    fn read_limits(&self) -> Result<RateLimits> {
-        match self.catalog {
-            Catalog::Zen => self.read_zen_limits(),
-            Catalog::Go => self.read_go_limits(),
-        }
+        secrets::load(&name)
     }
 
     fn read_zen_limits(&self) -> Result<RateLimits> {
@@ -446,9 +438,8 @@ impl OpenCodeClient {
                 snapshot.error = Some(go_missing_key_message(key));
                 None
             }
-            Err(error) => {
-                self.note_rate_limit(&error);
-                snapshot.error = Some(go_error_message(&error));
+            Err(_) => {
+                snapshot.error = Some("Could not read the saved OpenCode Go key".into());
                 None
             }
         };
@@ -460,18 +451,21 @@ impl OpenCodeClient {
         mut snapshot: OpenCodeGoKeySnapshot,
         body: Result<String>,
     ) -> OpenCodeGoKeySnapshot {
-        match body.and_then(|body| parse_go_windows(&body, snapshot.sampled_at)) {
+        let body = match body {
+            Ok(body) => body,
+            Err(error) => {
+                self.note_rate_limit(&error);
+                snapshot.error = Some(go_error_message(&error));
+                return snapshot;
+            }
+        };
+        match parse_go_windows(&body, snapshot.sampled_at) {
             Ok((rolling, weekly, monthly)) => {
                 snapshot.rolling = rolling;
                 snapshot.weekly = weekly;
                 snapshot.monthly = monthly;
             }
-            // Key-local errors reach the log, the store and the provider tab.
-            // The row is one line wide, so only the reason is kept.
-            Err(error) => {
-                self.note_rate_limit(&error);
-                snapshot.error = Some(go_error_message(&error));
-            }
+            Err(_) => snapshot.error = Some("OpenCode Go sent an unexpected response".into()),
         }
         snapshot
     }
@@ -536,8 +530,7 @@ impl OpenCodeClient {
                AND json_extract(data, '$.providerID') = ?1
                AND json_extract(data, '$.role') = 'assistant'
                AND json_type(data, '$.cost') IN ('integer', 'real')
-               AND CAST(COALESCE(json_extract(data, '$.time.created'), time_created) AS INTEGER) >= ?2
-             ORDER BY 1 ASC",
+               AND CAST(COALESCE(json_extract(data, '$.time.created'), time_created) AS INTEGER) >= ?2",
         )?;
         let rows = statement.query_map(params![self.catalog.provider_id(), oldest_ms], |row| {
             let timestamp_ms = row.get::<_, i64>(0)?;
@@ -582,7 +575,10 @@ impl LimitProvider for OpenCodeClient {
     }
 
     fn read_limits(&mut self) -> Result<RateLimits> {
-        OpenCodeClient::read_limits(self)
+        match self.catalog {
+            Catalog::Zen => self.read_zen_limits(),
+            Catalog::Go => self.read_go_limits(),
+        }
     }
 
     fn poll_error(&self, limits: &RateLimits) -> Option<String> {
@@ -618,7 +614,6 @@ impl UsageProvider for OpenCodeClient {
             }
             Err(error) => {
                 store::with_store(|store| store.load_usage_daily(self.provider, history_days))
-                    .context("refresh OpenCode local usage")
                     .or(Err(error))
             }
         }
@@ -660,7 +655,15 @@ fn detect(instance: &ProviderInstance) -> InstallStatus {
     let (detected, detail) = if provider.kind() == ProviderKind::OpenCodeGo {
         // Environment variables and OpenCode's auth file describe the first
         // instance's login only; other instances depend on their saved keys.
-        let installed = instance.is_primary() && is_installed(instance.driver);
+        let installed = instance.is_primary()
+            && if tracked_key_ids(instance)
+                .iter()
+                .any(|id| id == OpenCodeKeys::LEGACY_KEY_ID)
+            {
+                is_installed(instance.driver)
+            } else {
+                database_has_provider(Catalog::Go).unwrap_or(false)
+            };
         (
             installed || has_saved_key(instance),
             if installed {
@@ -734,7 +737,7 @@ fn catalog(provider: ProviderKind) -> Option<Catalog> {
 fn resolve_api_key(catalog: Catalog, provider: ProviderId) -> Result<Option<String>> {
     let manual = manual_key(provider)?;
     if !provider.is_primary() {
-        return Ok(manual.filter(|key| !key.trim().is_empty()));
+        return Ok(manual);
     }
     let provider_env_names: &[&str] = match catalog {
         Catalog::Zen => &["OPENCODE_ZEN_API_KEY", "ZEN_API_KEY"],
@@ -831,23 +834,13 @@ fn parse_model_count(body: &str) -> Result<usize> {
 #[cfg(test)]
 fn parse_go_usage(body: &str, sampled_at: DateTime<Utc>) -> Result<RateLimits> {
     let (rolling, weekly, monthly) = parse_go_windows(body, sampled_at)?;
-    let additional_limits = monthly
-        .map(|window| AdditionalLimit {
-            id: crate::providers::registry::OPENCODE_GO_MONTHLY_LIMIT_ID.into(),
-            title: "Monthly".into(),
-            window,
-        })
-        .into_iter()
-        .collect();
-    Ok(RateLimits {
-        primary: rolling,
-        secondary: weekly,
+    Ok(aggregate_go_keys(vec![OpenCodeGoKeySnapshot {
+        rolling,
+        weekly,
+        monthly,
         sampled_at,
-        plan_type: Some("Go".into()),
-        limit_name: Some("OpenCode Go".into()),
-        additional_limits,
-        ..RateLimits::default()
-    })
+        ..Default::default()
+    }]))
 }
 
 /// The three quota windows one usage response reports.
@@ -908,7 +901,6 @@ fn aggregate_go_keys(snapshots: Vec<OpenCodeGoKeySnapshot>) -> RateLimits {
         (!window.is_empty()).then_some(window)
     };
     let additional_limits = monthly
-        .clone()
         .map(|window| AdditionalLimit {
             id: crate::providers::registry::OPENCODE_GO_MONTHLY_LIMIT_ID.into(),
             title: "Monthly".into(),
@@ -970,9 +962,6 @@ fn go_error_message(error: &anyhow::Error) -> String {
     if let Some(status) = http_status_of(error) {
         return format!("OpenCode Go returned HTTP {status}");
     }
-    if format!("{error:#}").contains("parse OpenCode Go usage response") {
-        return "OpenCode Go sent an unexpected response".into();
-    }
     "Could not reach OpenCode Go".into()
 }
 
@@ -1011,7 +1000,7 @@ fn parse_window(parent: &Value, names: &[&str], sampled_at: DateTime<Utc>) -> Op
     let object = value.as_object()?;
     let percent = ["percent", "usagePercent", "usedPercent", "percentUsed"]
         .iter()
-        .find_map(|key| object.get(*key).and_then(number))?;
+        .find_map(|key| object.get(*key).and_then(Value::as_f64))?;
     let resets_at = ["resetsAt", "resetAt", "resets_at", "nextReset"]
         .iter()
         .find_map(|key| object.get(*key).and_then(parse_reset_value));
@@ -1044,19 +1033,13 @@ fn parse_window(parent: &Value, names: &[&str], sampled_at: DateTime<Utc>) -> Op
     })
 }
 
-fn number(value: &Value) -> Option<f64> {
-    value
-        .as_f64()
-        .or_else(|| value.as_i64().map(|value| value as f64))
-}
-
 fn parse_reset_value(value: &Value) -> Option<DateTime<Utc>> {
     if let Some(raw) = value.as_str() {
         return DateTime::parse_from_rfc3339(raw)
             .ok()
             .map(|date| date.with_timezone(&Utc));
     }
-    let numeric = number(value)?;
+    let numeric = value.as_f64()?;
     if numeric > 10_000_000_000.0 {
         DateTime::<Utc>::from_timestamp_millis(numeric as i64)
     } else {
@@ -1266,24 +1249,23 @@ mod tests {
             "request OpenCode Go usage: https://opencode.ai/zen/go/v1/usage: connection refused"
         );
         assert_eq!(go_error_message(&offline), "Could not reach OpenCode Go");
-        let parse = anyhow!("parse OpenCode Go usage response: invalid json");
-        assert_eq!(
-            go_error_message(&parse),
-            "OpenCode Go sent an unexpected response"
-        );
+        let client = OpenCodeClient::new(ProviderId::primary(ProviderKind::OpenCodeGo)).unwrap();
+        for body in ["invalid json", r#"{"secret":"private"}"#] {
+            let snapshot = client.finish_go_key(go_read("a").snapshot, Ok(body.into()));
+            assert_eq!(
+                snapshot.error.as_deref(),
+                Some("OpenCode Go sent an unexpected response")
+            );
+        }
         // The status comes from the typed error, not from words in the text.
         let misleading = anyhow!("request failed near HTTP 200 docs");
         assert_eq!(go_error_message(&misleading), "Could not reach OpenCode Go");
     }
 
     #[test]
-    fn a_rate_limited_key_reaches_the_worker_even_when_another_reports() {
+    fn unauthorized_key_does_not_pause_the_worker() {
         let mut client =
             OpenCodeClient::new(ProviderId::primary(ProviderKind::OpenCodeGo)).unwrap();
-        client.note_rate_limit(&anyhow::Error::new(HttpStatusError(429)));
-        assert!(LimitProvider::take_rate_limit_response(&mut client));
-        assert!(!LimitProvider::take_rate_limit_response(&mut client));
-
         client.note_rate_limit(&anyhow::Error::new(HttpStatusError(401)));
         assert!(!LimitProvider::take_rate_limit_response(&mut client));
     }

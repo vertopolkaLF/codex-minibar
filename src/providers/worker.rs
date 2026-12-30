@@ -374,50 +374,26 @@ pub fn start_worker(
     let join = thread::spawn(move || {
         while let Ok(command) = command_receiver.recv() {
             match command {
-                WorkerCommand::Shutdown => {
-                    cancelled.store(true, Ordering::Release);
-                    let _ = limit_commands.send(WorkerCommand::Shutdown);
-                    let _ = usage_commands.send(WorkerCommand::Shutdown);
-                    break;
-                }
+                WorkerCommand::Shutdown => break,
                 WorkerCommand::Refresh => {
                     let _ = limit_commands.send(WorkerCommand::Refresh);
                     let _ = usage_commands.send(WorkerCommand::Refresh);
                 }
-                WorkerCommand::RefreshAutomatic => {
-                    let _ = limit_commands.send(WorkerCommand::RefreshAutomatic);
-                }
                 WorkerCommand::RateLimitPauseChanged | WorkerCommand::LimitsReady => {}
-                WorkerCommand::ClearUsageData(generation) => {
-                    let _ = usage_commands.send(WorkerCommand::ClearUsageData(generation));
+                WorkerCommand::RefreshAutomatic
+                | WorkerCommand::SetLimitRefreshInterval(_)
+                | WorkerCommand::SetAutomaticActivation(_)
+                | WorkerCommand::SetAutomaticActivationSecondary(_)
+                | WorkerCommand::SetScheduledActivations(_)
+                | WorkerCommand::SetAutoActivationPauses(_) => {
+                    let _ = limit_commands.send(command);
                 }
-                WorkerCommand::ResumeUsageRefresh(generation) => {
-                    let _ = usage_commands.send(WorkerCommand::ResumeUsageRefresh(generation));
-                }
-                WorkerCommand::SetLimitRefreshInterval(interval) => {
-                    let _ = limit_commands.send(WorkerCommand::SetLimitRefreshInterval(interval));
-                }
-                WorkerCommand::SetAutomaticActivation(enabled) => {
-                    let _ = limit_commands.send(WorkerCommand::SetAutomaticActivation(enabled));
-                }
-                WorkerCommand::SetAutomaticActivationSecondary(enabled) => {
-                    let _ = limit_commands
-                        .send(WorkerCommand::SetAutomaticActivationSecondary(enabled));
-                }
-                WorkerCommand::SetScheduledActivations(schedules) => {
-                    let _ = limit_commands.send(WorkerCommand::SetScheduledActivations(schedules));
-                }
-                WorkerCommand::SetAutoActivationPauses(pauses) => {
-                    let _ = limit_commands.send(WorkerCommand::SetAutoActivationPauses(pauses));
-                }
-                WorkerCommand::SetHistoryRetentionDays(days) => {
-                    let _ = usage_commands.send(WorkerCommand::SetHistoryRetentionDays(days));
-                }
-                WorkerCommand::SetUsageRefreshInterval(interval) => {
-                    let _ = usage_commands.send(WorkerCommand::SetUsageRefreshInterval(interval));
-                }
-                WorkerCommand::SetUsageCollectionEnabled(enabled) => {
-                    let _ = usage_commands.send(WorkerCommand::SetUsageCollectionEnabled(enabled));
+                WorkerCommand::ClearUsageData(_)
+                | WorkerCommand::ResumeUsageRefresh(_)
+                | WorkerCommand::SetHistoryRetentionDays(_)
+                | WorkerCommand::SetUsageRefreshInterval(_)
+                | WorkerCommand::SetUsageCollectionEnabled(_) => {
+                    let _ = usage_commands.send(command);
                 }
             }
         }
@@ -646,26 +622,35 @@ fn run_usage_task_with_rate_limit(
     // a provider's first quota request completes. Keep the potentially
     // expensive refresh scan behind `limits_ready` so it does not compete with
     // that first network request.
-    if (usage_collection_enabled || load_cached_usage_when_disabled)
-        && let Ok(usage) = provider.load_cached_usage_statistics(history_retention_days)
-    {
-        let _ = events.send(WorkerEvent::UsageLoadedFromCache(usage));
+    let load_cache = |provider: &mut dyn UsageProvider, days| {
+        if let Ok(usage) = provider.load_cached_usage_statistics(days) {
+            let _ = events.send(WorkerEvent::UsageLoadedFromCache(usage));
+        }
+    };
+    if usage_collection_enabled || load_cached_usage_when_disabled {
+        load_cache(&mut provider, history_retention_days);
     }
     let mut next_refresh = Instant::now();
     #[cfg(not(test))]
     let mut healed_pricing = 0u64;
     let mut paused_after_clear = None::<u64>;
+    // Cache loads can also persist provider state. Defer them across a clear
+    // barrier, including settings changes while waiting for the first quota.
+    let mut reload_cache = false;
     while !limits_ready || !usage_collection_enabled {
+        if paused_after_clear.is_none() && reload_cache {
+            if usage_collection_enabled || load_cached_usage_when_disabled {
+                load_cache(&mut provider, history_retention_days);
+            }
+            reload_cache = false;
+        }
         match commands.recv() {
             Ok(WorkerCommand::Shutdown) | Err(_) => return,
             Ok(WorkerCommand::LimitsReady) => limits_ready = true,
             Ok(WorkerCommand::SetUsageCollectionEnabled(enabled)) => {
                 if enabled && !usage_collection_enabled {
                     usage_collection_enabled = true;
-                    if let Ok(usage) = provider.load_cached_usage_statistics(history_retention_days)
-                    {
-                        let _ = events.send(WorkerEvent::UsageLoadedFromCache(usage));
-                    }
+                    reload_cache = true;
                     next_refresh = Instant::now();
                 } else {
                     usage_collection_enabled = enabled;
@@ -675,12 +660,7 @@ fn run_usage_task_with_rate_limit(
                 let days = days.clamp(1, crate::platform::local_time::RETENTION_DAYS);
                 if days != history_retention_days {
                     history_retention_days = days;
-                    if (usage_collection_enabled || load_cached_usage_when_disabled)
-                        && let Ok(usage) =
-                            provider.load_cached_usage_statistics(history_retention_days)
-                    {
-                        let _ = events.send(WorkerEvent::UsageLoadedFromCache(usage));
-                    }
+                    reload_cache = true;
                 }
             }
             Ok(WorkerCommand::SetUsageRefreshInterval(interval)) => {
@@ -726,33 +706,29 @@ fn run_usage_task_with_rate_limit(
         {
             usage_identity = Some(identity);
             let _ = events.send(WorkerEvent::UsageUpdated(UsageStatistics::default()));
-            if usage_collection_enabled && paused_after_clear.is_none() {
-                if let Ok(usage) = provider.load_cached_usage_statistics(history_retention_days) {
-                    let _ = events.send(WorkerEvent::UsageLoadedFromCache(usage));
-                }
+            if usage_collection_enabled {
+                reload_cache = true;
                 next_refresh = Instant::now();
             }
+        }
+        if paused_after_clear.is_none() && reload_cache {
+            if usage_collection_enabled || load_cached_usage_when_disabled {
+                load_cache(&mut provider, history_retention_days);
+            }
+            reload_cache = false;
         }
         if !usage_collection_enabled {
             match commands.recv() {
                 Ok(WorkerCommand::Shutdown) | Err(_) => break,
                 Ok(WorkerCommand::SetUsageCollectionEnabled(true)) => {
                     usage_collection_enabled = true;
-                    if let Ok(usage) = provider.load_cached_usage_statistics(history_retention_days)
-                    {
-                        let _ = events.send(WorkerEvent::UsageLoadedFromCache(usage));
-                    }
+                    reload_cache = true;
                     next_refresh = Instant::now();
                 }
                 Ok(WorkerCommand::SetHistoryRetentionDays(days)) => {
                     history_retention_days =
                         days.clamp(1, crate::platform::local_time::RETENTION_DAYS);
-                    if load_cached_usage_when_disabled
-                        && let Ok(usage) =
-                            provider.load_cached_usage_statistics(history_retention_days)
-                    {
-                        let _ = events.send(WorkerEvent::UsageLoadedFromCache(usage));
-                    }
+                    reload_cache = true;
                 }
                 Ok(WorkerCommand::SetUsageRefreshInterval(interval)) => {
                     usage_refresh_interval = interval.max(Duration::from_secs(60));
@@ -847,10 +823,7 @@ fn run_usage_task_with_rate_limit(
                 let days = days.clamp(1, crate::platform::local_time::RETENTION_DAYS);
                 if days != history_retention_days {
                     history_retention_days = days;
-                    if let Ok(usage) = provider.load_cached_usage_statistics(history_retention_days)
-                    {
-                        let _ = events.send(WorkerEvent::UsageLoadedFromCache(usage));
-                    }
+                    reload_cache = true;
                     next_refresh = Instant::now();
                 }
             }
@@ -933,12 +906,6 @@ fn run_usage_task(
     );
 }
 
-/// Each instance reads exactly one login, so its sample is also the one that
-/// decides activation.
-fn activation_limits(limits: &RateLimits) -> Option<&RateLimits> {
-    Some(limits)
-}
-
 fn tick(
     provider: &mut impl LimitProvider,
     activator: Option<&mut dyn Activator>,
@@ -986,7 +953,9 @@ fn tick(
                 Some(kind) => limits.weekly_exhausted_for(kind, pool),
                 None => pool == ActivationPool::Primary && limits.weekly_exhausted(),
             };
-            let scheduled_due = session_window_available
+            let scheduled_due = (session_window_available
+                && (provider_kind != Some(ProviderKind::Antigravity)
+                    || !weekly_blocks_auto_activation))
                 .then(|| {
                     scheduler::due_scheduled_activation_for(scheduled_activations, state, pool, now)
                 })
@@ -1089,11 +1058,11 @@ fn tick(
                     .observe(&window, is_unactivated, sample_at);
             }
         }
-    } else if let Some(sample) = activation_limits(&limits) {
+    } else {
         state.observe(
-            &sample.primary,
-            sample.primary_window_is_unactivated,
-            sample.sampled_at,
+            &limits.primary,
+            limits.primary_window_is_unactivated,
+            limits.sampled_at,
         );
     }
 
@@ -1263,6 +1232,20 @@ mod tests {
         assert!(retired.load(Ordering::Acquire));
     }
 
+    fn test_options(directory: &std::path::Path) -> WorkerOptions {
+        WorkerOptions {
+            activation_path: directory.join("activation.toml"),
+            automatic_activation: false,
+            automatic_activation_secondary: false,
+            schedules: Vec::new(),
+            pauses: Vec::new(),
+            history_retention_days: 30,
+            usage_refresh_interval: Duration::from_secs(300),
+            usage_collection_enabled: true,
+            limit_refresh_interval: Duration::from_secs(300),
+        }
+    }
+
     #[test]
     fn repeated_quota_updates_only_wake_a_waiting_usage_task_once() {
         let directory = tempfile::tempdir().unwrap();
@@ -1275,17 +1258,7 @@ mod tests {
             run_limit_task(
                 ScriptedProvider::new(vec![limits_at(15, 0)]),
                 None,
-                WorkerOptions {
-                    activation_path: directory.path().join("activation.toml"),
-                    automatic_activation: false,
-                    automatic_activation_secondary: false,
-                    schedules: Vec::new(),
-                    pauses: Vec::new(),
-                    history_retention_days: 30,
-                    usage_refresh_interval: Duration::from_secs(300),
-                    usage_collection_enabled: true,
-                    limit_refresh_interval: Duration::from_secs(300),
-                },
+                test_options(directory.path()),
                 rx,
                 events,
                 initially_ready,
@@ -1456,17 +1429,7 @@ mod tests {
             ScriptedProvider::new(vec![limits_at(15, 0)]),
             BlockedScan(Arc::clone(&release)),
             Some(Box::new(CountingActivator(0))),
-            WorkerOptions {
-                activation_path: directory.path().join("activation.toml"),
-                automatic_activation: false,
-                automatic_activation_secondary: false,
-                schedules: Vec::new(),
-                pauses: Vec::new(),
-                history_retention_days: 30,
-                usage_refresh_interval: Duration::from_secs(300),
-                usage_collection_enabled: true,
-                limit_refresh_interval: Duration::from_secs(300),
-            },
+            test_options(directory.path()),
         );
         let events_rx = worker.events.take().unwrap();
         let retired = worker.retired_flag();
@@ -1503,17 +1466,7 @@ mod tests {
                 refresh_without_limits: false,
             },
             None,
-            WorkerOptions {
-                activation_path: directory.path().join("activation.toml"),
-                automatic_activation: false,
-                automatic_activation_secondary: false,
-                schedules: Vec::new(),
-                pauses: Vec::new(),
-                history_retention_days: 30,
-                usage_refresh_interval: Duration::from_secs(300),
-                usage_collection_enabled: true,
-                limit_refresh_interval: Duration::from_secs(300),
-            },
+            test_options(directory.path()),
         );
         let cancelled = given
             .lock()
@@ -1670,6 +1623,14 @@ mod tests {
         );
     }
 
+    fn tick_primary(
+        provider: &mut ScriptedProvider,
+        activator: &mut CountingActivator,
+        state: &mut ActivationState,
+    ) -> Vec<WorkerEvent> {
+        tick(provider, Some(activator), state, true, false, &[], &[]).unwrap()
+    }
+
     #[test]
     fn tick_baselines_then_activates_only_when_reset_changes() {
         let mut provider = ScriptedProvider::new(vec![
@@ -1682,38 +1643,11 @@ mod tests {
         let mut activator = CountingActivator(0);
         let mut state = ActivationState::default();
 
-        tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
+        tick_primary(&mut provider, &mut activator, &mut state);
         assert_eq!(activator.0, 0);
-        tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
+        tick_primary(&mut provider, &mut activator, &mut state);
         assert_eq!(activator.0, 0);
-        let events = tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
+        let events = tick_primary(&mut provider, &mut activator, &mut state);
         assert_eq!(activator.0, 1);
         assert!(matches!(
             events[0],
@@ -1724,16 +1658,7 @@ mod tests {
             WorkerEvent::ActivationSucceeded(ActivationPool::Primary)
         ));
         assert!(matches!(events[2], WorkerEvent::LimitsUpdated(_)));
-        tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
+        tick_primary(&mut provider, &mut activator, &mut state);
         assert_eq!(activator.0, 1);
     }
 
@@ -1778,49 +1703,13 @@ mod tests {
         let mut activator = CountingActivator(0);
         let mut state = ActivationState::default();
 
-        tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
+        tick_primary(&mut provider, &mut activator, &mut state);
         assert_eq!(activator.0, 0);
-        tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
+        tick_primary(&mut provider, &mut activator, &mut state);
         assert_eq!(activator.0, 0);
-        tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
+        tick_primary(&mut provider, &mut activator, &mut state);
         assert_eq!(activator.0, 1);
-        tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
+        tick_primary(&mut provider, &mut activator, &mut state);
         assert_eq!(activator.0, 1);
     }
 
@@ -1858,16 +1747,7 @@ mod tests {
         let mut state = ActivationState::default();
         state.last_seen_resets_at = Some(previous_reset);
 
-        let events = tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
+        let events = tick_primary(&mut provider, &mut activator, &mut state);
 
         assert_eq!(activator.0, 1);
         assert!(
@@ -1902,36 +1782,9 @@ mod tests {
         let mut activator = CountingActivator(0);
         let mut state = ActivationState::default();
 
-        tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
-        tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
-        let events = tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
+        tick_primary(&mut provider, &mut activator, &mut state);
+        tick_primary(&mut provider, &mut activator, &mut state);
+        let events = tick_primary(&mut provider, &mut activator, &mut state);
 
         assert_eq!(activator.0, 1);
         assert!(events.iter().any(|event| matches!(
@@ -2072,38 +1925,11 @@ mod tests {
         let mut activator = CountingActivator(0);
         let mut state = ActivationState::default();
 
-        tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
-        tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
+        tick_primary(&mut provider, &mut activator, &mut state);
+        tick_primary(&mut provider, &mut activator, &mut state);
         assert_eq!(activator.0, 1);
 
-        tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
+        tick_primary(&mut provider, &mut activator, &mut state);
         assert_eq!(activator.0, 1);
     }
 
@@ -2156,26 +1982,8 @@ mod tests {
         let mut activator = CountingActivator(0);
         let mut state = ActivationState::default();
 
-        tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
-        tick(
-            &mut provider,
-            Some(&mut activator),
-            &mut state,
-            true,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
+        tick_primary(&mut provider, &mut activator, &mut state);
+        tick_primary(&mut provider, &mut activator, &mut state);
 
         assert_eq!(activator.0, 0);
     }
@@ -2213,8 +2021,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn manual_refresh_immediately_scans_for_missing_usage() {
+    struct UsageTask {
+        commands_tx: Sender<WorkerCommand>,
+        events_rx: Receiver<WorkerEvent>,
+        refreshes: Arc<std::sync::atomic::AtomicUsize>,
+        task: thread::JoinHandle<()>,
+    }
+
+    fn counting_usage_task(interval: u64, enabled: bool, ready: bool) -> UsageTask {
         let (commands_tx, commands_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
         let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2226,13 +2040,66 @@ mod tests {
             run_usage_task(
                 provider,
                 30,
-                Duration::from_secs(300),
-                true,
+                Duration::from_secs(interval),
+                enabled,
                 commands_rx,
                 events_tx,
-                true,
+                ready,
             );
         });
+        UsageTask {
+            commands_tx,
+            events_rx,
+            refreshes,
+            task,
+        }
+    }
+
+    #[test]
+    fn clearing_defers_cache_loads_even_when_collection_and_retention_change() {
+        let UsageTask {
+            commands_tx,
+            events_rx,
+            task,
+            ..
+        } = counting_usage_task(300, false, false);
+        for command in [
+            WorkerCommand::ClearUsageData(1),
+            WorkerCommand::SetUsageCollectionEnabled(true),
+            WorkerCommand::SetHistoryRetentionDays(7),
+            WorkerCommand::LimitsReady,
+            WorkerCommand::SetHistoryRetentionDays(14),
+            WorkerCommand::SetUsageCollectionEnabled(false),
+            WorkerCommand::SetUsageCollectionEnabled(true),
+            WorkerCommand::ResumeUsageRefresh(2),
+            WorkerCommand::ClearUsageData(3),
+        ] {
+            commands_tx.send(command).unwrap();
+        }
+        for expected in [1, 3] {
+            assert!(
+                matches!(events_rx.recv_timeout(Duration::from_secs(2)), Ok(WorkerEvent::UsageDataCleared(g)) if g == expected)
+            );
+        }
+        commands_tx
+            .send(WorkerCommand::ResumeUsageRefresh(3))
+            .unwrap();
+        assert!(matches!(
+            recv_usage_event(&events_rx),
+            Some(WorkerEvent::UsageLoadedFromCache(_))
+        ));
+        commands_tx.send(WorkerCommand::Shutdown).unwrap();
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn manual_refresh_immediately_scans_for_missing_usage() {
+        let UsageTask {
+            commands_tx,
+            events_rx,
+            refreshes,
+            task,
+        } = counting_usage_task(300, true, true);
 
         // Cached snapshot, then the initial live usage scan.
         assert!(matches!(
@@ -2318,24 +2185,12 @@ mod tests {
 
     #[test]
     fn clear_pauses_pre_limits_worker_until_resume_then_rescans() {
-        let (commands_tx, commands_rx) = mpsc::channel();
-        let (events_tx, events_rx) = mpsc::channel();
-        let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let provider = CountingUsageProvider {
-            refreshes: Arc::clone(&refreshes),
-            refresh_without_limits: false,
-        };
-        let task = thread::spawn(move || {
-            run_usage_task(
-                provider,
-                30,
-                Duration::from_secs(3600),
-                true,
-                commands_rx,
-                events_tx,
-                false,
-            );
-        });
+        let UsageTask {
+            commands_tx,
+            events_rx,
+            refreshes,
+            task,
+        } = counting_usage_task(3600, true, false);
 
         // Ack without wiping; the worker is paused even before limits are ready.
         commands_tx.send(WorkerCommand::ClearUsageData(7)).unwrap();
@@ -2414,17 +2269,7 @@ mod tests {
                 refresh_without_limits: true,
             },
             None,
-            WorkerOptions {
-                activation_path: directory.path().join("activation.toml"),
-                automatic_activation: false,
-                automatic_activation_secondary: false,
-                schedules: Vec::new(),
-                pauses: Vec::new(),
-                history_retention_days: 30,
-                usage_refresh_interval: Duration::from_secs(300),
-                usage_collection_enabled: true,
-                limit_refresh_interval: Duration::from_secs(300),
-            },
+            test_options(directory.path()),
         );
         let events_rx = worker.events.take().unwrap();
 
@@ -2441,24 +2286,12 @@ mod tests {
 
     #[test]
     fn disabled_usage_collection_stays_idle_until_enabled() {
-        let (commands_tx, commands_rx) = mpsc::channel();
-        let (events_tx, events_rx) = mpsc::channel();
-        let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let provider = CountingUsageProvider {
-            refreshes: Arc::clone(&refreshes),
-            refresh_without_limits: false,
-        };
-        let task = thread::spawn(move || {
-            run_usage_task(
-                provider,
-                30,
-                Duration::from_secs(300),
-                false,
-                commands_rx,
-                events_tx,
-                true,
-            );
-        });
+        let UsageTask {
+            commands_tx,
+            events_rx,
+            refreshes,
+            task,
+        } = counting_usage_task(300, false, true);
 
         assert!(no_usage_update(&events_rx, Duration::from_millis(200)));
         assert_eq!(refreshes.load(Ordering::SeqCst), 0);
@@ -2482,24 +2315,12 @@ mod tests {
 
     #[test]
     fn unrelated_commands_do_not_restart_usage_scan_or_republish_cache() {
-        let (commands_tx, commands_rx) = mpsc::channel();
-        let (events_tx, events_rx) = mpsc::channel();
-        let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let provider = CountingUsageProvider {
-            refreshes: Arc::clone(&refreshes),
-            refresh_without_limits: false,
-        };
-        let task = thread::spawn(move || {
-            run_usage_task(
-                provider,
-                30,
-                Duration::from_secs(300),
-                true,
-                commands_rx,
-                events_tx,
-                true,
-            );
-        });
+        let UsageTask {
+            commands_tx,
+            events_rx,
+            refreshes,
+            task,
+        } = counting_usage_task(300, true, true);
 
         assert!(recv_usage_update(&events_rx));
         assert!(recv_usage_update(&events_rx));
@@ -2534,24 +2355,12 @@ mod tests {
 
     #[test]
     fn changed_history_range_reloads_cache_and_scans_once() {
-        let (commands_tx, commands_rx) = mpsc::channel();
-        let (events_tx, events_rx) = mpsc::channel();
-        let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let provider = CountingUsageProvider {
-            refreshes: Arc::clone(&refreshes),
-            refresh_without_limits: false,
-        };
-        let task = thread::spawn(move || {
-            run_usage_task(
-                provider,
-                30,
-                Duration::from_secs(300),
-                true,
-                commands_rx,
-                events_tx,
-                true,
-            );
-        });
+        let UsageTask {
+            commands_tx,
+            events_rx,
+            refreshes,
+            task,
+        } = counting_usage_task(300, true, true);
 
         assert!(recv_usage_update(&events_rx));
         assert!(recv_usage_update(&events_rx));
@@ -2571,24 +2380,12 @@ mod tests {
 
     #[test]
     fn cached_usage_is_published_before_first_limits_update() {
-        let (commands_tx, commands_rx) = mpsc::channel();
-        let (events_tx, events_rx) = mpsc::channel();
-        let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let provider = CountingUsageProvider {
-            refreshes: Arc::clone(&refreshes),
-            refresh_without_limits: false,
-        };
-        let task = thread::spawn(move || {
-            run_usage_task(
-                provider,
-                30,
-                Duration::from_secs(300),
-                true,
-                commands_rx,
-                events_tx,
-                false,
-            );
-        });
+        let UsageTask {
+            commands_tx,
+            events_rx,
+            refreshes,
+            task,
+        } = counting_usage_task(300, true, false);
 
         // The cache arrives even while the first rate-limit request is still
         // pending; no filesystem refresh has happened yet.
@@ -2967,6 +2764,27 @@ mod tests {
             enabled: true,
             target: ActivationTarget::Both,
         };
+
+        let mut exhausted = MultiPoolActivator::new();
+        tick(
+            &mut ScriptedProvider::new(vec![antigravity_limits(
+                inactive.clone(),
+                inactive.clone(),
+                98,
+                100,
+            )]),
+            Some(&mut exhausted),
+            &mut ActivationState::default(),
+            false,
+            false,
+            std::slice::from_ref(&schedule),
+            &[],
+        )
+        .unwrap();
+        assert!(
+            exhausted.calls.is_empty(),
+            "schedule must respect the weekly floor for both pools"
+        );
 
         let mut activator = MultiPoolActivator::new();
         activator.fail_pool = Some(ActivationPool::Secondary);

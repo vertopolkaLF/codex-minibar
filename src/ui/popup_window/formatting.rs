@@ -25,24 +25,6 @@ pub(super) fn format_expired_at(at: DateTime<Utc>) -> String {
     }
 }
 
-/// Start of the current 5h window: resets_at minus duration.
-pub(super) fn window_started_at(window: &LimitWindow) -> Option<DateTime<Utc>> {
-    match (window.resets_at, window.duration_minutes) {
-        (Some(reset), Some(minutes)) => Some(reset - ChronoDuration::minutes(i64::from(minutes))),
-        _ => None,
-    }
-}
-
-pub(crate) fn format_last_activation(
-    limits: &RateLimits,
-    fallback_attempt: Option<DateTime<Utc>>,
-) -> String {
-    window_started_at(&limits.primary)
-        .or(fallback_attempt)
-        .map(format_activation_at)
-        .unwrap_or_else(|| crate::i18n::tr("never").into())
-}
-
 pub(crate) fn credits_display_value(provider: ProviderKind, limits: &RateLimits) -> Option<String> {
     if limits.credits.unlimited {
         return Some(crate::i18n::tr("unlimited").into());

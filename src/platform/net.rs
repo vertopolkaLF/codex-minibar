@@ -125,11 +125,7 @@ fn copy_limited(
         writer.write_all(&buf[..read]).context("write download")?;
         on_progress(total);
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// The body of `response`, or `None` when it is larger than `limit` bytes.

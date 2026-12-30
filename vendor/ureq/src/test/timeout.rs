@@ -9,8 +9,7 @@ use std::{
 
 use super::super::*;
 
-// Send an HTTP response on the TcpStream at a rate of two bytes every 10
-// milliseconds, for a total of 600 bytes.
+// Send two bytes every 100 ms.
 fn dribble_body_respond(mut stream: TcpStream, contents: &[u8]) -> io::Result<()> {
     read_request(&stream);
     let headers = format!(
@@ -44,7 +43,6 @@ fn get_and_expect_timeout(url: String) {
 
 #[test]
 fn overall_timeout_during_body() {
-    // Start a test server on an available port, that dribbles out a response at 1 write per 10ms.
     let server = TestServer::new(|stream| dribble_body_respond(stream, &[b'a'; 300]));
     let url = format!("http://localhost:{}/", server.port);
     get_and_expect_timeout(url);
@@ -83,72 +81,43 @@ fn dribble_headers_respond(mut stream: TcpStream) -> io::Result<()> {
     Ok(())
 }
 
+fn assert_timeout(result: std::result::Result<Response, crate::Error>) {
+    let err = result.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Io);
+    let io_error = err.source().unwrap().downcast_ref::<io::Error>().unwrap();
+    assert_eq!(io_error.kind(), io::ErrorKind::TimedOut);
+}
+
 #[test]
 fn read_timeout_during_headers() {
     let server = TestServer::new(dribble_headers_respond);
     let url = format!("http://localhost:{}/", server.port);
     let agent = builder().timeout_read(Duration::from_millis(10)).build();
     let result = agent.get(&url).call();
-    match result {
-        Ok(_) => Err("successful response".to_string()),
-        Err(e) if e.kind() == ErrorKind::Io => {
-            let ioe: Option<&io::Error> = e.source().and_then(|s| s.downcast_ref());
-            match ioe {
-                Some(e) if e.kind() == io::ErrorKind::TimedOut => Ok(()),
-                _ => Err(format!("wrong error type {:?}", e)),
-            }
-        }
-        Err(e) => Err(format!("Unexpected error type: {:?}", e)),
-    }
-    .expect("expected timeout but got something else");
+    assert_timeout(result);
 }
 
 #[test]
 fn overall_timeout_during_headers() {
-    // Start a test server on an available port, that dribbles out a response at 1 write per 10ms.
     let server = TestServer::new(dribble_headers_respond);
     let url = format!("http://localhost:{}/", server.port);
     let agent = builder().timeout(Duration::from_millis(500)).build();
     let result = agent.get(&url).call();
-    match result {
-        Ok(_) => Err("successful response".to_string()),
-        Err(e) if e.kind() == ErrorKind::Io => {
-            let ioe: Option<&io::Error> = e.source().and_then(|s| s.downcast_ref());
-            match ioe {
-                Some(e) if e.kind() == io::ErrorKind::TimedOut => Ok(()),
-                _ => Err(format!("wrong error type {:?}", e)),
-            }
-        }
-        Err(e) => Err(format!("Unexpected error type: {:?}", e)),
-    }
-    .expect("expected timeout but got something else");
+    assert_timeout(result);
 }
 
 #[test]
 fn overall_timeout_override_during_headers() {
-    // Start a test server on an available port, that dribbles out a response at 1 write per 10ms.
     let server = TestServer::new(dribble_headers_respond);
     let url = format!("http://localhost:{}/", server.port);
     let agent = builder().timeout(Duration::from_secs(90000)).build();
     let result = agent.get(&url).timeout(Duration::from_millis(500)).call();
-    match result {
-        Ok(_) => Err("successful response".to_string()),
-        Err(e) if e.kind() == ErrorKind::Io => {
-            let ioe: Option<&io::Error> = e.source().and_then(|s| s.downcast_ref());
-            match ioe {
-                Some(e) if e.kind() == io::ErrorKind::TimedOut => Ok(()),
-                _ => Err(format!("wrong error type {:?}", e)),
-            }
-        }
-        Err(e) => Err(format!("Unexpected error type: {:?}", e)),
-    }
-    .expect("expected timeout but got something else");
+    assert_timeout(result);
 }
 
 #[test]
 #[cfg(feature = "json")]
 fn overall_timeout_reading_json() {
-    // Start a test server on an available port, that dribbles out a response at 1 write per 10ms.
     let server = TestServer::new(|stream| {
         dribble_body_respond(
             stream,

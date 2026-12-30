@@ -137,3 +137,13 @@ fn first_provider_prefers_enabled_nav_order() {
     assert_eq!(first_provider_in_order(&[]), None);
     assert!(matches!(first_provider_page(&[]), Page::NoProviders));
 }
+
+#[test]
+fn picker_navigation_clamps_to_the_filtered_choices() {
+    assert_eq!(super::picker_index("down", 0, None), None);
+    assert_eq!(super::picker_index("pagedown", 10, None), Some(0));
+    assert_eq!(super::picker_index("pagedown", 10, Some(4)), Some(9));
+    assert_eq!(super::picker_index("pageup", 10, Some(4)), Some(0));
+    assert_eq!(super::picker_index("up", 3, Some(9)), Some(2));
+    assert_eq!(super::picker_index("enter", 3, Some(0)), None);
+}

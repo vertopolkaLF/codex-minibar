@@ -14,7 +14,7 @@ const DESKTOP_ENTRY: &str =
 
 pub async fn register_portal() -> Result<()> {
     static REGISTERED: OnceLock<()> = OnceLock::new();
-    if REGISTERED.get().is_some() {
+    if crate::platform::paths::fake_sandbox() || REGISTERED.get().is_some() {
         return Ok(());
     }
     ensure_desktop_entry()?;
@@ -39,8 +39,9 @@ fn ensure_desktop_entry() -> Result<()> {
 }
 
 fn ensure_entry_in(data_home: &Path, data_dirs: &[PathBuf], executable: &Path) -> Result<()> {
-    let path = data_home.join("applications").join(DESKTOP_FILE);
-    let entry = desktop_entry(DESKTOP_ENTRY, executable).replacen(
+    let directory = data_home.join("applications");
+    let path = directory.join(DESKTOP_FILE);
+    let entry = desktop_entry(DESKTOP_ENTRY, executable)?.replacen(
         "[Desktop Entry]\n",
         &format!("[Desktop Entry]\n{MANAGED}\n"),
         1,
@@ -54,16 +55,7 @@ fn ensure_entry_in(data_home: &Path, data_dirs: &[PathBuf], executable: &Path) -
     {
         ensure_portable_icon(data_home);
         if previous != entry {
-            let mut staged = tempfile::NamedTempFile::new_in(path.parent().unwrap())
-                .context("stage managed desktop entry")?;
-            staged
-                .write_all(entry.as_bytes())
-                .context("write managed desktop entry")?;
-            staged
-                .as_file()
-                .sync_all()
-                .context("flush managed desktop entry")?;
-            staged
+            super::autostart::stage_entry(&directory, entry.as_bytes())?
                 .persist(&path)
                 .context("replace managed desktop entry")?;
         }
@@ -76,16 +68,8 @@ fn ensure_entry_in(data_home: &Path, data_dirs: &[PathBuf], executable: &Path) -
         return Ok(());
     }
     ensure_portable_icon(data_home);
-    let directory = data_home.join("applications");
     std::fs::create_dir_all(&directory).context("create desktop entry directory")?;
-    let path = directory.join(DESKTOP_FILE);
-    let mut file = tempfile::NamedTempFile::new_in(&directory)
-        .context("stage desktop entry for portal identity")?;
-    file.write_all(entry.as_bytes())
-        .context("write desktop entry for portal identity")?;
-    file.as_file()
-        .sync_all()
-        .context("flush desktop entry for portal identity")?;
+    let file = super::autostart::stage_entry(&directory, entry.as_bytes())?;
     // Publish complete contents without replacing an entry created since
     // the search above. Never expose a partial launcher to desktop services.
     match file.persist_noclobber(&path) {
@@ -144,8 +128,11 @@ pub(super) fn invalidate_icon_cache(data_home: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn desktop_entry(template: &str, executable: &Path) -> String {
-    desktop_entry_for_command(template, &super::autostart::desktop_command(executable))
+pub(super) fn desktop_entry(template: &str, executable: &Path) -> Result<String> {
+    Ok(desktop_entry_for_command(
+        template,
+        &super::autostart::desktop_command(executable)?,
+    ))
 }
 
 fn desktop_entry_for_command(template: &str, quoted: &str) -> String {
@@ -236,7 +223,7 @@ mod tests {
         let directory = root.path().join("applications");
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join(DESKTOP_FILE);
-        let custom = desktop_entry(DESKTOP_ENTRY, Path::new("/user/chosen/program"));
+        let custom = desktop_entry(DESKTOP_ENTRY, Path::new("/user/chosen/program")).unwrap();
         std::fs::write(&path, &custom).unwrap();
         ensure_entry_in(root.path(), &[], Path::new("/new/portable/program")).unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), custom);
@@ -315,7 +302,7 @@ mod tests {
                     .unwrap();
             assert_eq!(
                 installed,
-                desktop_entry(DESKTOP_ENTRY, &prefix.join("bin/codex-minibar"))
+                desktop_entry(DESKTOP_ENTRY, &prefix.join("bin/codex-minibar")).unwrap()
             );
         }
     }

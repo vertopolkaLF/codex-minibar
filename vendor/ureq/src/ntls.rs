@@ -3,12 +3,6 @@ use crate::error::ErrorKind;
 use crate::stream::{ReadWrite, TlsConnector};
 
 use std::net::TcpStream;
-use std::sync::Arc;
-
-#[allow(dead_code)]
-pub(crate) fn default_tls_config() -> std::sync::Arc<dyn TlsConnector> {
-    Arc::new(native_tls::TlsConnector::new().unwrap())
-}
 
 impl TlsConnector for native_tls::TlsConnector {
     fn connect(&self, dns_name: &str, io: Box<dyn ReadWrite>) -> Result<Box<dyn ReadWrite>, Error> {
@@ -29,7 +23,6 @@ impl TlsConnector for native_tls::TlsConnector {
     }
 }
 
-#[cfg(feature = "native-tls")]
 impl ReadWrite for native_tls::TlsStream<Box<dyn ReadWrite>> {
     fn socket(&self) -> Option<&TcpStream> {
         self.get_ref().socket()

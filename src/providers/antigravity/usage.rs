@@ -39,7 +39,8 @@ pub(super) struct Reader {
     databases: BTreeMap<PathBuf, CachedDatabase>,
     /// Fingerprints of the history last written to the store. The decoded
     /// calls are dropped after that write; an unchanged set skips the reread.
-    settled: BTreeMap<PathBuf, Fingerprint>,
+    settled: Option<BTreeMap<PathBuf, Fingerprint>>,
+    generation: u64,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -102,16 +103,20 @@ impl Reader {
             provider,
             profile,
             databases: BTreeMap::new(),
-            settled: BTreeMap::new(),
+            settled: None,
+            generation: 0,
             cancelled: Arc::default(),
         }
     }
 
     /// True when every current database still matches the history already stored.
     fn history_settled(&self, paths: &BTreeSet<PathBuf>) -> bool {
-        self.settled.len() == paths.len()
+        let Some(settled) = &self.settled else {
+            return false;
+        };
+        settled.len() == paths.len()
             && paths.iter().all(|path| {
-                self.settled.get(path).is_some_and(|seen| {
+                settled.get(path).is_some_and(|seen| {
                     Fingerprint::read(path).is_ok_and(|current| &current == seen)
                 })
             })
@@ -231,7 +236,8 @@ impl UsageProvider for Reader {
             super::configured_profiles(&crate::settings::store::read().instances)
         })?;
         let paths = conversation_databases(roots.clone(), &excluded)?;
-        if self.history_settled(&paths) {
+        let generation = store::usage_clear_generation();
+        if self.generation == generation && self.history_settled(&paths) {
             return self.load_cached_usage_statistics(history_days);
         }
         let scan = match self.scan(roots, &excluded, Local::now()) {
@@ -252,11 +258,13 @@ impl UsageProvider for Reader {
             store.replace_usage_rollup(self.provider, &scan.rollup, &scan.files)
         });
         if saved.is_ok() {
-            self.settled = self
-                .databases
-                .iter()
-                .map(|(path, cached)| (path.clone(), cached.fingerprint.clone()))
-                .collect();
+            self.generation = generation;
+            self.settled = Some(
+                self.databases
+                    .iter()
+                    .map(|(path, cached)| (path.clone(), cached.fingerprint.clone()))
+                    .collect(),
+            );
         }
         self.forget_decoded_history();
         saved?;
@@ -331,11 +339,7 @@ fn data_roots(
             .map(|name| home.join(name)),
         );
     }
-    let t3_home = t3_home
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(expand_home)
-        .or_else(|| home.map(|home| home.join(".t3")));
+    let t3_home = super::t3_code_home_from(t3_home.map(Into::into), || home.map(Path::to_owned));
     if let Some(t3_home) = t3_home {
         for state in ["userdata", "dev"] {
             let profiles = t3_home.join(state).join("providers/antigravity");

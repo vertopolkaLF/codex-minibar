@@ -390,7 +390,6 @@ impl SettingsWindow {
                         .usage_stats
                         .is_supported()
             })
-            .cloned()
             .collect::<Vec<_>>();
         let mut grid = div().flex().flex_wrap().w_full().gap_y(px(10.0));
         if available.is_empty() {
@@ -399,48 +398,47 @@ impl SettingsWindow {
                 crate::i18n::tr("enable-a-provider-in-the-providers-tab-to-include-it-here"),
             ));
         }
-        for instance in &available {
+        for instance in available {
             let provider = instance.provider_id();
             let reason = crate::providers::instances::Capabilities::reason(
                 instance,
                 crate::providers::instances::Capability::UsageStats,
             )
             .or_else(|| {
-                (!instance.has_usage_stats_credential())
-                    .then_some(crate::i18n::tr("add-a-management-key"))
+                if crate::providers::registry::descriptor(instance.driver).usage_stats
+                    != crate::providers::registry::UsageStats::ManagementKey
+                {
+                    return None;
+                }
+                match self.credentials.get(&instance.id) {
+                    Some(status) => status.management_reason(),
+                    None => Some(crate::i18n::tr("checking")),
+                }
             })
             .or_else(|| {
                 (!instance.usage_stats).then_some(crate::i18n::tr(
                     "usage-statistics-are-off-on-this-provider-s-page",
                 ))
             });
+            let name = provider.qualified_name();
             let checked = reason.is_none() && instance.in_usage_overview;
             let check = kit::checkbox(
                 k,
                 format!("usage-provider-{}", provider.id()),
                 checked,
                 !usage_enabled || reason.is_some(),
-                Some(provider.qualified_name().into()),
+                Some(name.clone().into()),
                 Self::h(cx, move |this, checked: bool, _, cx| {
                     this.edit(cx, move |settings| {
                         settings.set_usage_overview_included(provider, checked)
                     })
                 }),
             );
-            let check = match reason {
-                Some(reason) => kit::tooltip_host(
-                    k,
-                    format!("usage-tip-{}", provider.id()),
-                    format!("{}\n{reason}", provider.qualified_name()),
-                    check,
-                ),
-                None => kit::tooltip_host(
-                    k,
-                    format!("usage-tip-{}", provider.id()),
-                    provider.qualified_name(),
-                    check,
-                ),
+            let tip = match reason {
+                Some(reason) => format!("{name}\n{reason}"),
+                None => name,
             };
+            let check = kit::tooltip_host(k, format!("usage-tip-{}", provider.id()), tip, check);
             grid = grid.child(div().w(relative(1.0 / 3.0)).pr(px(12.0)).child(check));
         }
         Row::new(
@@ -608,16 +606,12 @@ impl SettingsWindow {
         if !picker.open {
             return;
         }
-        let Some(last) = picker.choices.len().checked_sub(1) else {
+        let Some(next) = super::picker_index(
+            event.keystroke.key.as_str(),
+            picker.choices.len(),
+            picker.highlighted.or(picker.selected),
+        ) else {
             return;
-        };
-        let from = picker.highlighted.or(picker.selected);
-        let next = match event.keystroke.key.as_str() {
-            "down" => from.map_or(0, |index| (index + 1).min(last)),
-            "up" => from.map_or(0, |index| index.saturating_sub(1)),
-            "pagedown" => from.map_or(0, |index| (index + 8).min(last)),
-            "pageup" => from.map_or(0, |index| index.saturating_sub(8)),
-            _ => return,
         };
         picker.highlighted = Some(next);
         picker.reveal = Some(next);

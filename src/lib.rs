@@ -1,6 +1,7 @@
 pub mod app;
 pub mod format;
 pub mod i18n;
+mod jsonc;
 pub mod platform;
 pub mod providers;
 pub mod quota;

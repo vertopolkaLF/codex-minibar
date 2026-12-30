@@ -23,7 +23,7 @@ use std::{
 
 use anyhow::Result;
 
-use super::{PopupVisibility, Settings};
+use super::{PopupSurfaceVisibility, PopupVisibility, Settings};
 use crate::providers::instances::ProviderInstance;
 
 /// Runs after the writer thread finished a job and announced its commit.
@@ -60,9 +60,8 @@ static WRITER: LazyLock<Mutex<Option<Writer>>> = LazyLock::new(|| {
         .name("settings-writer".into())
         .spawn(move || {
             while let Ok(job) = rx.recv() {
-                // A panicking edit must not kill the writer for the session.
-                // Its reply sender is dropped, which the caller sees as an
-                // error.
+                // In unwind builds a panic drops the reply channel and the writer survives.
+                // Release builds abort on panic.
                 let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
                     .unwrap_or_else(|_| {
                         crate::platform::logger::info(
@@ -160,6 +159,7 @@ pub fn edit_snapshot(local: &mut Settings, edit: impl FnOnce(&mut Settings)) -> 
         Ok(patch) if patch.is_empty() => {}
         Ok(patch) => queue_result(move |settings| patch.apply(settings)),
         Err(error) => {
+            *local = before.clone();
             crate::platform::logger::info(format!("failed to queue a settings edit: {error:#}"))
         }
     }
@@ -262,15 +262,35 @@ fn merge_visibility(
     before: &PopupVisibility,
     after: &PopupVisibility,
 ) {
-    merge_entries(&mut current.bricks, &before.bricks, &after.bricks);
-    merge_scoped_entries(&mut current.instances, &before.instances, &after.instances);
-    merge_scoped_entries(&mut current.groups, &before.groups, &after.groups);
+    merge_entries(
+        &mut current.bricks,
+        &before.bricks,
+        &after.bricks,
+        PopupVisibility::default_brick_visibility,
+        PopupVisibility::default_brick_visibility,
+    );
+    merge_scoped_entries(
+        &mut current.instances,
+        &before.instances,
+        &after.instances,
+        before,
+        &current.bricks,
+    );
+    merge_scoped_entries(
+        &mut current.groups,
+        &before.groups,
+        &after.groups,
+        before,
+        &current.bricks,
+    );
 }
 
 fn merge_scoped_entries(
     current: &mut BTreeMap<String, BTreeMap<String, super::PopupSurfaceVisibility>>,
     before: &BTreeMap<String, BTreeMap<String, super::PopupSurfaceVisibility>>,
     after: &BTreeMap<String, BTreeMap<String, super::PopupSurfaceVisibility>>,
+    original: &PopupVisibility,
+    defaults: &BTreeMap<String, PopupSurfaceVisibility>,
 ) {
     let empty = BTreeMap::new();
     let ids = before
@@ -283,17 +303,30 @@ fn merge_scoped_entries(
             continue;
         }
         let bricks = current.entry(id.clone()).or_default();
-        merge_entries(bricks, old, new);
+        merge_entries(
+            bricks,
+            old,
+            new,
+            |key| original.visibility_for(key),
+            |key| {
+                defaults
+                    .get(key)
+                    .copied()
+                    .unwrap_or_else(|| PopupVisibility::default_brick_visibility(key))
+            },
+        );
         if bricks.is_empty() {
             current.remove(id);
         }
     }
 }
 
-fn merge_entries<T: Copy + PartialEq>(
-    current: &mut BTreeMap<String, T>,
-    before: &BTreeMap<String, T>,
-    after: &BTreeMap<String, T>,
+fn merge_entries(
+    current: &mut BTreeMap<String, PopupSurfaceVisibility>,
+    before: &BTreeMap<String, PopupSurfaceVisibility>,
+    after: &BTreeMap<String, PopupSurfaceVisibility>,
+    inherited_before: impl Fn(&str) -> PopupSurfaceVisibility,
+    inherited_now: impl Fn(&str) -> PopupSurfaceVisibility,
 ) {
     for key in before.keys().filter(|key| !after.contains_key(*key)) {
         current.remove(key);
@@ -302,7 +335,21 @@ fn merge_entries<T: Copy + PartialEq>(
         .iter()
         .filter(|(key, value)| before.get(*key) != Some(*value))
     {
-        current.insert(key.clone(), *value);
+        let old = before
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| inherited_before(key));
+        let mut merged = current
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| inherited_now(key));
+        if old.all_tab != value.all_tab {
+            merged.all_tab = value.all_tab;
+        }
+        if old.provider_tab != value.provider_tab {
+            merged.provider_tab = value.provider_tab;
+        }
+        current.insert(key.clone(), merged);
     }
 }
 
@@ -333,6 +380,29 @@ fn merge_instances(
             }
         })
         .collect::<Vec<_>>();
+    // Only an explicit move may override a newer order. Keep additions in
+    // their edited slots while restoring the committed order of shared ids.
+    if before
+        .iter()
+        .filter(|i| find(after, &i.id).is_some())
+        .map(|i| &i.id)
+        .eq(after
+            .iter()
+            .filter(|i| find(before, &i.id).is_some())
+            .map(|i| &i.id))
+    {
+        let mut order = committed
+            .iter()
+            .filter(|i| find(before, &i.id).is_some() && find(after, &i.id).is_some());
+        for index in 0..merged.len() {
+            if find(before, &merged[index].id).is_some()
+                && let Some(next) = order.next()
+                && let Some(at) = find(&merged, &next.id)
+            {
+                merged.swap(index, at);
+            }
+        }
+    }
     for (index, instance) in committed.iter().enumerate() {
         if find(before, &instance.id).is_some() || find(&merged, &instance.id).is_some() {
             continue;
@@ -383,10 +453,7 @@ fn scalar_document(settings: &Settings) -> Result<toml::map::Map<String, toml::V
     let mut stripped = settings.clone();
     stripped.instances.clear();
     stripped.popup_visibility = PopupVisibility::default();
-    let mut table = document(&stripped)?;
-    table.remove("instances");
-    table.remove("popup_visibility");
-    Ok(table)
+    document(&stripped)
 }
 
 fn document(settings: &Settings) -> Result<toml::map::Map<String, toml::Value>> {
@@ -445,12 +512,31 @@ pub fn read() -> Settings {
 fn commit<T>(update: impl FnOnce(&mut Settings) -> Result<T>) -> Result<T> {
     let path = crate::platform::paths::settings()?;
     let mut settings = Settings::load_or_create(&path)?;
-    let value = update(&mut settings)?;
-    settings.normalize_all();
-    settings.save(&path)?;
+    let value = match apply_and_save(&mut settings, update, |next| next.save(&path)) {
+        Ok(value) => value,
+        Err(error) => {
+            *UNANNOUNCED
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(settings);
+            return Err(error);
+        }
+    };
     *UNANNOUNCED
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Some(settings);
+    Ok(value)
+}
+
+fn apply_and_save<T>(
+    settings: &mut Settings,
+    update: impl FnOnce(&mut Settings) -> Result<T>,
+    save: impl FnOnce(&Settings) -> Result<()>,
+) -> Result<T> {
+    let mut next = settings.clone();
+    let value = update(&mut next)?;
+    next.normalize_all();
+    save(&next)?;
+    *settings = next;
     Ok(value)
 }
 
@@ -508,6 +594,51 @@ mod tests {
     }
 
     #[test]
+    fn failed_save_keeps_the_committed_snapshot_for_announcement() {
+        let mut settings = Settings::default();
+        let before = settings.clone();
+        assert!(
+            apply_and_save(
+                &mut settings,
+                |next| {
+                    next.start_at_login = !next.start_at_login;
+                    Ok(())
+                },
+                |_| anyhow::bail!("disk full")
+            )
+            .is_err()
+        );
+        assert_eq!(settings, before);
+    }
+
+    #[test]
+    fn rename_preserves_a_concurrent_move() {
+        let before = Settings::default().instances;
+        let mut after = before.clone();
+        after[0].name = "Renamed".into();
+        let mut committed = before.clone();
+        committed.swap(0, 1);
+        let merged = merge_instances(&before, &after, committed);
+        assert_eq!(merged[0].id, before[1].id);
+        assert_eq!(merged[1].name, "Renamed");
+    }
+
+    #[test]
+    fn independent_visibility_flags_merge_even_on_inherited_cards() {
+        let mut before = PopupVisibility::default();
+        before.set_brick("card", true, true);
+        let mut current = before.clone();
+        let mut after = before.clone();
+        current.set_instance_brick("work", "card", false, true);
+        after.set_instance_brick("work", "card", true, false);
+        merge_visibility(&mut current, &before, &after);
+        assert_eq!(
+            current.instance_visibility_for("work", "card"),
+            PopupSurfaceVisibility::both(false)
+        );
+    }
+
+    #[test]
     fn a_patch_sets_only_what_the_edit_changed() {
         let before = Settings::default();
         let mut window = before.clone();
@@ -549,18 +680,12 @@ mod tests {
             (&group_edit, &discovered, &window),
         ] {
             let mut committed = before.clone();
-            Patch::between(&before, first)
-                .unwrap()
-                .apply(&mut committed)
-                .unwrap();
-            Patch::between(&before, second)
-                .unwrap()
-                .apply(&mut committed)
-                .unwrap();
-            Patch::between(&before, third)
-                .unwrap()
-                .apply(&mut committed)
-                .unwrap();
+            for edit in [first, second, third] {
+                Patch::between(&before, edit)
+                    .unwrap()
+                    .apply(&mut committed)
+                    .unwrap();
+            }
             assert_eq!(
                 committed.popup_visibility.bricks,
                 discovered.popup_visibility.bricks

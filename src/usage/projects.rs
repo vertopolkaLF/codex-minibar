@@ -185,7 +185,15 @@ fn worktree_main_checkout(dir: &Path, dot_git: &str) -> Option<PathBuf> {
         .lines()
         .find_map(|line| line.trim().strip_prefix("gitdir:"))?
         .trim();
-    let target = dir.join(target);
+    let mut target_path = PathBuf::new();
+    for part in dir.join(target).components() {
+        if part == std::path::Component::ParentDir {
+            target_path.pop();
+        } else {
+            target_path.push(part);
+        }
+    }
+    let target = target_path;
     // `<main>/.git/worktrees/<name>`: the main checkout is two levels above
     // `worktrees`. Submodules (`.git/modules/...`) stay their own project.
     let worktrees = target.parent()?;
@@ -247,6 +255,12 @@ mod tests {
         let root = |path: &Path| resolve_uncached(&path.to_string_lossy()).root;
         let main_root = main.to_string_lossy().into_owned();
         assert_eq!(root(&main.join("src").join("ui")), main_root);
+        assert_eq!(root(&worktree.join("crates")), main_root);
+        fs::write(
+            worktree.join(".git"),
+            "gitdir: ../../app/.git/worktrees/feature",
+        )
+        .unwrap();
         assert_eq!(root(&worktree.join("crates")), main_root);
         assert_eq!(resolve_uncached(&main_root).name, "app");
         assert_eq!(root(&plain), plain.to_string_lossy());

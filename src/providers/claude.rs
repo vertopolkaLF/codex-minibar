@@ -1,7 +1,7 @@
 pub mod desktop;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -97,7 +97,22 @@ pub fn cli_available(explicit: Option<&Path>) -> Option<PathBuf> {
     };
     crate::providers::support::find_cli(explicit, &search)
         .into_iter()
-        .next()
+        .find(|path| !is_bundled_launcher(path))
+}
+
+fn is_bundled_launcher(path: &Path) -> bool {
+    let path = crate::providers::support::path_identity(path);
+    path.file_name().is_some_and(|name| name == "claude.exe")
+        && path.ancestors().skip(1).take(2).any(|folder| {
+            folder
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|version| semver::Version::parse(version).is_ok())
+                && folder
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name == "claude-code")
+        })
 }
 
 #[derive(Default)]
@@ -121,7 +136,14 @@ impl ClaudeWorkerActivator {
 
 impl Activator for ClaudeWorkerActivator {
     fn activate(&mut self) -> Result<()> {
-        ClaudeActivator::new(self.executable())
+        let executable = self.executable().with_context(|| {
+            if self.config_folder.is_some() {
+                crate::i18n::english(OTHER_ACCOUNT_NEEDS_CLI).to_string()
+            } else {
+                "Claude activation requires the Claude Code CLI".to_owned()
+            }
+        })?;
+        ClaudeActivator::new(Some(executable))
             .with_config_folder(self.config_folder.clone())
             .activate_minimal()
     }
@@ -154,9 +176,9 @@ impl ClaudeActivator {
         let program = match self.executable.clone() {
             Some(executable) => executable,
             None if folder.is_some() => bail!(crate::i18n::english(OTHER_ACCOUNT_NEEDS_CLI)),
-            // The bare name keeps the error about a missing CLI rather than
-            // a missing desktop install.
-            None => PathBuf::from("claude"),
+            None => {
+                first_available(None).context("Claude activation requires the Claude Code CLI")?
+            }
         };
         let mut command = activation_command_for(&program);
         scope_command(&mut command, folder);
@@ -277,8 +299,16 @@ fn settings_copy() -> SettingsCopy {
         cli: crate::i18n::tr("claude-code-cli"),
         folders: vec![FolderField::binary(
             crate::i18n::tr("claude-code-cli-folder"),
-            crate::i18n::tr("folder-with-claude-exe-claude-cmd-or-claude-ps1-leave-empty-to-fi"),
-            r"C:\Users\you\AppData\Roaming\npm",
+            crate::i18n::tr(if cfg!(windows) {
+                "folder-with-claude-exe-claude-cmd-or-claude-ps1-leave-empty-to-fi"
+            } else {
+                "linux-claude-folder-hint"
+            }),
+            if cfg!(windows) {
+                r"C:\Users\you\AppData\Roaming\npm"
+            } else {
+                "/home/you/.local/bin"
+            },
         )],
         config_env: "CLAUDE_CONFIG_DIR",
         manual_credential: true,
@@ -342,7 +372,7 @@ pub(crate) fn load_manual_credential(instance_id: &str) -> Result<Option<String>
 
 /// Saved accounts used this slot before instances; the name is unchanged so
 /// migrated manual credentials keep working.
-fn manual_secret_name(instance_id: &str) -> String {
+pub(crate) fn manual_secret_name(instance_id: &str) -> String {
     format!("{MANUAL_SECRET_PREFIX}{instance_id}")
 }
 
@@ -385,7 +415,7 @@ impl ProfileCredentialMethod {
 /// Checks a pasted credential with one live read before it is saved.
 pub fn verify_credential(credential: &str) -> Result<()> {
     let mut client = ClaudeClient::new();
-    let agent = client.agent()?;
+    let agent = client.agent();
     client.read_credential(&agent, credential).map(drop)
 }
 
@@ -402,6 +432,20 @@ enum Credential {
 }
 
 impl Credential {
+    fn parse_saved(credential: &str) -> Result<Self> {
+        // A sign-in session kept here by an interrupted migration still has
+        // a usable access token until it expires.
+        if credential.trim_start().starts_with('{') {
+            let session: Value = serde_json::from_str(credential)
+                .map_err(|_| anyhow::anyhow!("Saved Claude login is unreadable."))?;
+            let token = session["accessToken"]
+                .as_str()
+                .context("Saved Claude login has no access token.")?
+                .to_owned();
+            return Ok(Self::OAuth(token));
+        }
+        Self::parse(credential)
+    }
     fn parse(raw: &str) -> Result<Self> {
         let value = raw.trim();
         let lower = value.to_ascii_lowercase();
@@ -553,7 +597,7 @@ impl ClaudeClient {
     }
 
     pub(crate) fn consume_reset(&mut self, requested: Option<&str>) -> Result<Outcome> {
-        let agent = self.agent()?;
+        let agent = self.agent();
         // Redeem with the very login whose quota the popup shows, so a reset
         // is never spent on behalf of a different account.
         let (scope, access_token, sign_in_hint, organization) = match self.login.clone() {
@@ -617,7 +661,7 @@ impl ClaudeClient {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
             "Claude account has no organization UUID"
         );
-        let limits = self.read_oauth(&agent, &access_token, sign_in_hint, None)?;
+        let limits = Self::oauth_usage(&agent, &access_token, sign_in_hint)?;
         let grant = redeemable_grant(limits.reset_credits, requested);
         let account = crate::quota::banked_reset::account_key("claude", &scope, &organization);
         crate::quota::banked_reset::redeem(account, grant, |key, grant| {
@@ -643,7 +687,13 @@ impl ClaudeClient {
     }
 
     pub fn read_rate_limits(&mut self) -> Result<RateLimits> {
-        let agent = self.agent()?;
+        self.read_current_limits().inspect_err(|error| {
+            self.rate_limited |= crate::platform::net::is_rate_limited_error(error);
+        })
+    }
+
+    fn read_current_limits(&mut self) -> Result<RateLimits> {
+        let agent = self.agent();
         match self.login.clone() {
             ClaudeLogin::Ambient => {
                 let credentials = self.with_refresh(&agent, None, load_credentials)?;
@@ -735,18 +785,7 @@ impl ClaudeClient {
     }
 
     fn read_credential(&mut self, agent: &ureq::Agent, credential: &str) -> Result<RateLimits> {
-        // A sign-in session kept here by an interrupted migration still has
-        // a usable access token until it expires.
-        if credential.trim_start().starts_with('{') {
-            let session: Value = serde_json::from_str(credential)
-                .map_err(|_| anyhow::anyhow!("Saved Claude login is unreadable."))?;
-            let token = session["accessToken"]
-                .as_str()
-                .context("Saved Claude login has no access token.")?
-                .to_owned();
-            return self.read_oauth(agent, &token, MANUAL_CREDENTIAL_HINT, None);
-        }
-        match Credential::parse(credential)? {
+        match Credential::parse_saved(credential)? {
             Credential::OAuth(token) => {
                 self.read_oauth(agent, &token, MANUAL_CREDENTIAL_HINT, None)
             }
@@ -760,25 +799,21 @@ impl ClaudeClient {
         }
     }
 
-    fn agent(&self) -> Result<ureq::Agent> {
-        if let Some(agent) = self.agent.get() {
-            return Ok(agent.clone());
-        }
-        let agent = crate::platform::net::native_tls_agent()
-            .timeout(self.timeout)
-            .build();
-        Ok(self.agent.get_or_init(|| agent).clone())
+    fn agent(&self) -> ureq::Agent {
+        self.agent
+            .get_or_init(|| {
+                crate::platform::net::native_tls_agent()
+                    .timeout(self.timeout)
+                    .build()
+            })
+            .clone()
     }
 
-    fn read_oauth(
-        &mut self,
+    fn oauth_usage(
         agent: &ureq::Agent,
         access_token: &str,
         sign_in_hint: &str,
-        local_plan_type: Option<String>,
     ) -> Result<RateLimits> {
-        // Drop the old identity even when the new account's request fails.
-        self.account_cache.select_credential(access_token);
         let body = send(
             agent
                 .get(OAUTH_USAGE_URL)
@@ -791,11 +826,20 @@ impl ClaudeClient {
                 .set("User-Agent", &cli_user_agent()),
             "Claude OAuth usage request",
             sign_in_hint,
-        )
-        .inspect_err(|error| {
-            self.rate_limited |= crate::platform::net::is_rate_limited_error(error);
-        })?;
-        let mut limits = parse_usage_response(&body, Utc::now())?;
+        )?;
+        parse_usage_response(&body, Utc::now())
+    }
+
+    fn read_oauth(
+        &mut self,
+        agent: &ureq::Agent,
+        access_token: &str,
+        sign_in_hint: &str,
+        local_plan_type: Option<String>,
+    ) -> Result<RateLimits> {
+        // Drop the old identity even when the new account's request fails.
+        self.account_cache.select_credential(access_token);
+        let mut limits = Self::oauth_usage(agent, access_token, sign_in_hint)?;
         let reset_schedule = reset_schedule(&limits);
         let cache = &mut self.account_cache;
         if cache.needs_refresh(&reset_schedule) {
@@ -846,9 +890,11 @@ pub(crate) const AUTH_OVERRIDES: &[&str] = &[
 pub(crate) fn scope_command(command: &mut Command, folder: Option<&Path>) {
     if let Some(folder) = folder {
         command.env("CLAUDE_CONFIG_DIR", folder);
-        for key in AUTH_OVERRIDES {
-            command.env_remove(key);
-        }
+    } else {
+        command.env_remove("CLAUDE_CONFIG_DIR");
+    }
+    for key in AUTH_OVERRIDES {
+        command.env_remove(key);
     }
 }
 
@@ -969,14 +1015,7 @@ fn refresh_cli_login(agent: &ureq::Agent, refresh: &FileRefresh) -> Result<Renew
     let refresh_expires_at = renewed
         .refresh_token_expires_in
         .and_then(|seconds| renewal_expiry(now, seconds).ok());
-    let mut file = read_credential_file(&refresh.path)?;
-    if oauth_refresh_token(&file) != Some(refresh.refresh_token.as_str()) {
-        crate::platform::logger::info("Claude Code renewed the login first; keeping its tokens");
-        return Ok(Renewal::Renewed);
-    }
-    let oauth = file["claudeAiOauth"]
-        .as_object_mut()
-        .context("Claude credentials lost their OAuth session")?;
+    let mut oauth = serde_json::Map::new();
     oauth.insert("accessToken".into(), renewed.access_token.into());
     if let Some(token) = renewed
         .refresh_token
@@ -994,8 +1033,9 @@ fn refresh_cli_login(agent: &ureq::Agent, refresh: &FileRefresh) -> Result<Renew
             scope.split_whitespace().map(Value::from).collect(),
         );
     }
-    write_credential_file(&refresh.path, &file)?;
-    crate::platform::logger::info("Claude login renewed");
+    write_credential_file(refresh, &oauth, |temp, path| {
+        temp.persist(path).map(drop).map_err(|error| error.error)
+    })?;
     Ok(Renewal::Renewed)
 }
 
@@ -1021,22 +1061,40 @@ fn oauth_error_code(body: &str) -> Option<String> {
 
 /// Replaces the file in one step, so Claude Code never reads half a login.
 /// A reader holding the file open can briefly block the swap on Windows.
-fn write_credential_file(path: &Path, file: &Value) -> Result<()> {
+fn write_credential_file(
+    refresh: &FileRefresh,
+    updates: &serde_json::Map<String, Value>,
+    mut persist: impl FnMut(tempfile::NamedTempFile, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let path = &refresh.path;
     use std::io::Write;
     let directory = path
         .parent()
         .context("Claude credentials have no parent folder")?;
     let mut last_error = None;
-    for _ in 0..5 {
+    for attempt in 0..5 {
+        if attempt != 0 {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let mut file = read_credential_file(path)?;
+        if oauth_refresh_token(&file) != Some(refresh.refresh_token.as_str()) {
+            crate::platform::logger::info(
+                "Claude Code renewed the login first; keeping its tokens",
+            );
+            return Ok(());
+        }
+        file["claudeAiOauth"]
+            .as_object_mut()
+            .context("Claude credentials lost their OAuth session")?
+            .extend(updates.clone());
         let mut temp = tempfile::NamedTempFile::new_in(directory)
             .context("create temporary Claude credentials")?;
-        temp.write_all(&serde_json::to_vec(file)?)?;
+        temp.write_all(&serde_json::to_vec(&file)?)?;
         temp.as_file().sync_all()?;
-        match temp.persist(path) {
+        match persist(temp, path) {
             Ok(_) => return Ok(()),
-            Err(error) => last_error = Some(error.error),
+            Err(error) => last_error = Some(error),
         }
-        thread::sleep(Duration::from_millis(100));
     }
     Err(last_error.expect("at least one attempt"))
         .with_context(|| format!("write {}", path.display()))
@@ -1337,11 +1395,11 @@ fn credentials_path() -> Option<PathBuf> {
 /// When every session has expired the CLI one is returned, because only it
 /// can be refreshed without opening an app; the caller reports expiry.
 fn load_credentials() -> Result<Credentials> {
-    let attempts = [load_desktop_credentials(), load_cli_credentials()];
+    let attempts = [load_desktop_credentials, load_cli_credentials];
     let mut errors = Vec::new();
     let mut expired = None;
     for attempt in attempts {
-        match attempt {
+        match attempt() {
             Ok(credentials) if !credentials.is_expired() => return Ok(credentials),
             Ok(credentials) => expired = Some(credentials),
             Err(error) => errors.push(format!("{error:#}")),
@@ -1412,11 +1470,7 @@ fn load_cli_credentials_at(path: &Path) -> Result<Credentials> {
 /// The OAuth access token in a pasted credential, read the way
 /// `read_credential` reads it. Cookies and Admin API keys have none.
 fn manual_oauth_token(credential: &str) -> Option<String> {
-    if credential.trim_start().starts_with('{') {
-        let session: Value = serde_json::from_str(credential).ok()?;
-        return session["accessToken"].as_str().map(str::to_owned);
-    }
-    match Credential::parse(credential).ok()? {
+    match Credential::parse_saved(credential).ok()? {
         Credential::OAuth(token) => Some(token),
         Credential::Cookie(_) | Credential::AdminKey(_) => None,
     }
@@ -1825,7 +1879,6 @@ fn plan_type_from_tier(tier: Option<String>) -> Option<String> {
 /// quotas in `limits[]`. A Fable limit, for example, is a `weekly_scoped`
 /// entry with its visible name at `scope.model.display_name`.
 fn scoped_weekly_limits(limits: Vec<OAuthLimitEntry>) -> Vec<AdditionalLimit> {
-    let mut seen_ids = BTreeSet::new();
     limits
         .into_iter()
         .filter_map(|limit| {
@@ -1844,24 +1897,18 @@ fn scoped_weekly_limits(limits: Vec<OAuthLimitEntry>) -> Vec<AdditionalLimit> {
             if identity_slug == "all-models" || identity_slug.ends_with("-all-models") {
                 return None;
             }
-            let id = format!("claude-weekly-scoped-{identity_slug}");
-            if identity_slug.is_empty() || !seen_ids.insert(id.clone()) {
+            if identity_slug.is_empty() {
                 return None;
             }
-            let used_percent = limit
-                .percent
-                .filter(|value| value.is_finite())
-                .map(|value| value.round().clamp(0.0, 100.0) as u8);
-            let resets_at = limit
-                .resets_at
-                .as_deref()
-                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                .map(|value| value.with_timezone(&Utc));
-            let window = LimitWindow {
-                used_percent,
-                resets_at,
-                duration_minutes: Some(7 * 24 * 60),
-            };
+            let id = format!("claude-weekly-scoped-{identity_slug}");
+            let window = parse_window(
+                Some(OAuthUsageWindow {
+                    utilization: limit.percent,
+                    resets_at: limit.resets_at,
+                    duration_minutes: None,
+                }),
+                Some(7 * 24 * 60),
+            );
             (!window.is_empty()).then(|| AdditionalLimit {
                 id,
                 title: format!("{title} only"),
@@ -1902,11 +1949,7 @@ fn parse_window(window: Option<OAuthUsageWindow>, duration_minutes: Option<u32>)
             .utilization
             .filter(|value| value.is_finite())
             .map(|value| value.round().clamp(0.0, 100.0) as u8),
-        resets_at: window
-            .resets_at
-            .as_deref()
-            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-            .map(|value| value.with_timezone(&Utc)),
+        resets_at: parse_timestamp(window.resets_at.as_deref()),
         duration_minutes: window.duration_minutes.or(duration_minutes),
     }
 }
@@ -1931,17 +1974,7 @@ fn additional_limit_title(id: &str) -> String {
         .unwrap_or(id);
     name.split('_')
         .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut characters = part.chars();
-            let Some(first) = characters.next() else {
-                return String::new();
-            };
-            format!(
-                "{}{}",
-                first.to_uppercase(),
-                characters.as_str().to_lowercase()
-            )
-        })
+        .map(crate::format::sentence_case)
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -2228,16 +2261,65 @@ mod tests {
         let path = folder.path().join(".credentials.json");
         fs::write(
             &path,
-            r#"{"other":1,"claudeAiOauth":{"accessToken":"old"}}"#,
+            r#"{"other":1,"claudeAiOauth":{"accessToken":"old","refreshToken":"original"}}"#,
         )
         .unwrap();
-        let mut file = read_credential_file(&path).unwrap();
-        file["claudeAiOauth"]["accessToken"] = "new".into();
-        write_credential_file(&path, &file).unwrap();
+        let refresh = FileRefresh {
+            path: path.clone(),
+            refresh_token: "original".into(),
+        };
+        let updates = serde_json::Map::from_iter([("accessToken".into(), "new".into())]);
+        write_credential_file(&refresh, &updates, |temp, path| {
+            temp.persist(path).map(drop).map_err(|error| error.error)
+        })
+        .unwrap();
         let written = read_credential_file(&path).unwrap();
         assert_eq!(written["claudeAiOauth"]["accessToken"], "new");
         assert_eq!(written["other"], 1);
         assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
+    #[test]
+    fn credential_retry_does_not_overwrite_an_external_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        fs::write(&path, r#"{"claudeAiOauth":{"refreshToken":"original"}}"#).unwrap();
+        let refresh = FileRefresh {
+            path: path.clone(),
+            refresh_token: "original".into(),
+        };
+        let mut attempts = 0;
+        write_credential_file(&refresh, &serde_json::Map::new(), |_, path| {
+            attempts += 1;
+            fs::write(path, r#"{"claudeAiOauth":{"refreshToken":"external"}}"#)?;
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        })
+        .unwrap();
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            oauth_refresh_token(&read_credential_file(&path).unwrap()),
+            Some("external")
+        );
+    }
+
+    #[test]
+    fn ambient_activation_clears_auth_and_profile_overrides() {
+        let mut command = Command::new("claude");
+        command.env("CLAUDE_CONFIG_DIR", "other");
+        for key in AUTH_OVERRIDES {
+            command.env(key, "other");
+        }
+        scope_command(&mut command, None);
+        assert!(command.get_envs().all(|(_, value)| value.is_none()));
+    }
+
+    #[test]
+    fn empty_weekly_entry_does_not_hide_its_populated_duplicate() {
+        let raw = r#"{"limits":[
+          {"kind":"weekly_scoped","group":"weekly","scope":{"model":{"id":"m","display_name":"Model"}}},
+          {"kind":"weekly_scoped","group":"weekly","percent":42,"scope":{"model":{"id":"m","display_name":"Model"}}}
+        ]}"#;
+        let limits = parse_usage_response(raw, Utc::now()).unwrap();
+        assert_eq!(limits.additional_limits[0].window.used_percent, Some(42));
     }
 
     #[test]
@@ -2256,6 +2338,7 @@ mod tests {
             fs::create_dir_all(exe.parent().unwrap()).unwrap();
             fs::write(&exe, []).unwrap();
             assert_eq!(activator.executable().as_deref(), Some(exe.as_path()));
+            assert!(is_bundled_launcher(&exe));
             fs::remove_file(exe).unwrap();
         }
     }
@@ -2448,49 +2531,14 @@ mod tests {
 
     #[test]
     fn reset_claim_sends_cli_headers_and_idempotent_payload() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let peer = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut headers = String::new();
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" {
-                    break;
-                }
-                headers.push_str(&line);
-            }
-            let length: usize = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length: ")
-                        .map(|value| value.parse().unwrap())
-                })
-                .unwrap();
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            let response = r#"{"result":"reset"}"#;
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-                response.len()
-            )
-            .unwrap();
-            (headers, serde_json::from_slice::<Value>(&body).unwrap())
-        });
+        let (base, peer) =
+            crate::providers::support::mock_api(vec![(200, serde_json::json!({"result":"reset"}))]);
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(5))
             .build();
         let result = claim_reset(
             agent.post(&format!(
-                "http://{address}/api/organizations/test-org/reset_rate_limits"
+                "{base}/api/organizations/test-org/reset_rate_limits"
             )),
             "fake-token",
             "test-grant",
@@ -2498,7 +2546,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, Outcome::Reset);
-        let (headers, body) = peer.join().unwrap();
+        let (headers, body) = peer.join().unwrap().pop().unwrap();
         let headers = headers.to_ascii_lowercase();
         assert!(headers.starts_with("post /api/organizations/test-org/reset_rate_limits "));
         assert!(headers.contains("authorization: bearer fake-token"));

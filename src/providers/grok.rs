@@ -26,7 +26,6 @@ use crate::{
 const BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const OIDC_SCOPE_PREFIX: &str = "https://auth.x.ai::";
-const LEGACY_SCOPE: &str = "https://accounts.x.ai/sign-in";
 #[cfg(windows)]
 const CLI_NAMES: &[&str] = &["grok.exe", "grok.cmd", "grok.ps1", "grok.bat"];
 #[cfg(not(windows))]
@@ -261,10 +260,8 @@ fn parse_credentials(raw: &str) -> Result<GrokCredentials> {
         .iter()
         .find(|(scope, value)| scope.starts_with(OIDC_SCOPE_PREFIX) && usable_entry(value))
         .or_else(|| {
-            root.iter().find(|(scope, value)| {
-                (scope.as_str() == LEGACY_SCOPE || scope.contains("/sign-in"))
-                    && usable_entry(value)
-            })
+            root.iter()
+                .find(|(scope, value)| scope.contains("/sign-in") && usable_entry(value))
         })
         .map(|(_, value)| value)
         .context("Grok auth.json contains no usable session; run `grok login`")?;
@@ -306,18 +303,13 @@ struct BillingEnvelope {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BillingConfig {
-    #[serde(rename = "creditUsagePercent")]
     credit_usage_percent: Option<f64>,
-    #[serde(rename = "currentPeriod")]
     current_period: Option<BillingPeriod>,
-    #[serde(rename = "billingPeriodEnd")]
     billing_period_end: Option<String>,
-    #[serde(rename = "onDemandCap")]
     on_demand_cap: Option<BillingAmount>,
-    #[serde(rename = "onDemandUsed")]
     on_demand_used: Option<BillingAmount>,
-    #[serde(rename = "subscriptionTier")]
     subscription_tier: Option<String>,
 }
 

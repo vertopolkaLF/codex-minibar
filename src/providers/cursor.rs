@@ -87,8 +87,16 @@ fn settings_copy() -> SettingsCopy {
             } else {
                 "grok-build-app-folder"
             }),
-            crate::i18n::tr("folder-with-cursor-exe-leave-empty-to-find-it-automatically-usage"),
-            r"C:\Users\you\AppData\Local\Programs\Cursor",
+            crate::i18n::tr(if cfg!(windows) {
+                "folder-with-cursor-exe-leave-empty-to-find-it-automatically-usage"
+            } else {
+                "linux-cursor-folder-hint"
+            }),
+            if cfg!(windows) {
+                r"C:\Users\you\AppData\Local\Programs\Cursor"
+            } else {
+                "/usr/bin/cursor"
+            },
         )],
         binary_source: Some(InstallSource::App),
         ..SettingsCopy::new(crate::i18n::tr(if legacy {
@@ -148,6 +156,7 @@ pub fn installation_path(explicit: Option<&Path>) -> Option<PathBuf> {
 
 #[derive(Clone)]
 pub struct CursorClient {
+    rate_limited: bool,
     agent: ureq::Agent,
 }
 
@@ -163,88 +172,10 @@ const CURSOR: ProviderId = ProviderId::primary(ProviderKind::Cursor);
 impl CursorClient {
     pub fn new() -> Self {
         Self {
+            rate_limited: false,
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(15))
                 .build(),
-        }
-    }
-
-    fn read_limits(&self) -> Result<RateLimits> {
-        let auth = CursorAuth::load()?;
-        let token = self.access_token(&auth)?;
-        // Cursor's Connect endpoint is occasionally unavailable for otherwise
-        // valid desktop sessions. The dashboard's REST summary carries the
-        // same Auto/API counters for current plans, so either source is
-        // sufficient; only fail when both are unusable.
-        // Run the requests concurrently — they share a token and are independent.
-        // Grok Bot is a separate weekly allowance; a failed Sand lookup must
-        // never discard otherwise valid Auto/API usage.
-        // Prepaid credit grants are a separate balance; a failed lookup only
-        // hides the Credits card.
-        let (usage, summary, sand, credits) = std::thread::scope(|scope| {
-            let usage = scope.spawn(|| {
-                self.connect_post(
-                    "/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
-                    &token,
-                )
-            });
-            let summary = scope.spawn(|| self.usage_summary(&token));
-            let sand = scope.spawn(|| {
-                self.connect_post("/aiserver.v1.DashboardService/GetSandUsageStatus", &token)
-            });
-            let credits = scope.spawn(|| {
-                self.connect_post(
-                    "/aiserver.v1.DashboardService/GetCreditGrantsBalance",
-                    &token,
-                )
-            });
-            (
-                usage
-                    .join()
-                    .unwrap_or_else(|_| Err(anyhow!("Cursor usage worker panicked"))),
-                summary
-                    .join()
-                    .unwrap_or_else(|_| Err(anyhow!("Cursor summary worker panicked"))),
-                sand.join()
-                    .unwrap_or_else(|_| Err(anyhow!("Cursor Grok Bot worker panicked"))),
-                credits
-                    .join()
-                    .unwrap_or_else(|_| Err(anyhow!("Cursor credits worker panicked"))),
-            )
-        });
-        if let Err(error) = &usage
-            && crate::platform::net::is_rate_limited_error(error)
-        {
-            return Err(crate::platform::net::rate_limit_error(format!(
-                "Cursor quota request was rate limited: {error:#}"
-            )));
-        }
-        if let Err(error) = &summary
-            && crate::platform::net::is_rate_limited_error(error)
-        {
-            return Err(crate::platform::net::rate_limit_error(format!(
-                "Cursor quota summary was rate limited: {error:#}"
-            )));
-        }
-        if let Err(error) = &sand
-            && crate::platform::net::is_rate_limited_error(error)
-        {
-            return Err(crate::platform::net::rate_limit_error(format!(
-                "Cursor Grok Bot quota was rate limited: {error:#}"
-            )));
-        }
-        let sand = sand.as_ref().ok();
-        if let Err(error) = &credits {
-            crate::platform::logger::info(format!("Cursor credit balance unavailable: {error:#}"));
-        }
-        let credits = credits.as_ref().ok();
-        match (usage, summary) {
-            (Ok(usage), Ok(summary)) => map_usage(Some(&usage), Some(&summary), sand, credits),
-            (Ok(usage), Err(_)) => map_usage(Some(&usage), None, sand, credits),
-            (Err(_), Ok(summary)) => map_usage(None, Some(&summary), sand, credits),
-            (Err(usage_error), Err(summary_error)) => Err(usage_error).context(format!(
-                "Cursor usage summary fallback also failed: {summary_error:#}"
-            )),
         }
     }
 
@@ -306,7 +237,128 @@ impl CursorClient {
             .and_then(|body| serde_json::from_str(&body).context("parse Cursor usage summary"))
     }
 
-    fn usage_statistics(&self, history_days: u16) -> Result<UsageStatistics> {
+    /// Returns the export's rollup and the first local date it covered.
+    fn download_usage(&self) -> Result<(Rollup, NaiveDate)> {
+        let auth = CursorAuth::load()?;
+        let token = self.access_token(&auth)?;
+        let user_id = cursor_user_id(&token).context("Cursor token has no user identity")?;
+        let now = Utc::now();
+        // Start at a local midnight so the oldest fetched day is complete and
+        // can safely overwrite the stored total for that date.
+        let first_day = Local::now().date_naive() - ChronoDuration::days(29);
+        let start = first_day
+            .and_hms_opt(0, 0, 0)
+            .and_then(|midnight| midnight.and_local_timezone(Local).earliest())
+            .map_or(now - ChronoDuration::days(29), |at| at.with_timezone(&Utc));
+        let csv = self
+            .agent
+            .get(&format!("{CURSOR_BASE}{USAGE_EXPORT_PATH}"))
+            .query("startDate", &start.timestamp_millis().to_string())
+            .query("endDate", &now.timestamp_millis().to_string())
+            .query("strategy", "tokens")
+            .set("Accept", "text/csv")
+            .set(
+                "Cookie",
+                &format!("WorkosCursorSessionToken={user_id}%3A%3A{token}"),
+            )
+            .call()
+            .context("request Cursor usage export")?
+            .into_string()
+            .context("read Cursor usage export")?;
+        Ok((
+            rollup_from_csv(&csv)?,
+            start.with_timezone(&Local).date_naive(),
+        ))
+    }
+}
+
+impl LimitProvider for CursorClient {
+    fn read_limits(&mut self) -> Result<RateLimits> {
+        let auth = CursorAuth::load()?;
+        let token = self.access_token(&auth)?;
+        // Cursor's Connect endpoint is occasionally unavailable for otherwise
+        // valid desktop sessions. The dashboard's REST summary carries the
+        // same Auto/API counters for current plans, so either source is
+        // sufficient; only fail when both are unusable.
+        // Run the requests concurrently — they share a token and are independent.
+        // Grok Bot is a separate weekly allowance; a failed Sand lookup must
+        // never discard otherwise valid Auto/API usage.
+        // Prepaid credit grants are a separate balance; a failed lookup only
+        // hides the Credits card.
+        let (usage, summary, sand, credits) = std::thread::scope(|scope| {
+            let usage = scope.spawn(|| {
+                self.connect_post(
+                    "/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
+                    &token,
+                )
+            });
+            let summary = scope.spawn(|| self.usage_summary(&token));
+            let sand = scope.spawn(|| {
+                self.connect_post("/aiserver.v1.DashboardService/GetSandUsageStatus", &token)
+            });
+            let credits = scope.spawn(|| {
+                self.connect_post(
+                    "/aiserver.v1.DashboardService/GetCreditGrantsBalance",
+                    &token,
+                )
+            });
+            (
+                usage
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow!("Cursor usage worker panicked"))),
+                summary
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow!("Cursor summary worker panicked"))),
+                sand.join()
+                    .unwrap_or_else(|_| Err(anyhow!("Cursor Grok Bot worker panicked"))),
+                credits
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow!("Cursor credits worker panicked"))),
+            )
+        });
+        for (operation, response) in [
+            ("quota request", &usage),
+            ("quota summary", &summary),
+            ("Grok Bot quota", &sand),
+        ] {
+            if let Err(error) = response
+                && crate::platform::net::is_rate_limited_error(error)
+            {
+                return Err(crate::platform::net::rate_limit_error(format!(
+                    "Cursor {operation} was rate limited: {error:#}"
+                )));
+            }
+        }
+        let sand = sand.as_ref().ok();
+        if let Err(error) = &credits {
+            self.rate_limited |= crate::platform::net::is_rate_limited_error(error);
+            crate::platform::logger::info(format!("Cursor credit balance unavailable: {error:#}"));
+        }
+        let credits = credits.as_ref().ok();
+        match (usage, summary) {
+            (Ok(usage), Ok(summary)) => map_usage(Some(&usage), Some(&summary), sand, credits),
+            (Ok(usage), Err(_)) => map_usage(Some(&usage), None, sand, credits),
+            (Err(_), Ok(summary)) => map_usage(None, Some(&summary), sand, credits),
+            (Err(usage_error), Err(summary_error)) => Err(usage_error).context(format!(
+                "Cursor usage summary fallback also failed: {summary_error:#}"
+            )),
+        }
+    }
+
+    fn take_rate_limit_response(&mut self) -> bool {
+        std::mem::take(&mut self.rate_limited)
+    }
+}
+
+impl UsageProvider for CursorClient {
+    fn load_cached_usage_statistics(&mut self, history_days: u16) -> Result<UsageStatistics> {
+        store::with_store(|store| store.load_usage_daily(CURSOR, history_days)).or_else(|error| {
+            crate::platform::logger::info(format!("failed to read cached Cursor usage: {error:#}"));
+            Ok(UsageStatistics::default())
+        })
+    }
+
+    fn refresh_usage_statistics(&mut self, history_days: u16) -> Result<UsageStatistics> {
         let cached = store::with_store(|store| {
             if store.usage_version(CURSOR)? != USAGE_CACHE_VERSION {
                 return Ok(None);
@@ -315,11 +367,6 @@ impl CursorClient {
                 return Ok(None);
             };
             if Utc::now() - fetched_at >= USAGE_CACHE_TTL {
-                return Ok(None);
-            }
-            let start = crate::platform::local_time::hourly_window_start(Local::now());
-            let end = crate::platform::local_time::truncate_hour(Local::now());
-            if store.load_usage_hourly(CURSOR, start, end)?.is_empty() {
                 return Ok(None);
             }
             store.load_usage_daily(CURSOR, history_days).map(Some)
@@ -361,59 +408,6 @@ impl CursorClient {
         }
     }
 
-    /// Returns the export's rollup and the first local date it covered.
-    fn download_usage(&self) -> Result<(Rollup, NaiveDate)> {
-        let auth = CursorAuth::load()?;
-        let token = self.access_token(&auth)?;
-        let user_id = cursor_user_id(&token).context("Cursor token has no user identity")?;
-        let now = Utc::now();
-        // Start at a local midnight so the oldest fetched day is complete and
-        // can safely overwrite the stored total for that date.
-        let first_day = Local::now().date_naive() - ChronoDuration::days(29);
-        let start = first_day
-            .and_hms_opt(0, 0, 0)
-            .and_then(|midnight| midnight.and_local_timezone(Local).earliest())
-            .map_or(now - ChronoDuration::days(29), |at| at.with_timezone(&Utc));
-        let csv = self
-            .agent
-            .get(&format!("{CURSOR_BASE}{USAGE_EXPORT_PATH}"))
-            .query("startDate", &start.timestamp_millis().to_string())
-            .query("endDate", &now.timestamp_millis().to_string())
-            .query("strategy", "tokens")
-            .set("Accept", "text/csv")
-            .set(
-                "Cookie",
-                &format!("WorkosCursorSessionToken={user_id}%3A%3A{token}"),
-            )
-            .call()
-            .context("request Cursor usage export")?
-            .into_string()
-            .context("read Cursor usage export")?;
-        Ok((
-            rollup_from_csv(&csv)?,
-            start.with_timezone(&Local).date_naive(),
-        ))
-    }
-}
-
-impl LimitProvider for CursorClient {
-    fn read_limits(&mut self) -> Result<RateLimits> {
-        CursorClient::read_limits(self)
-    }
-}
-
-impl UsageProvider for CursorClient {
-    fn load_cached_usage_statistics(&mut self, history_days: u16) -> Result<UsageStatistics> {
-        store::with_store(|store| store.load_usage_daily(CURSOR, history_days)).or_else(|error| {
-            crate::platform::logger::info(format!("failed to read cached Cursor usage: {error:#}"));
-            Ok(UsageStatistics::default())
-        })
-    }
-
-    fn refresh_usage_statistics(&mut self, history_days: u16) -> Result<UsageStatistics> {
-        self.usage_statistics(history_days)
-    }
-
     /// Cursor's usage export is independent of the quota endpoints. A
     /// temporary limits failure must not suppress the local usage scan.
     fn refresh_without_limits(&self) -> bool {
@@ -452,23 +446,23 @@ fn rollup_from_csv(csv_text: &str) -> Result<Rollup> {
     let mut rollup = RollupBuilder::new(Local::now());
     let mut rows = 0_usize;
     for row in reader.records() {
-        let Ok(row) = row else { continue };
-        let Some((date, timestamp)) = row.get(date_column).and_then(cursor_export_timestamp) else {
-            continue;
+        let row = row.context("read Cursor usage export row")?;
+        let (date, timestamp) = row
+            .get(date_column)
+            .and_then(cursor_export_timestamp)
+            .context("invalid date in Cursor usage export")?;
+        let model = row
+            .get(model_column)
+            .context("missing model in Cursor usage export")?;
+        let tokens = |column| {
+            row.get(column)
+                .and_then(cursor_export_tokens)
+                .context("invalid token count in Cursor usage export")
         };
-        let model = row.get(model_column).unwrap_or_default();
-        let Some(cache_write) = row.get(cache_write_column).and_then(cursor_export_tokens) else {
-            continue;
-        };
-        let Some(input) = row.get(input_column).and_then(cursor_export_tokens) else {
-            continue;
-        };
-        let Some(cache_read) = row.get(cache_read_column).and_then(cursor_export_tokens) else {
-            continue;
-        };
-        let Some(output) = row.get(output_column).and_then(cursor_export_tokens) else {
-            continue;
-        };
+        let cache_write = tokens(cache_write_column)?;
+        let input = tokens(input_column)?;
+        let cache_read = tokens(cache_read_column)?;
+        let output = tokens(output_column)?;
         let model = normalize_cursor_model_name(model);
         // Export rows are aggregates rather than individual requests; each
         // counts as one request so the common usage card still reports activity.
@@ -761,15 +755,20 @@ fn map_usage(
     Ok(RateLimits {
         // Keep the aggregate as an opt-in additional lane instead of blending
         // it into the independent Cursor Models and Other Models allowances.
-        primary: LimitWindow::default(),
         secondary: auto_percent.map(make_window).unwrap_or_default(),
         sampled_at: now,
-        account_name: None,
-        plan_type: usage
-            .and_then(|usage| usage.pointer("/planUsage/planName"))
-            .or_else(|| summary.and_then(|value| value.get("membershipType")))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        plan_type: [
+            usage.and_then(|usage| usage.pointer("/planUsage/planName")),
+            summary.and_then(|value| value.get("membershipType")),
+        ]
+        .into_iter()
+        .find_map(|plan| {
+            plan?
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        })
+        .map(str::to_owned),
         limit_name: Some("Cursor".into()),
         secondary_limit_name,
         additional_limits,
@@ -900,9 +899,7 @@ fn grok_bot_limit(sand: Option<&Value>) -> Option<AdditionalLimit> {
 }
 
 fn number(value: Option<&Value>) -> Option<f64> {
-    value
-        .and_then(Value::as_f64)
-        .or_else(|| value.and_then(Value::as_i64).map(|value| value as f64))
+    value.and_then(Value::as_f64)
 }
 
 #[cfg(test)]
@@ -1161,6 +1158,11 @@ mod tests {
             "individualUsage":{"plan":{"totalPercentUsed":25.0,"autoPercentUsed":10.0,"apiPercentUsed":5.0}}
         });
         let limits = map_usage(None, Some(&summary), None, None).unwrap();
+        for name in [json!(null), json!("  ")] {
+            let usage = json!({"planUsage":{"planName":name}});
+            let limits = map_usage(Some(&usage), Some(&summary), None, None).unwrap();
+            assert_eq!(limits.plan_type.as_deref(), Some("pro"));
+        }
         assert!(limits.primary.is_empty());
         assert_eq!(limits.secondary.used_percent, Some(10));
         assert_eq!(limits.additional_limits[0].window.used_percent, Some(5));
@@ -1205,6 +1207,13 @@ mod tests {
         let csv = format!(
             "Date,Model,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens\n{date} 12:00:00,gpt-5,10,20,30,40\n"
         );
+        for bad_row in [
+            "2026-07-01,gpt,1",
+            "2026-07-01,gpt,1,broken,3,4",
+            "bad,gpt,1,2,3,4",
+        ] {
+            assert!(rollup_from_csv(&format!("{csv}{bad_row}")).is_err());
+        }
         let rollup = rollup_from_csv(&csv).unwrap();
         let statistics = crate::usage::statistics_from_daily(&rollup.daily, 30);
         assert_eq!(statistics.today.input_tokens, 60);

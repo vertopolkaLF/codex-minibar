@@ -52,6 +52,9 @@ impl HeaderLine {
             index += 1;
         }
 
+        if index == 0 || index == self.as_bytes().len() {
+            return Err(ErrorKind::BadHeader.msg("header requires a name and a colon"));
+        }
         Ok(Header { line: self, index })
     }
 }
@@ -71,7 +74,7 @@ pub(crate) struct Header {
     line: HeaderLine,
     // Index is the position of the colon within the header field.
     // Invariant: index > 0
-    // Invariant: index + 1 < line.len()
+    // Invariant: index + 1 <= line.len()
     index: usize,
 }
 
@@ -119,17 +122,12 @@ impl Header {
     pub fn value_raw(&self) -> &[u8] {
         let mut bytes = &self.line.as_bytes()[self.index + 1..];
 
-        if !bytes.is_empty() {
-            // trim front
-            while !bytes.is_empty() && bytes[0].is_ascii_whitespace() {
-                bytes = &bytes[1..];
-            }
-            // trim back
-            while !bytes.is_empty() && bytes[bytes.len() - 1].is_ascii_whitespace() {
-                bytes = &bytes[..(bytes.len() - 1)];
-            }
+        while !bytes.is_empty() && bytes[0].is_ascii_whitespace() {
+            bytes = &bytes[1..];
         }
-
+        while !bytes.is_empty() && bytes[bytes.len() - 1].is_ascii_whitespace() {
+            bytes = &bytes[..(bytes.len() - 1)];
+        }
         bytes
     }
 
@@ -182,7 +180,7 @@ pub(crate) fn has_header(headers: &[Header], name: &str) -> bool {
 pub(crate) fn add_header(headers: &mut Vec<Header>, header: Header) {
     let name = header.name();
     if !name.starts_with("x-") && !name.starts_with("X-") {
-        headers.retain(|h| h.name() != name);
+        headers.retain(|h| !h.is_name(name));
     }
     headers.push(header);
 }

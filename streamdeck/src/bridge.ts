@@ -1,4 +1,5 @@
-import { existsSync, readFile } from "node:fs";
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import net from "node:net";
@@ -115,9 +116,7 @@ function fallbackExecutablePath(): string {
 
 async function loadEndpoint(): Promise<BridgeEndpoint> {
   try {
-    const raw = await new Promise<string>((resolve, reject) => {
-      readFile(endpointPath(), "utf8", (error, contents) => error ? reject(error) : resolve(contents));
-    });
+    const raw = await readFile(endpointPath(), "utf8");
     const endpoint = JSON.parse(raw) as BridgeEndpoint;
     if (endpoint.protocol !== 1 || !endpoint.host || !endpoint.port || !endpoint.token) {
       throw new Error("invalid bridge endpoint");
@@ -128,7 +127,7 @@ async function loadEndpoint(): Promise<BridgeEndpoint> {
   }
 }
 
-function request(endpoint: BridgeEndpoint, payload: Record<string, unknown>): Promise<BridgeResponse> {
+export function request(endpoint: BridgeEndpoint, payload: Record<string, unknown>): Promise<BridgeResponse> {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: endpoint.host, port: endpoint.port });
     let data = "";
@@ -139,17 +138,19 @@ function request(endpoint: BridgeEndpoint, payload: Record<string, unknown>): Pr
       socket.destroy();
       callback();
     };
+    socket.setEncoding("utf8");
     socket.setTimeout(1500);
     socket.on("connect", () => {
       socket.write(`${JSON.stringify({ ...payload, token: endpoint.token })}\n`);
     });
     socket.on("data", chunk => {
-      data += chunk.toString("utf8");
+      data += chunk;
       const lineEnd = data.indexOf("\n");
       if (lineEnd < 0) return;
       const line = data.slice(0, lineEnd);
       try {
-        finish(() => resolve(JSON.parse(line) as BridgeResponse));
+        const response = JSON.parse(line) as BridgeResponse;
+        finish(() => resolve(response));
       } catch (error) {
         finish(() => reject(error));
       }
@@ -182,7 +183,11 @@ export class MinibarBridge {
   async openPopup(provider?: string): Promise<void> {
     const response = await request(await loadEndpoint(), { op: "open_popup", provider: provider ?? null });
     if (response.type !== "accepted" || !response.ok) {
-      throw new BridgeUnavailableError("popup request failed");
+      const error = response.type === "error" ? response.error : "popup request failed";
+      if (error === "unauthorized bridge request") {
+        throw new BridgeUnavailableError(error);
+      }
+      throw new Error(error);
     }
   }
 
@@ -203,7 +208,12 @@ export class MinibarBridge {
     }
     if (!existsSync(executable)) return false;
     const child = spawn(executable, [], { detached: true, stdio: "ignore", windowsHide: true });
-    child.unref();
-    return true;
+    return new Promise(resolve => {
+      child.once("error", () => resolve(false));
+      child.once("spawn", () => {
+        child.unref();
+        resolve(true);
+      });
+    });
   }
 }

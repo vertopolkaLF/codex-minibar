@@ -14,7 +14,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 
 use crate::{
-    providers::drivers::{Credential, Driver, InstallStatus, SettingsCopy, Sources},
+    providers::drivers::{Driver, InstallStatus, SettingsCopy, Sources},
     providers::http::{self, Request},
     providers::instances::{ProviderId, ProviderInstance},
     providers::keys,
@@ -52,13 +52,7 @@ fn detect(instance: &ProviderInstance) -> InstallStatus {
 }
 
 fn settings_copy() -> SettingsCopy {
-    SettingsCopy {
-        found: crate::i18n::tr("found-an-api-key"),
-        not_found: crate::i18n::tr("add-its-api-key-in-providers-after-setup"),
-        credential: Credential::ApiKey,
-        binary_source: None,
-        ..SettingsCopy::new(crate::i18n::tr("kimi-provider-description"))
-    }
+    SettingsCopy::api_key(crate::i18n::tr("kimi-provider-description"))
 }
 
 /// Whether the official Kimi Code CLI has a fresh credential file on disk.
@@ -112,10 +106,10 @@ impl KimiClient {
         }
     }
 
-    fn fetch(&self, host: usize, key: &str) -> Result<Value> {
+    fn fetch(&self, host: usize, key: &str, unauthorized: &str) -> Result<Value> {
         Request {
             provider: "Kimi",
-            unauthorized: UNAUTHORIZED,
+            unauthorized,
         }
         .get_json(
             &self.agent,
@@ -139,17 +133,21 @@ impl LimitProvider for KimiClient {
             bail!("Kimi needs an API key; add it in Settings → Providers")
         };
         let body = if allow_international {
-            match self.fetch(self.host, &key) {
+            match self.fetch(self.host, &key, UNAUTHORIZED) {
                 Err(error) if error.to_string() == UNAUTHORIZED => {
                     let other = (self.host + 1) % HOSTS.len();
-                    let body = self.fetch(other, &key)?;
+                    let body = self.fetch(other, &key, UNAUTHORIZED)?;
                     self.host = other;
                     body
                 }
                 result => result?,
             }
         } else {
-            self.fetch(0, &key)?
+            self.fetch(
+                0,
+                &key,
+                "Kimi rejected the CLI login; sign in again with Kimi Code CLI",
+            )?
         };
         parse_usage(&body, now)
     }

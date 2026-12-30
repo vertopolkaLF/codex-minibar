@@ -1,5 +1,5 @@
 ### Codex Minibar application messages.
-### English source; per-message fallback. Keep $parameters unchanged.
+### Russian translation. Keep $parameters unchanged.
 
 # src/providers/registry.rs
 luna-reserve = Резерв Luna
@@ -46,19 +46,16 @@ unlimited = Без ограничений
 # src/ui/popup_window/ui/activity.rs
 unavailable = Недоступно
 
-# src/ui/popup_window/formatting.rs
 days-d-hours-h = { $days } д { $hours } ч
 
 # src/ui/popup_window/formatting.rs
 days-d = { $days } д
 
-# src/ui/popup_window/formatting.rs
 hours-h-minutes-m = { $hours } ч { $minutes } мин
 
 # src/ui/popup_window/formatting.rs
 hours-h = { $hours } ч
 
-# src/ui/popup_window/formatting.rs
 minutes-m = { $minutes } мин
 
 # src/ui/popup_window/formatting.rs
@@ -243,9 +240,6 @@ usage = Расход:
 remove-key = Удалить ключ
 
 # src/ui/popup_window/ui/cards.rs
-msg-1-banked-reset = 1 запасной сброс
-
-# src/ui/popup_window/ui/cards.rs
 count-banked-resets = { $count ->
     [one] { $count } сброс
     [few] { $count } сброса
@@ -318,7 +312,6 @@ usage-stats = Статистика использования
 # src/ui/popup_window/ui/usage.rs
 loading-usage = Загрузка использования…
 
-# src/ui/settings_window/window.rs
 update-failed = Ошибка обновления
 
 # src/ui/popup_window/ui/root.rs
@@ -777,8 +770,6 @@ accent-color = Акцентный цвет
 windows-follows-your-system-accent = Windows использует системный акцентный цвет.
 
 # src/ui/settings_window/appearance.rs
-
-# src/ui/settings_window/appearance.rs
 font = Шрифт
 
 # src/ui/settings_window/appearance.rs
@@ -787,10 +778,6 @@ no-matching-fonts = Нет подходящих шрифтов
 
 # src/ui/settings_window/appearance.rs
 windows-default = По умолчанию Windows
-
-# src/ui/settings_window/appearance.rs
-
-# src/ui/settings_window/appearance.rs
 
 # src/ui/settings_window/tray.rs
 monochrome = Монохромные
@@ -909,8 +896,6 @@ use-two-columns = Использовать два столбца
 
 # src/ui/settings_window/customize.rs
 several-accounts-of-one-provider = Несколько аккаунтов одного провайдера
-follow-t3-code-accounts = Добавлять аккаунты T3 Code автоматически
-follow-t3-code-accounts-description = Каждый аккаунт Antigravity, в который вы вошли в T3 Code, получает здесь свой экземпляр с тем же именем, что и в T3 Code.
 
 # src/ui/settings_window/customize.rs
 separate-tabs-gives-every-instance-its-own-tab-grouped-shows-one = Отдельные вкладки — по вкладке на каждый экземпляр. Группы — одна вкладка на провайдера с переключателем аккаунтов или всеми аккаунтами друг под другом.
@@ -979,13 +964,11 @@ choose-which-cards-this-account-shows-on-home-and-on-its-own-tab = Выбери�
 # src/ui/settings_window/customize.rs
 choose-which-cards-this-account-shows-on-its-own-tab-turn-on-show = Выберите карточки аккаунта для его вкладки. Включите показ на главной, чтобы выбрать карточки главной.
 
-# src/ui/settings_window/general.rs
 msg-30-seconds = 30 секунд
 
 # src/ui/settings_window/general.rs
 msg-1-minute = 1 минута
 
-# src/ui/settings_window/general.rs
 msg-2-minutes = 2 минуты
 
 # src/ui/settings_window/general.rs
@@ -1012,10 +995,8 @@ start-with-windows = Запускать вместе с Windows
 # src/ui/settings_window/general.rs
 open-codex-minibar-in-the-tray-when-you-sign-in = Открывать Codex Minibar в трее при входе в систему.
 
-# src/ui/settings_window/onboarding.rs
 refresh-interval = Интервал обновления
 
-# src/ui/settings_window/general.rs
 how-often-this-instance-s-quotas-are-read = Как часто считываются лимиты этого экземпляра. Более длинный интервал помогает не упираться в ограничения запросов провайдера.
 
 # src/ui/settings_window/general.rs
@@ -1054,10 +1035,8 @@ msg-1-hour = 1 час
 # src/ui/settings_window/general.rs
 msg-3-hours = 3 часа
 
-# src/ui/settings_window/general.rs
 msg-2-hours = 2 часа
 
-# src/ui/settings_window/general.rs
 msg-5-hours = 5 часов
 
 # src/ui/settings_window/general.rs
@@ -1857,107 +1836,77 @@ none = Нет
 # src/ui/settings_window/providers/page.rs
 add-key = Добавить ключ
 
-# src/ui/settings_window/providers.rs
 openrouter-account-credentials-are-configured = Данные авторизации аккаунта OpenRouter настроены
 
 # src/ui/settings_window/providers.rs
 saved-api-key = Сохранённый API-ключ
 
-# src/ui/settings_window/providers.rs
 saved-credential = Сохранённые данные авторизации
 
-# src/ui/settings_window/providers.rs
 opencode-auth-json-or-local-database = OpenCode auth.json или локальная база данных
 
 # src/ui/settings_window/providers.rs
 that-doesn-t-look-like-an-openrouter-key-keys-start-with-sk-or = Это не похоже на ключ OpenRouter. Ключи начинаются с sk-or-.
 
-# src/ui/settings_window/providers.rs
 codex-cli-folder = Папка Codex CLI
 
-# src/ui/settings_window/providers.rs
 claude-code-cli-folder = Папка Claude Code CLI
 
-# src/ui/settings_window/providers.rs
 cursor-app-folder = Папка приложения Cursor
 grok-build-app-folder = Папка приложения Grok Build
 
-# src/ui/settings_window/providers.rs
 grok-cli-folder = Папка Grok CLI
 
-# src/ui/settings_window/providers.rs
 command-code-cli-folder = Папка Command Code CLI
 
-# src/ui/settings_window/providers.rs
 kiro-ide-folder = Папка Kiro IDE
 
-# src/ui/settings_window/providers.rs
 kiro-crew-app-path = Путь к приложению Kiro Crew
 
-# src/ui/settings_window/providers.rs
 kiro-cli-folder = Папка Kiro CLI
 
-# src/ui/settings_window/providers.rs
 reads-the-signed-in-codex-cli-or-desktop-app = Читает авторизованный Codex CLI или настольное приложение.
 
-# src/ui/settings_window/providers.rs
 reads-your-existing-claude-code-login = Читает существующую авторизацию Claude Code.
 
-# src/ui/settings_window/providers.rs
 reads-the-signed-in-cursor-app-for-this-billing-cycle = Читает авторизованное приложение Cursor за текущий расчётный период.
 grok-build-billing-description = Читает авторизованное приложение Grok Build за текущий расчётный период.
 
-# src/ui/settings_window/providers.rs
 reads-zen-auth-and-local-opencode-history = Читает авторизацию Zen и локальную историю OpenCode.
 
-# src/ui/settings_window/providers.rs
 reads-go-quota-windows-and-local-opencode-history = Читает периоды лимитов Go и локальную историю OpenCode.
 
-# src/ui/settings_window/providers.rs
 reads-api-key-usage-and-spend-limits-a-management-key-also-enable = Читает использование API-ключей и лимиты расходов. Ключ управления также включает историю использования и кредитный баланс.
 
-# src/ui/settings_window/providers.rs
 reads-subscription-quota-from-your-existing-official-agy-windows = Читает лимиты подписки из существующей официальной авторизации agy для Windows.
 
-# src/ui/settings_window/providers.rs
 reads-supergrok-subscription-credits-from-your-existing-official = Читает кредиты подписки SuperGrok из существующей официальной авторизации Grok CLI.
 
-# src/ui/settings_window/providers.rs
 reads-command-code-5h-weekly-and-monthly-credits-from-your-existin = Читает 5-часовые, недельные и месячные кредиты Command Code из существующей официальной авторизации CLI.
 
-# src/ui/settings_window/providers.rs
 fetches-kiro-s-live-monthly-credits-with-its-shared-sign-in-recog = Получает актуальные месячные кредиты Kiro через общую авторизацию; распознаёт установки IDE, Crew и CLI.
 
-# src/ui/settings_window/providers.rs
 codex-desktop-app = Настольное приложение Codex
 
-# src/ui/settings_window/providers.rs
 codex-cli = Codex CLI
 
-# src/ui/settings_window/providers.rs
 claude-desktop-app = Настольное приложение Claude
 
-# src/ui/settings_window/providers.rs
 claude-code-cli = Claude Code CLI
 
-# src/ui/settings_window/providers.rs
 cursor-app = Приложение Cursor
 grok-build-app = Приложение Grok Build
 
-# src/ui/settings_window/providers.rs
 antigravity-app = Приложение Antigravity
 antigravity-profile-folder = Папка профиля Antigravity
 antigravity-default-profile = Оставьте поле пустым для основного аккаунта agy или укажите GEMINI_HOME профиля, в котором уже выполнен вход.
 antigravity-isolated-profile = Выберите профиль T3 Code с выполненным входом или укажите эту папку в GEMINI_HOME и выполните agy acp --login в режиме SSH.
 antigravity-renewal-failed = Сеанс профиля Antigravity истёк, и agy не смог его продлить; откройте этот аккаунт в T3 Code или запустите agy acp с этим профилем
 
-# src/ui/settings_window/providers.rs
 grok-cli = Grok CLI
 
-# src/ui/settings_window/providers.rs
 command-code-cli = Command Code CLI
 
-# src/ui/settings_window/providers.rs
 kiro-ide = Kiro IDE
 
 # src/ui/settings_window/providers.rs
@@ -2137,201 +2086,138 @@ now-running-version = Установлена версия { $version }.
 # src/usage/overview.rs
 past-24h = За 24 ч
 
-# application
 language = Язык
 
-# application
 applies-immediately-to-every-app-window-and-notification-auto-fol = Сразу применяется ко всем окнам и уведомлениям. Авто следует языку интерфейса Windows.
 
-# application
 auto-windows = Авто (Windows)
 
-# application
-english = English
-
-# application
-msg-russian = Русский
-
-# application
 codex-minibar-settings = Настройки Codex Minibar
 
-# application
 welcome-to-codex-minibar = Добро пожаловать в Codex Minibar
 
-# application
 exit = Выйти
 
-# application
 update-available-67fd3a = Доступно обновление
 
-# application
 name-weekly = { $name }: неделя
 
-# application
 tokens-94e0b9 = { $v0 }: { $v1 } токенов
 
-# application
 requests-priced = { $v0 ->
     [one] { $v0 } запрос · учтена стоимость { $v1 }
     [few] { $v0 } запроса · учтена стоимость { $v1 }
    *[many] { $v0 } запросов · учтена стоимость { $v1 }
     }
 
-# application
 requests = { $v0 ->
     [one] { $v0 } запрос
     [few] { $v0 } запроса
    *[many] { $v0 } запросов
     }
 
-# application
 credits-338f52 = КРЕДИТЫ
 
-# application
 cloud-session-credits = КРЕДИТЫ ОБЛАЧНОЙ СЕССИИ
 
-# application
 name-login-expires-in-days-left = { $days_left ->
     [one] Авторизация { $name } истекает через { $days_left } день
     [few] Авторизация { $name } истекает через { $days_left } дня
    *[many] Авторизация { $name } истекает через { $days_left } дней
     }
 
-# application
 name-error = Ошибка { $name }
 
-# application
 sessions = { $v0 ->
     [one] { $v0 } сессия
     [few] { $v0 } сессии
    *[many] { $v0 } сессий
     }
 
-# application
 api-estimate = Оценка API
 
-# application
 start-to-end = { $start } — { $end }
 
-# application
 to = { $v0 } — { $v1 }
 
-# application
 share-1-of-other = { $share }% от { $v0 } · { $other }
 
-# application
 excluded-other = Исключено · { $other }
 
-# application
 exclude-from-usage-stats = Нажмите, чтобы исключить из статистики
 
-# application
 include-in-usage-stats = Нажмите, чтобы включить в статистику
 
-# application
 cost-885dc4 = расхода
 
-# application
 tokens-339143 = токенов
 
-# application
 sessions-0e5e29 = { $v0 ->
     [one] · { $v0 } сессия
     [few] · { $v0 } сессии
    *[many] · { $v0 } сессий
     }
 
-# application
 api-key = API-ключ
 
-# application
 api-keys = API-ключи
 
-# application
 name-deleted = { $name } удалён.
 
-# application
 openrouter-api-key-no-longer-exists = API-ключ OpenRouter больше не существует
 
-# application
 openrouter-account-no-longer-exists = Аккаунт OpenRouter больше не существует
 
-# application
 credit = { $v0 } кредитов
 
-# application
 agy-cli-folder = Папка agy CLI
 
-# application
 folder-with-codex-exe-codex-cmd-or-codex-ps1-leave-empty-to-find = Папка с codex.exe, codex.cmd или codex.ps1. Оставьте пустым для автоматического поиска.
 
-# application
 folder-with-claude-exe-claude-cmd-or-claude-ps1-leave-empty-to-fi = Папка с claude.exe, claude.cmd или claude.ps1. Оставьте пустым для автоматического поиска.
 
-# application
 folder-with-cursor-exe-leave-empty-to-find-it-automatically-usage = Папка с Cursor.exe. Оставьте пустым для автоматического поиска. Использование по-прежнему читается из авторизованного профиля.
 
-# application
 folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = Папка с agy.exe, agy.cmd или agy.ps1. Оставьте пустым для автоматического поиска.
 
-# application
 folder-with-grok-exe-grok-cmd-or-grok-ps1-leave-empty-to-find-it = Папка с grok.exe, grok.cmd или grok.ps1. Оставьте пустым для автоматического поиска.
 
-# src/ui/settings_window/providers.rs
 folder-with-cmdc-cmd-or-cmdc-ps1-leave-empty-to-find-it-automati = Папка с cmdc.cmd или cmdc.ps1. Оставьте пустым для автоматического поиска.
 
-# application
 folder-containing-kiro-exe-or-the-executable-itself-leave-empty-t = Папка с Kiro.exe или сам исполняемый файл. Оставьте пустым для автоматического поиска.
 
-# application
 folder-containing-kirocrew-exe-or-the-executable-itself-leave-emp = Папка с KiroCrew.exe или сам исполняемый файл. Оставьте пустым для автоматического поиска личных и общих установок.
 
-# application
 folder-containing-kiro-cli-exe-or-the-executable-itself-leave-emp = Папка с kiro-cli.exe или сам исполняемый файл. Оставьте пустым для автоматического поиска.
 
-# application
 off-45080e = { $v0 } (выкл.)
 
-# application
 each-widget-is-one-icon-in-the-notification-area-indicators-show = Каждый виджет — отдельный значок в области уведомлений. Индикаторы показывают лимит провайдера числами, полосами, кольцами или временем сброса.
 
-# application
 a-reset-clock-follows-one-quota = Часы сброса отслеживают один лимит.
 
-# application
 ai-tool = ИИ-инструмент
 
-# application
 msg-7-days = 7 дней
 
-# application
 msg-30-days = 30 дней
 
-# application
 msg-90-days = 90 дней
 
-# application
 yellow = Жёлтый
 
-# application
 custom = Свой
 
-# application
 not-available-for-manual-credentials-switch-source-to-config-fold = Недоступно для ручной авторизации. Выберите источник «Папка конфигурации».
 
-# application
 opencode-s-local-history-is-tracked-by-the-first-opencode-instanc = Локальную историю OpenCode отслеживает первый экземпляр OpenCode.
 
-# application
 this-provider-has-no-local-usage-history = У этого провайдера нет локальной истории использования.
 
-# application
 this-provider-has-no-session-window-to-start = У этого провайдера нет сессионного лимита для активации.
 
-# application
 this-provider-does-not-use-a-config-folder = Этот провайдер не использует папку конфигурации.
 
-# application
 could-not-save-provider-settings-error-restoring-its-previous-cre = Не удалось сохранить настройки провайдера ({ $error }) и восстановить прежнюю авторизацию ({ $rollback_error }).
 
 # API key count in the provider header.
@@ -2766,8 +2652,8 @@ a-short-summary-of-the-release-once-it-s-installed = Краткая сводка
 view = Открыть
 
 # src/ui/settings_window/general.rs
-popup-shortcut = Сочетание для popup
-popup-shortcut-description = Нажмите его в любом месте Windows, чтобы показать или скрыть popup.
+popup-shortcut = Сочетание для всплывающего окна
+popup-shortcut-description = Нажмите его в любом месте Windows, чтобы показать или скрыть всплывающее окно.
 shortcut-not-set = Не задано
 press-a-shortcut = Нажмите сочетание…
 popup-shortcut-recording-hint = Esc — отмена. Backspace удаляет сочетание.
@@ -2904,7 +2790,6 @@ game-mode-off-body = Обычные проверки и уведомления �
 # src/ui/settings_window/command_palette.rs
 command-palette = Command Palette
 
-# src/ui/settings_window/command_palette.rs
 stream-deck = Stream Deck
 
 # src/ui/settings_window/command_palette.rs
@@ -2979,13 +2864,10 @@ before-when = До { $when }
 # src/ui/popup_window/ui/cards.rs
 time-ago = { $time } назад
 
-# src/ui/popup_window/ui/cards.rs
 new-codex-banked-reset-info = Новые сведения о сохранённом сбросе Codex
 
-# src/ui/popup_window/ui/cards.rs
 a-possible-codex-reset-is-expected-before-when-within-countdown = Возможный сброс Codex ожидается до { $when } (в течение { $countdown })
 
-# src/ui/popup_window/ui/cards.rs
 label-possible-reset-before-when-within-countdown = { $label }: возможный сброс до { $when } (в течение { $countdown })
 
 # src/ui/popup_window/ui/cards.rs
@@ -3013,7 +2895,6 @@ popup-placement-bottom-center = Снизу по центру
 popup-placement-bottom-right = Снизу справа
 linux-popup-placement-description = Где окно открывается на экране.
 linux-popup-placement-wayland = На Wayland место для окон выбирает рабочий стол, поэтому настройка действует только в сеансах X11.
-popup-drag-header = Перетащите, чтобы переместить
 popup-close = Закрыть панель
 
 show-popup-action-bar = Показывать панель действий попапа
@@ -3124,7 +3005,6 @@ linux-runs-claude-code-s-own-login-for-name-with-its-config-folder-as-c = Зап
 
 # src/ui/settings_window/advanced.rs
 linux-add-a-game-description = Игры, запущенные через Steam, и игры из библиотек Steam или Heroic определяются сами. Любую другую программу добавьте здесь.
-# src/ui/settings_window/providers.rs
 linux-reads-subscription-quota-from-your-existing-official-agy-windows = Читает лимиты подписки из существующей официальной авторизации agy.
 linux-folder-with-agy-exe-agy-cmd-or-agy-ps1-leave-empty-to-find-it-aut = Папка с исполняемым файлом agy. Оставьте пустым для автоматического поиска.
 
@@ -3203,8 +3083,8 @@ account-group-shared = Общая (по умолчанию)
 account-group-standalone = Отдельно
 show-group-on-home = Показывать общий блок группы на главной
 show-group-on-home-hint = Показывает суммарные лимиты всех аккаунтов этой группы на главной вкладке.
-combine-group-in-usage = Объединять группу в Usage
-combine-group-in-usage-hint = Суммирует аккаунты этой группы в одну запись в виджете Usage на главной и на вкладке Usage.
+combine-group-in-usage = Объединять группу в статистике
+combine-group-in-usage-hint = Суммирует аккаунты этой группы в одну запись в виджете «Расход» на главной и на вкладке «Использование».
 show-account-individually-on-home = Показывать этот аккаунт отдельно на главной
 show-account-individually-on-home-hint = Добавляет отдельную карточку этого аккаунта на главную рядом с общим блоком или вместо него.
 
@@ -3261,3 +3141,11 @@ using-github-cli-sign-in = Используется вход в GitHub CLI
 kimi-code-cli-sign-in = Вход в Kimi Code CLI
 using-kimi-code-cli-sign-in = Используется вход в Kimi Code CLI
 optional-only-needed-without-kimi-cli-or-env = Необязательно. Нужно, только если нет входа в Kimi Code CLI или KIMI_CODE_API_KEY.
+
+linux-game-mode-description = Реже проверяет лимиты и статистику, работает с низким приоритетом и приостанавливает уведомления. В автоматическом режиме действует, пока запущена обнаруженная игра.
+linux-kiro-crew-folder-hint = Укажите исполняемый файл Kiro Crew. В Linux автоматический поиск недоступен.
+linux-codex-folder-hint = Папка с файлом codex. Для автоматического поиска оставьте поле пустым.
+linux-claude-folder-hint = Папка с файлом claude. Для автоматического поиска оставьте поле пустым.
+linux-cursor-folder-hint = Папка с файлом cursor. Для автоматического поиска оставьте поле пустым.
+linux-kiro-folder-hint = Папка с файлом kiro. Для автоматического поиска оставьте поле пустым.
+linux-kiro-cli-folder-hint = Папка с файлом kiro-cli. Для автоматического поиска оставьте поле пустым.

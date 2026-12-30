@@ -49,12 +49,11 @@ pub fn discover_with_app(explicit: Option<&Path>, app: Option<&Path>) -> Vec<Cod
 fn desktop_app_locations() -> Vec<PathBuf> {
     let mut paths = desktop_app_locations_from_registry();
 
-    let Some(program_files) = std::env::var_os("ProgramFiles") else {
-        return paths;
-    };
-    paths.extend(desktop_paths_from_packages(
-        &PathBuf::from(program_files).join("WindowsApps"),
-    ));
+    if let Some(program_files) = std::env::var_os("ProgramFiles") {
+        paths.extend(desktop_paths_from_packages(
+            &PathBuf::from(program_files).join("WindowsApps"),
+        ));
+    }
     sort_desktop_paths(&mut paths);
     paths.dedup();
     paths
@@ -65,7 +64,7 @@ fn desktop_paths_from_packages(packages: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(packages) else {
         return Vec::new();
     };
-    let mut paths: Vec<_> = entries
+    entries
         .filter_map(Result::ok)
         .filter(|entry| {
             entry
@@ -78,10 +77,7 @@ fn desktop_paths_from_packages(packages: &Path) -> Vec<PathBuf> {
             let source = entry.path().join("app/resources/codex.exe");
             source.is_file().then_some(source)
         })
-        .collect();
-    sort_desktop_paths(&mut paths);
-    paths.dedup();
-    paths
+        .collect()
 }
 
 #[cfg(windows)]
@@ -92,8 +88,7 @@ fn desktop_app_locations_from_registry() -> Vec<PathBuf> {
     let Some(key) = crate::platform::win32::RegKey::open(HKEY_CURRENT_USER, KEY) else {
         return Vec::new();
     };
-    let mut paths: Vec<PathBuf> = key
-        .subkey_names()
+    key.subkey_names()
         .into_iter()
         .filter(|name| {
             name.to_str()
@@ -103,9 +98,7 @@ fn desktop_app_locations_from_registry() -> Vec<PathBuf> {
         .filter_map(|name| key.subkey(name)?.string("PackageRootFolder"))
         .map(|root| PathBuf::from(root).join("app/resources/codex.exe"))
         .filter(|source| source.is_file())
-        .collect();
-    sort_desktop_paths(&mut paths);
-    paths
+        .collect()
 }
 
 #[cfg(any(windows, test))]

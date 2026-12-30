@@ -6,17 +6,12 @@
 //! those headers and costs one request, so the default refresh interval is 30
 //! minutes.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 
 use crate::{
-    providers::drivers::{Credential, Driver, InstallStatus, SettingsCopy, Sources},
+    providers::drivers::{Driver, InstallStatus, SettingsCopy, Sources},
     providers::http,
     providers::instances::{ProviderId, ProviderInstance},
     providers::keys,
@@ -57,13 +52,7 @@ fn detect(instance: &ProviderInstance) -> InstallStatus {
 }
 
 fn settings_copy() -> SettingsCopy {
-    SettingsCopy {
-        found: crate::i18n::tr("found-an-api-key"),
-        not_found: crate::i18n::tr("add-its-api-key-in-providers-after-setup"),
-        credential: Credential::ApiKey,
-        binary_source: None,
-        ..SettingsCopy::new(crate::i18n::tr("groq-provider-description"))
-    }
+    SettingsCopy::api_key(crate::i18n::tr("groq-provider-description"))
 }
 
 #[derive(Clone)]
@@ -71,7 +60,7 @@ struct GroqClient {
     agent: ureq::Agent,
     provider: ProviderId,
     model: String,
-    rate_limited: Arc<AtomicBool>,
+    rate_limited: bool,
 }
 
 impl GroqClient {
@@ -80,7 +69,7 @@ impl GroqClient {
             agent: http::agent(),
             provider,
             model,
-            rate_limited: Arc::new(AtomicBool::new(false)),
+            rate_limited: false,
         }
     }
 }
@@ -117,7 +106,7 @@ impl LimitProvider for GroqClient {
                 bail!("Groq rejected the API key; replace it in Settings → Providers")
             }
             Err(ureq::Error::Status(429, response)) => {
-                self.rate_limited.store(true, Ordering::Relaxed);
+                self.rate_limited = true;
                 let limits = parse_response_headers(&response, &self.model, now);
                 if !limits.primary.is_empty()
                     || !limits.secondary.is_empty()
@@ -142,7 +131,7 @@ impl LimitProvider for GroqClient {
     }
 
     fn take_rate_limit_response(&mut self) -> bool {
-        self.rate_limited.swap(false, Ordering::Relaxed)
+        std::mem::take(&mut self.rate_limited)
     }
 }
 
@@ -190,7 +179,7 @@ fn parse_window<'a>(
     let used = (limit - remaining.max(0.0)).max(0.0);
     let resets_at = header(reset_key)
         .and_then(parse_duration)
-        .map(|duration| now + duration);
+        .and_then(|duration| now.checked_add_signed(duration));
     Some((
         LimitWindow {
             used_percent: http::percent(used, limit),
@@ -240,14 +229,8 @@ fn parse_headers<'a>(
         DAY_MINUTES,
         now,
     );
-    let (primary, primary_usage_amount) = match requests {
-        Some((window, amount)) => (window, amount),
-        None => (LimitWindow::default(), None),
-    };
-    let (secondary, secondary_usage_amount) = match tokens {
-        Some((window, amount)) => (window, amount),
-        None => (LimitWindow::default(), None),
-    };
+    let (primary, primary_usage_amount) = requests.unwrap_or_default();
+    let (secondary, secondary_usage_amount) = tokens.unwrap_or_default();
     RateLimits {
         primary,
         secondary,
@@ -281,7 +264,6 @@ fn parse_duration(raw: &str) -> Option<Duration> {
     }
     let mut total_ms = 0.0_f64;
     let mut rest = text;
-    let mut matched = false;
     while !rest.is_empty() {
         let num_end = rest
             .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
@@ -305,9 +287,9 @@ fn parse_duration(raw: &str) -> Option<Duration> {
             _ => return None,
         };
         total_ms += value * multiplier_ms;
-        matched = true;
     }
-    (matched && total_ms.is_finite() && total_ms >= 0.0)
+    total_ms
+        .is_finite()
         .then(|| Duration::milliseconds(total_ms.round() as i64))
 }
 
@@ -320,6 +302,26 @@ mod tests {
         DateTime::parse_from_rfc3339("2026-12-23T10:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn out_of_range_reset_keeps_the_window() {
+        let (window, _) = parse_window(
+            |key| match key {
+                "limit" => Some("2"),
+                "remaining" => Some("1"),
+                "reset" => Some("10000000000000"),
+                _ => None,
+            },
+            "limit",
+            "remaining",
+            "reset",
+            60,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(window.used_percent, Some(50));
+        assert_eq!(window.resets_at, None);
     }
 
     #[test]

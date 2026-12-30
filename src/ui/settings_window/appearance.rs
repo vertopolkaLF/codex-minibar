@@ -395,8 +395,7 @@ pub(super) trait ThemePicker: ThemeHost {
         let visible = metrics.visible_rows(row_count, scroll.as_ref());
         // Once per frame, not per card: see `vscode_palette`.
         let accent = crate::ui::theme::accent_ramp(self.settings().accent_color);
-        let first = (row_count > 0)
-            .then(|| self.popup_theme_row(k, &choices, 0, visible[0], accent, &metrics, cx));
+        let first = self.popup_theme_row(k, &choices, 0, visible[0], accent, &metrics, cx);
         let rest = if row_count > 1 {
             kit::collapsible(k, fx::key("popup-theme-grid-rest"), expanded, |k| {
                 div()
@@ -419,7 +418,7 @@ pub(super) trait ThemePicker: ThemeHost {
             .flex()
             .flex_col()
             .w_full()
-            .children(first)
+            .child(first)
             .children(rest)
             .child(
                 canvas(
@@ -641,6 +640,31 @@ pub(super) trait ThemePicker: ThemeHost {
     }
 
     /// Windows, Light and Dark cards side by side.
+    fn theme_rows(&self, k: &mut Kit, prefix: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme_cards = self.theme_cards(k, cx);
+        let colors = self.accent_swatches(k, self.settings().accent_color, cx);
+        vec![
+            Row::new(format!("{prefix}-theme"), crate::i18n::tr("color-theme"))
+                .description(
+                    k,
+                    crate::i18n::tr("applies-to-settings-the-popup-and-its-tray-menu"),
+                )
+                .detail(div().pt(px(12.0)).child(theme_cards).into_any_element())
+                .render(k),
+            Row::new(format!("{prefix}-accent"), crate::i18n::tr("accent-color"))
+                .description(
+                    k,
+                    if cfg!(windows) {
+                        crate::i18n::tr("windows-follows-your-system-accent")
+                    } else {
+                        crate::i18n::tr("linux-windows-follows-your-system-accent")
+                    },
+                )
+                .detail(div().pt(px(12.0)).child(colors).into_any_element())
+                .render(k),
+        ]
+    }
+
     fn theme_cards(&self, k: &Kit, cx: &mut Context<Self>) -> AnyElement {
         let current = self.settings().theme;
         div()
@@ -677,7 +701,6 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let s = &self.settings;
-        let accent = s.accent_color;
         let time_format = s.time_format;
         let material = s.popup_background_material;
         let borders = s.popup_borders;
@@ -687,29 +710,10 @@ impl SettingsWindow {
         let animations = s.animations_enabled;
         let vscode_selected = s.popup_theme == PopupTheme::VsCode;
 
-        let theme_cards = self.theme_cards(k, cx);
-        let colors = self.accent_swatches(k, accent, cx);
         let font = self.font_picker(k, window, cx);
         let look = kit::card_of(k, |k| {
-            vec![
-                Row::new("appearance-theme", crate::i18n::tr("color-theme"))
-                    .description(
-                        k,
-                        crate::i18n::tr("applies-to-settings-the-popup-and-its-tray-menu"),
-                    )
-                    .detail(div().pt(px(12.0)).child(theme_cards).into_any_element())
-                    .render(k),
-                Row::new("appearance-accent", crate::i18n::tr("accent-color"))
-                    .description(
-                        k,
-                        if cfg!(windows) {
-                            crate::i18n::tr("windows-follows-your-system-accent")
-                        } else {
-                            crate::i18n::tr("linux-windows-follows-your-system-accent")
-                        },
-                    )
-                    .detail(div().pt(px(12.0)).child(colors).into_any_element())
-                    .render(k),
+            let mut rows = self.theme_rows(k, "appearance", cx);
+            rows.push(
                 Row::new("appearance-time", crate::i18n::tr("time-format"))
                     .trailing(kit::segmented(
                         k,
@@ -726,7 +730,8 @@ impl SettingsWindow {
                         }),
                     ))
                     .render(k),
-            ]
+            );
+            rows
         });
 
         // Collapsed by default: the first row of themes stays visible and
@@ -818,7 +823,7 @@ impl SettingsWindow {
         let tint = kit::collapsible(
             k,
             fx::key("appearance-vscode-tint"),
-            material != PopupBackgroundMaterial::Solid,
+            cfg!(windows) && material != PopupBackgroundMaterial::Solid,
             move |_| {
                 div()
                     .flex()
@@ -852,13 +857,12 @@ impl SettingsWindow {
 
         let radius_value = radius.dip();
         let popup = kit::card_of(k, |k| {
-            let mut rows = vec![
-                // Only the popup uses the custom font; Settings keep the
-                // system UI font.
+            vec![
                 Row::new("appearance-font", crate::i18n::tr("font"))
                     .description(k, crate::i18n::tr("any-font-installed-on-this-pc"))
                     .trailing(font)
                     .render(k),
+                #[cfg(windows)]
                 Row::new("appearance-material", crate::i18n::tr("popup-background"))
                     .trailing(kit::segmented(
                         k,
@@ -953,13 +957,7 @@ impl SettingsWindow {
                         )
                         .render(k)
                 },
-            ];
-            // Linux has no backdrop blur: the popup is always solid there, so
-            // drop the material row (second, after the font).
-            if !cfg!(windows) {
-                rows.remove(1);
-            }
-            rows
+            ]
         });
 
         let motion = kit::card_of(k, |k| {
@@ -1058,8 +1056,7 @@ impl SettingsWindow {
         // another menu); settle the preview and the focus whichever it was.
         if self.font_picker.open && !open {
             self.font_picker.open = false;
-            self.font_picker.hovered = None;
-            self.font_picker.preview_task = None;
+            self.font_picker.cancel_preview();
             cx.defer(end_font_preview);
             if input.read(cx).is_focused(window) {
                 let focus = self.focus_handle(cx);
@@ -1238,16 +1235,12 @@ impl SettingsWindow {
             return;
         }
         let picker = &mut self.font_picker;
-        let Some(last) = picker.choices.len().checked_sub(1) else {
+        let Some(next) = super::picker_index(
+            event.keystroke.key.as_str(),
+            picker.choices.len(),
+            picker.highlighted.or(picker.selected),
+        ) else {
             return;
-        };
-        let from = picker.highlighted.or(picker.selected);
-        let next = match event.keystroke.key.as_str() {
-            "down" => from.map_or(0, |index| (index + 1).min(last)),
-            "up" => from.map_or(0, |index| index.saturating_sub(1)),
-            "pagedown" => from.map_or(0, |index| (index + 8).min(last)),
-            "pageup" => from.map_or(0, |index| index.saturating_sub(8)),
-            _ => return,
         };
         picker.highlighted = Some(next);
         picker.reveal = Some(next);
@@ -1280,8 +1273,7 @@ impl SettingsWindow {
 
     /// Save `choice` and move it to the front of the recent families.
     fn choose_font(&mut self, choice: FontChoice, cx: &mut Context<Self>) {
-        self.font_picker.hovered = None;
-        self.font_picker.preview_task = None;
+        self.font_picker.cancel_preview();
         end_font_preview(cx);
         let next = choice.map(|name| name.to_string());
         let recent_first =

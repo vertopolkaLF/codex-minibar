@@ -10,6 +10,47 @@ use crate::settings::Settings;
 use crate::ui::gui::fx;
 use crate::ui::gui::kit::{self, Kit, Row, SliderRange};
 
+pub(super) fn activity_rows<V: Host>(
+    host: &V,
+    k: &mut Kit,
+    cx: &Context<V>,
+    prefix: &str,
+) -> Vec<AnyElement> {
+    let n = &host.settings().notifications;
+    vec![
+        kit::toggle_row(
+            k,
+            format!("{prefix}notif-activation-success"),
+            crate::i18n::tr("successful-activations"),
+            None,
+            n.activation_success,
+            V::h(cx, |this, value: bool, _, cx| {
+                this.edit(cx, move |s| s.notifications.activation_success = value)
+            }),
+        ),
+        kit::toggle_row(
+            k,
+            format!("{prefix}notif-activation-failure"),
+            crate::i18n::tr("failed-activations"),
+            None,
+            n.activation_failure,
+            V::h(cx, |this, value: bool, _, cx| {
+                this.edit(cx, move |s| s.notifications.activation_failure = value)
+            }),
+        ),
+        kit::toggle_row(
+            k,
+            format!("{prefix}notif-limits-reset"),
+            crate::i18n::tr("when-limits-reset"),
+            None,
+            n.limits_changed,
+            V::h(cx, |this, value: bool, _, cx| {
+                this.edit(cx, move |s| s.notifications.limits_changed = value)
+            }),
+        ),
+    ]
+}
+
 impl SettingsWindow {
     pub(super) fn notifications_page(
         &mut self,
@@ -18,37 +59,8 @@ impl SettingsWindow {
     ) -> Vec<AnyElement> {
         let n = self.settings.notifications.clone();
         let activity = kit::card_of(k, |k| {
-            vec![
-                kit::toggle_row(
-                    k,
-                    "notif-activation-success",
-                    crate::i18n::tr("successful-activations"),
-                    None,
-                    n.activation_success,
-                    Self::h(cx, |this, value: bool, _, cx| {
-                        this.edit(cx, move |s| s.notifications.activation_success = value)
-                    }),
-                ),
-                kit::toggle_row(
-                    k,
-                    "notif-activation-failure",
-                    crate::i18n::tr("failed-activations"),
-                    None,
-                    n.activation_failure,
-                    Self::h(cx, |this, value: bool, _, cx| {
-                        this.edit(cx, move |s| s.notifications.activation_failure = value)
-                    }),
-                ),
-                kit::toggle_row(
-                    k,
-                    "notif-limits-reset",
-                    crate::i18n::tr("when-limits-reset"),
-                    None,
-                    n.limits_changed,
-                    Self::h(cx, |this, value: bool, _, cx| {
-                        this.edit(cx, move |s| s.notifications.limits_changed = value)
-                    }),
-                ),
+            let mut rows = activity_rows(self, k, cx, "");
+            rows.extend([
                 kit::toggle_row(
                     k,
                     "notif-auto-reset-upcoming",
@@ -72,7 +84,8 @@ impl SettingsWindow {
                         this.edit(cx, move |s| s.notifications.game_mode_changes = value)
                     }),
                 ),
-            ]
+            ]);
+            rows
         });
         let news = kit::card_of(k, |k| {
             vec![
@@ -118,7 +131,7 @@ impl SettingsWindow {
             ]
         });
         let delivery = kit::card_of(k, |k| {
-            let mut rows = vec![
+            vec![
                 kit::toggle_row(
                     k,
                     "notif-sound",
@@ -129,6 +142,7 @@ impl SettingsWindow {
                         this.edit(cx, move |s| s.notifications.sound = value)
                     }),
                 ),
+                #[cfg(windows)]
                 kit::toggle_row(
                     k,
                     "notif-follow-do-not-disturb",
@@ -139,13 +153,7 @@ impl SettingsWindow {
                         this.edit(cx, move |s| s.notifications.follow_do_not_disturb = value)
                     }),
                 ),
-            ];
-            // Linux posts to the desktop's notification server, which applies
-            // its own Do Not Disturb to every bubble.
-            if !cfg!(windows) {
-                rows.pop();
-            }
-            rows
+            ]
         });
         let low = self.threshold_card(
             k,
