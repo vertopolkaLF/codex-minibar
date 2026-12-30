@@ -372,8 +372,11 @@ impl FanOut {
     }
 }
 
-pub(super) fn start(state: Arc<AppState>) {
-    thread::spawn(move || Bridge::new(state).run());
+pub(super) fn start(
+    state: Arc<AppState>,
+    commands: Receiver<crate::surfaces::streamdeck::Command>,
+) {
+    thread::spawn(move || Bridge::new(state, commands).run());
 }
 
 struct Bridge {
@@ -463,8 +466,10 @@ impl Bridge {
         }
     }
 
-    fn new(state: Arc<AppState>) -> Self {
-        let streamdeck_rx = crate::surfaces::streamdeck::start_server(Arc::clone(&state));
+    fn new(
+        state: Arc<AppState>,
+        streamdeck_rx: Receiver<crate::surfaces::streamdeck::Command>,
+    ) -> Self {
         let mut bridge = Self::with_channels(state, streamdeck_rx, true);
         crate::surfaces::taskbar::register_bridge_thread();
         // Start from the hydrated store while the first network refresh is

@@ -203,9 +203,8 @@ struct MetricInfo {
     label: String,
 }
 
-/// Starts the loopback server and returns the queue consumed by the UI-owned
-/// background bridge. Starting it from that bridge keeps popup activation on
-/// the same thread as tray activation and avoids a second application runtime.
+/// Start the loopback server. The tray thread consumes queued actions once
+/// the popup host is ready.
 pub fn start_server(state: Arc<AppState>) -> mpsc::Receiver<Command> {
     let (commands_tx, commands_rx) = mpsc::channel();
     #[cfg(not(windows))]

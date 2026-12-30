@@ -238,18 +238,16 @@ pub(crate) fn floating_host_rect(
 pub(crate) fn start(
     state: Arc<AppState>,
     commands: futures::channel::mpsc::UnboundedReceiver<PopupCommand>,
-) -> bool {
-    // The tray must not start against a dead command receiver. Dropping
-    // the sender on any initialization error also releases the caller.
+) -> Option<std::sync::mpsc::Receiver<()>> {
     let (ready, started) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("popup-gpui".into())
         .spawn(move || run(state, commands, ready));
     if let Err(error) = spawned {
         eprintln!("could not start the popup UI thread: {error}");
-        return false;
+        return None;
     }
-    started.recv().is_ok()
+    Some(started)
 }
 
 fn run(

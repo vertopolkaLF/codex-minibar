@@ -222,19 +222,27 @@ impl Backdrop {
         }
         let bounds = [x, y, width, height, radius];
         if self.last_geometry != Some(bounds) {
-            let size = Vector2 {
-                X: width,
-                Y: height,
-            };
-            let radius = radius.max(0.0).min(width * 0.5).min(height * 0.5);
+            // Sliding changes the offset every frame, but usually leaves
+            // the visual and its rounded clip exactly the same size.
+            let previous = self.last_geometry;
             let update = || -> windows_core::Result<()> {
-                self.geometry.SetSize(size)?;
-                self.geometry.SetCornerRadius(Vector2 {
-                    X: radius,
-                    Y: radius,
-                })?;
-                self.visual.SetSize(size)?;
-                self.visual.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })
+                if previous.is_none_or(|old| old[2..] != bounds[2..]) {
+                    let size = Vector2 {
+                        X: width,
+                        Y: height,
+                    };
+                    let radius = radius.max(0.0).min(width * 0.5).min(height * 0.5);
+                    self.geometry.SetSize(size)?;
+                    self.geometry.SetCornerRadius(Vector2 {
+                        X: radius,
+                        Y: radius,
+                    })?;
+                    self.visual.SetSize(size)?;
+                }
+                if previous.is_none_or(|old| old[..2] != bounds[..2]) {
+                    self.visual.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+                }
+                Ok(())
             };
             if let Err(error) = update() {
                 // A partial update must not leave a stale glass rectangle.

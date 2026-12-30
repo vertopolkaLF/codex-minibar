@@ -59,9 +59,15 @@ pub fn install_notification_host() {
 
 /// Starts the popup's GPUI thread and the tray bridge.
 pub fn start(state: Arc<AppState>) -> bool {
-    if !crate::ui::popup_window::start(Arc::clone(&state)) {
+    let Some(ready) = crate::ui::popup_window::start(Arc::clone(&state)) else {
+        return false;
+    };
+    // Serve snapshots while GPUI initializes. Navigation stays queued until
+    // the popup can receive commands, and a failed host never starts the tray.
+    let commands = crate::surfaces::streamdeck::start_server(Arc::clone(&state));
+    if ready.recv().is_err() {
         return false;
     }
-    bridge::start(state);
+    bridge::start(state, commands);
     true
 }

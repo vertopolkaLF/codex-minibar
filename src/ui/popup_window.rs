@@ -121,11 +121,9 @@ pub(crate) fn publish_ui(ui: &UiState) {
     send_command(PopupCommand::Publish(Box::new(ui.clone())));
 }
 
-/// Start the GPUI renderer thread. Returns false on failure or a duplicate start.
-pub(crate) fn start(state: Arc<AppState>) -> bool {
-    let Some(receiver) = COMMANDS.1.lock().ok().and_then(|mut slot| slot.take()) else {
-        return false;
-    };
+/// The receiver disconnects without a signal if GPUI fails during startup.
+pub(crate) fn start(state: Arc<AppState>) -> Option<std::sync::mpsc::Receiver<()>> {
+    let receiver = COMMANDS.1.lock().ok()?.take()?;
     ui::start(state, receiver)
 }
 

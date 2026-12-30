@@ -252,6 +252,17 @@ impl Host {
         true
     }
 
+    /// Keep the first layout and the final held frame. Between them DWM
+    /// needs presents, but an empty window region cannot display any cards.
+    #[cfg(windows)]
+    fn holding_offscreen(&self) -> bool {
+        matches!(self.phase, Phase::Opening(_))
+            && self.open_hold_frames > 0
+            && self
+                .last_region
+                .is_some_and(|(l, t, r, b, _)| l == r || t == b)
+    }
+
     /// The prewarm frame that shows DWM the capsule's edge pixel.
     fn prewarm_exposed(&self) -> bool {
         self.phase == Phase::Prewarm
@@ -2556,7 +2567,15 @@ impl Render for PopupRoot {
             (viewport_w, viewport_h),
             offset,
         );
+        #[cfg(windows)]
+        let held = self.host.holding_offscreen();
         self.apply_region(window, capsule_x, capsule_y, capsule_w, capsule_h, clip);
+        #[cfg(windows)]
+        if held && self.host.holding_offscreen() {
+            window.request_animation_frame();
+            self.kit.end_frame(window);
+            return div().id("popup-root").size_full();
+        }
 
         let radius = crate::ui::popup::corner_radius_dip() as f32;
         let body_viewport_h = (capsule_h - self.chrome_height()).max(0.0);
@@ -3540,6 +3559,30 @@ fn warp_start_first_slide_bounds_hidden_frames_and_preserves_reopens() {
 #[cfg(test)]
 mod geometry_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn opening_keeps_layout_on_first_and_last_hold_and_all_visible_frames() {
+        let mut host = Host::new();
+        let now = Instant::now();
+        host.phase = Phase::Opening(now);
+        host.begin_open_hold();
+        assert!(host.hold_open_frame(now));
+        assert!(!host.holding_offscreen());
+        host.last_region = Some((400, 5, 400, 600, 12));
+        assert!(host.holding_offscreen());
+        host.last_region = Some((399, 5, 400, 600, 12));
+        assert!(!host.holding_offscreen());
+        host.last_region = Some((0, 0, 400, 0, 12));
+        assert!(host.holding_offscreen());
+        host.phase = Phase::Prewarm;
+        assert!(!host.holding_offscreen());
+        host.phase = Phase::Opening(now);
+        while host.hold_open_frame(now) {
+            assert_eq!(host.holding_offscreen(), host.open_hold_frames > 0);
+        }
+        assert!(!host.holding_offscreen());
+    }
 
     #[test]
     fn scrollbar_thumb_fits_short_tracks() {
