@@ -180,10 +180,17 @@ impl CursorClient {
     }
 
     fn access_token(&self, auth: &CursorAuth) -> Result<String> {
-        if !token_needs_refresh(&auth.access_token) {
+        // Cursor signs device-bound refresh requests itself (DPoP). Keep
+        // using its access token until expiry, then wait for a new DB entry.
+        let device_bound = auth.refresh_token.starts_with("session_rt_");
+        let margin = if device_bound { 0 } else { 5 * 60 };
+        if !token_needs_refresh(&auth.access_token, margin) {
             return Ok(auth.access_token.clone());
         }
-        let response: Value = self
+        if device_bound {
+            bail!("Open Cursor to renew the session. Sign in again if prompted.");
+        }
+        let result = self
             .agent
             .post(&format!("{API_BASE}/oauth/token"))
             .set("Content-Type", "application/json")
@@ -194,13 +201,17 @@ impl CursorClient {
                     "refresh_token": auth.refresh_token,
                 })
                 .to_string(),
-            )
-            .context("refresh Cursor access token")?
-            .into_string()
-            .context("read Cursor token refresh response")
-            .and_then(|body| {
-                serde_json::from_str(&body).context("parse Cursor token refresh response")
-            })?;
+            );
+        let response: Value = crate::platform::net::provider_response(
+            result,
+            "Cursor token refresh",
+            "Cursor rejected the session. Sign in again in Cursor.",
+        )?
+        .into_string()
+        .context("read Cursor token refresh response")
+        .and_then(|body| {
+            serde_json::from_str(&body).context("parse Cursor token refresh response")
+        })?;
         response
             .get("access_token")
             .and_then(Value::as_str)
@@ -679,13 +690,13 @@ pub(crate) fn cursor_state_db() -> PathBuf {
         .join("Cursor/User/globalStorage/state.vscdb")
 }
 
-fn token_needs_refresh(token: &str) -> bool {
+fn token_needs_refresh(token: &str, margin_seconds: i64) -> bool {
     let Some(exp) =
         jwt_payload(token).and_then(|payload| payload.get("exp").and_then(Value::as_i64))
     else {
         return true;
     };
-    exp <= Utc::now().timestamp() + 5 * 60
+    exp <= Utc::now().timestamp() + margin_seconds
 }
 
 fn cursor_user_id(token: &str) -> Option<String> {
@@ -904,6 +915,24 @@ fn number(value: Option<&Value>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn device_bound_refresh_stays_with_cursor() {
+        let client = CursorClient::new();
+        let now = Utc::now().timestamp();
+        let session = |exp: i64| CursorAuth {
+            access_token: format!(
+                "header.{}.sig",
+                URL_SAFE_NO_PAD.encode(json!({"exp":exp}).to_string())
+            ),
+            refresh_token: "session_rt_fixture".into(),
+        };
+        let valid = session(now + 120);
+        assert!(token_needs_refresh(&valid.access_token, 300));
+        assert_eq!(client.access_token(&valid).unwrap(), valid.access_token);
+        let error = client.access_token(&session(now - 1)).unwrap_err();
+        assert!(error.to_string().contains("Open Cursor"));
+    }
+
     fn sealed_token(key: &[u8], token: &[u8]) -> String {
         use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
         use base64::engine::general_purpose::STANDARD;
