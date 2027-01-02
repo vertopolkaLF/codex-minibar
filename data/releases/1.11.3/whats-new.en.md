@@ -1,0 +1,3 @@
+- **Grok CLI 2.0.31.** Minibar recognizes your existing sign-in.
+- **Cursor.** If a device-bound session expires, Minibar now tells you to open Cursor to renew it.
+- **Antigravity.** Gemini quota history no longer counts small fluctuations as extra resets.
