@@ -72,7 +72,7 @@ fn run() -> Result<()> {
             logger::info(format!("failed to hydrate provider store: {error:#}"));
             Default::default()
         });
-    let duplicates = codex_minibar::quota::history::repair_codex_history(&mut hydrated_limits);
+    let duplicates = codex_minibar::quota::history::repair_history(&mut hydrated_limits);
     // Settings start the taskbar widgets; they open on the stored quotas.
     codex_minibar::surfaces::taskbar::publish_limits(&hydrated_limits);
     let (settings_tx, settings_rx) = mpsc::channel();

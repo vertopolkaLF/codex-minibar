@@ -242,6 +242,34 @@ fn is_replayed_window(
 }
 
 impl Series {
+    fn is_gemini(&self) -> bool {
+        matches!(
+            self.id.as_str(),
+            ANTIGRAVITY_GEMINI_SESSION_SERIES_ID | ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID
+        )
+    }
+
+    // Gemini can alternate between 0% and 1% used within one window.
+    // Preserve the readings (including real refills), but count the deadline once.
+    fn merge_gemini_cycles(&mut self) {
+        if !self.is_gemini() {
+            return;
+        }
+        self.cycles.dedup_by(|later, earlier| {
+            if earlier.reset != later.reset
+                || !later
+                    .points
+                    .first()
+                    .is_some_and(|&(at, _)| earlier.last < at && at < earlier.reset)
+            {
+                return false;
+            }
+            earlier.points.append(&mut later.points);
+            earlier.last = later.last;
+            true
+        });
+    }
+
     fn is_replay(&self, now: i64, window: &LimitWindow) -> bool {
         let [.., old, current] = self.cycles.as_slice() else {
             return false;
@@ -289,10 +317,14 @@ pub struct DuplicateReset {
     pub(crate) by: i64,
 }
 
-pub fn repair_codex_history(limits: &mut super::limits::ProviderLimits) -> Vec<DuplicateReset> {
+pub fn repair_history(limits: &mut super::limits::ProviderLimits) -> Vec<DuplicateReset> {
     let mut duplicates = Vec::new();
     for (provider, snapshot) in limits.iter_mut() {
-        if provider.kind() == ProviderKind::Codex {
+        if provider.kind() == ProviderKind::Antigravity {
+            for series in &mut snapshot.quota_history {
+                series.merge_gemini_cycles();
+            }
+        } else if provider.kind() == ProviderKind::Codex {
             for series in &mut snapshot.quota_history {
                 if matches!(series.id.as_str(), WEEKLY_SERIES_ID | SESSION_SERIES_ID) {
                     for (after, by) in series.repair_replays() {
@@ -511,6 +543,7 @@ impl Series {
             MAX_LONG_CYCLES
         };
         let used = used.min(100);
+        let gemini = self.is_gemini();
         if let Some(cycle) = self.cycles.last_mut() {
             let before = cycle.points.last().unwrap().1;
             // Ignore deadline rounding and sliding idle deadlines. An early
@@ -520,7 +553,7 @@ impl Series {
             let refill = (before > used
                 && (used == 0 || before - used >= 10 || reset > cycle.reset + 1800))
                 || (before > 0 && reset > cycle.reset + 1800);
-            if now < cycle.reset && !refill {
+            if now < cycle.reset && (!refill || (gemini && reset == cycle.reset)) {
                 cycle.last = now;
                 cycle.reset = reset;
                 if before != used {
@@ -565,6 +598,58 @@ mod tests {
         };
         next.quota_history = record(Codex, previous, &next);
         next
+    }
+
+    #[test]
+    fn gemini_noise_and_refills_keep_one_cycle_per_deadline() {
+        for id in [
+            ANTIGRAVITY_GEMINI_SESSION_SERIES_ID,
+            ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID,
+        ] {
+            let mut series = Series {
+                id: id.into(),
+                ..Default::default()
+            };
+            let mut window = LimitWindow {
+                resets_at: DateTime::from_timestamp(2 * DAY, 0),
+                ..Default::default()
+            };
+            for i in 0..400 {
+                window.used_percent = Some((i % 2) as u8);
+                series.observe(DAY + i * 60, &window);
+            }
+            assert_eq!(series.cycles.len(), 1);
+            assert_eq!(series.cycles[0].points[0], (DAY, 0));
+            window.used_percent = Some(0);
+            window.resets_at = DateTime::from_timestamp(3 * DAY, 0);
+            series.observe(DAY + 24000, &window);
+            assert_eq!(series.cycles.len(), 2);
+        }
+    }
+
+    #[test]
+    fn gemini_repair_keeps_samples_and_separate_deadlines() {
+        let cycle = |at, reset, used| Cycle {
+            reset,
+            last: at + 1,
+            points: vec![(at, used)],
+        };
+        let mut series = Series {
+            id: ANTIGRAVITY_GEMINI_WEEKLY_LIMIT_ID.into(),
+            cycles: vec![
+                cycle(1, 10, 1),
+                cycle(3, 10, 0),
+                cycle(5, 10, 100),
+                cycle(11, 20, 0),
+            ],
+            ..Default::default()
+        };
+        series.merge_gemini_cycles();
+        series.merge_gemini_cycles();
+        assert_eq!(series.cycles.len(), 2);
+        assert_eq!(series.cycles[0].points, [(1, 1), (3, 0), (5, 100)]);
+        assert_eq!(series.cycles[0].last, 6);
+        assert_eq!(series.cycles[1], cycle(11, 20, 0));
     }
 
     #[test]

@@ -264,6 +264,10 @@ fn parse_credentials(raw: &str) -> Result<GrokCredentials> {
                 .find(|(scope, value)| scope.contains("/sign-in") && usable_entry(value))
         })
         .map(|(_, value)| value)
+        .or_else(|| {
+            root.get("cursor::session")
+                .filter(|value| usable_entry(value))
+        })
         .context("Grok auth.json contains no usable session; run `grok login`")?;
     let access_token = entry["key"]
         .as_str()
@@ -396,6 +400,29 @@ fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_grok_cli_cursor_session() {
+        let credentials = parse_credentials(
+            r#"{"cursor::session":{"key":"access","expires_at":"2099-01-01T00:00:00Z","refresh_token":"refresh"}}"#,
+        )
+        .unwrap();
+        assert_eq!(credentials.access_token, "access");
+        assert_eq!(
+            credentials.expires_at,
+            parse_timestamp("2099-01-01T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn rejects_empty_cursor_session_and_unrelated_scopes() {
+        assert!(
+            parse_credentials(
+                r#"{"cursor::session":{"key":" "},"cursor::session-other":{"key":"other"}}"#
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn prefers_supergrok_oauth_entry_without_exposing_the_token() {
